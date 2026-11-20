@@ -43,7 +43,7 @@ from .interfaces import ExternalInterfaces, InterfaceConfig
 from .skills import SkillConfig, SkillManager
 from .delivery import DeliveryChecks, package_projects, verify_delivery
 from .feedback import project_read_results, with_observation
-from .message_projection import project_messages
+from .message_projection import ANTHROPIC_THINKING_BLOCKS, ANTHROPIC_THINKING_SOURCE, project_messages
 from .tool_registry import (
     BUILTIN_TOOL_SPECS,
     TOOL_FLOW_BLOCKING,
@@ -872,7 +872,9 @@ class AgentLoop:
     def build_request_body(self, system: str, *, delivered_reads: set[str] | None = None) -> dict:
         """Build the provider request body."""
         p = self.config.provider
-        request_messages = project_messages(self._messages_with_runtime_status(), p.format, delivered_reads=delivered_reads)
+        request_messages = project_messages(self._messages_with_runtime_status(), p.format,
+                                            anthropic_source=self._anthropic_thinking_source(),
+                                            delivered_reads=delivered_reads)
 
         if p.format == "anthropic":
             body = {
@@ -933,6 +935,18 @@ class AgentLoop:
         if base_path.endswith("/v1"):
             return "/chat/completions"
         return "/v1/chat/completions"
+
+    def _anthropic_thinking_source(self) -> str | None:
+        p = self.config.provider
+        if p.format != 'anthropic' or not p.model:
+            return None
+        url = self.client.build_request('POST', self.get_request_path()).url
+        if not url.host:
+            return None
+        # Resolve relative API paths exactly as the HTTP client does. Persist
+        # only a fingerprint, with no URL userinfo or configured credentials.
+        identity = (p.format, url.scheme, url.host, url.port, url.raw_path.decode('ascii'), p.model, p.profile_name)
+        return hashlib.sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
 
     def _enabled_native_tool_names(self) -> set[str]:
         p = self.config.provider
@@ -1166,6 +1180,8 @@ class AgentLoop:
 
         system = self.build_system_prompt()
         delivered_reads = set() if self.executor._pending_reads else None
+        request_format = self.config.provider.format
+        anthropic_source = self._anthropic_thinking_source()
         body = self.build_request_body(system, delivered_reads=delivered_reads)
         input_estimate = estimate_request_tokens(body)
         budget = self.config.compaction.max_input_tokens
@@ -1173,7 +1189,7 @@ class AgentLoop:
             # Attribute token pressure to the wire projection. A duplicate read
             # may occupy megabytes on disk but only a short reference on wire.
             costs = [sum(estimate_message_tokens(item) for item in project_messages(
-                         self._attach_saved_runtime(message), self.config.provider.format))
+                         self._attach_saved_runtime(message), request_format, anthropic_source=anthropic_source))
                      for message in self._projected_history(report=False)[:len(self.messages)]]
             budget_stats = self.compact(request_size=(input_estimate, costs))
             if budget_stats.changed:
@@ -1220,7 +1236,7 @@ class AgentLoop:
         # cannot deliver work that the model still had to perform.
         text_before_delivery = 0
         assistant_reasoning = ""
-        anthropic_content = [] if self.config.provider.format == 'anthropic' else None
+        anthropic_content = [] if request_format == 'anthropic' else None
         parser_error_counts = {"thinking": len(self.parser.errors), "text": len(self.text_parser.errors)}
         self.text_filter.reset()
         self.text_command_gate.reset()
@@ -1369,13 +1385,13 @@ class AgentLoop:
                     self.parser.flush()
                     self.text_parser.flush()
                     self.clear_text_tool_activity()
-                    self._append_anthropic_content(anthropic_content)
+                    self._append_anthropic_content(anthropic_content, anthropic_source)
 
         try:
             background_failure = await command_queue.close()
         except BaseException:
             await command_queue.abort()
-            self._append_anthropic_content(anthropic_content)
+            self._append_anthropic_content(anthropic_content, anthropic_source)
             raise
         self.finish_text_tool_stream()
         if background_failure and abort_reason not in (AbortReason.TOOL_FAILED, AbortReason.NEED_RESULT):
@@ -1466,7 +1482,7 @@ class AgentLoop:
                 turn_usage.abort_reason = abort_reason
         if anthropic_content is not None:
             if abort_reason != AbortReason.TOOL_USE:
-                self._append_anthropic_content(anthropic_content)
+                self._append_anthropic_content(anthropic_content, anthropic_source)
         elif abort_reason != AbortReason.TOOL_USE and (clean_text or assistant_reasoning):
             message = {"role": "assistant", "content": clean_text}
             if self.config.provider.format == 'openai' and (assistant_reasoning or is_deepseek(self.config.provider)):
@@ -1483,7 +1499,8 @@ class AgentLoop:
             if traditional_tools:
                 await self._handle_traditional_tools(list(traditional_tools.values()),
                                                      assistant_text=clean_text, reasoning=assistant_reasoning,
-                                                     assistant_content=anthropic_content)
+                                                     assistant_content=anthropic_content,
+                                                     anthropic_source=anthropic_source)
             if parser_error_message:
                 self.messages.append({"role": "user", "content":
                     f"原生工具之后的文本命令格式错误，未执行：{parser_error_message}。请根据回执继续。"})
@@ -1756,12 +1773,14 @@ class AgentLoop:
             command_queue.enqueue(cmd)
         return dispatched, AbortReason.NONE
 
-    def _append_anthropic_content(self, content):
+    def _append_anthropic_content(self, content, anthropic_source):
         """Keep closed blocks on interruption; unexecuted native calls have no result."""
         if content is not None:
             blocks = [block for block in content if block['type'] != 'tool_use']
             if blocks:
                 message = {'role': 'assistant', 'content': blocks}
+                if anthropic_source and any(block['type'] in ANTHROPIC_THINKING_BLOCKS for block in blocks):
+                    message[ANTHROPIC_THINKING_SOURCE] = anthropic_source
                 self.messages.append(message)
                 return message
 
@@ -2196,11 +2215,11 @@ class AgentLoop:
         return False
 
     async def _handle_traditional_tools(self, tool_calls: list[dict], *, assistant_text='', reasoning='',
-                                        assistant_content=None):
+                                        assistant_content=None, anthropic_source=None):
         """处理传统 tool_use（read 等），支持分片参数和多工具并发返回。"""
         # Tool-event snapshots retain signed state before execution. Until all
         # results exist, omit tool_use blocks so interruption leaves no orphan calls.
-        assistant_message = self._append_anthropic_content(assistant_content)
+        assistant_message = self._append_anthropic_content(assistant_content, anthropic_source)
         normalized = []
         results = []
         batch_failed = False
@@ -2246,7 +2265,7 @@ class AgentLoop:
             })
 
         # 添加到 messages（OpenAI 格式）
-        if self.config.provider.format == "openai":
+        if assistant_content is None and self.config.provider.format == "openai":
             self.messages.append({
                 "role": "assistant",
                 "content": assistant_text or None,

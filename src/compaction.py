@@ -13,6 +13,7 @@ from typing import Any
 
 from .context_budget import estimate_message_tokens
 from .conversation import ConversationContext
+from .message_projection import ANTHROPIC_THINKING_BLOCKS
 
 
 COMPACTION_HEADER = "[THINKFLOW COMPACTED CONTEXT]"
@@ -144,6 +145,8 @@ def compact_messages(
     if not older:
         return list(messages), stats
 
+    # Existing entries are plain, possibly clipped text. Retain them verbatim;
+    # only newly summarized messages still have provider block boundaries.
     entries = list(history.summary_entries)
     count = history.compacted_messages
     pinned = {position: ref for position, ref in sorted(active_positions.items()) if position < split_at}
@@ -304,6 +307,10 @@ def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int
         parts.append(f"tool_call_id={message.get('tool_call_id')}")
 
     content = message.get("content")
+    if role == "assistant" and isinstance(content, list):
+        # A flattened provider block could replay to a different endpoint as
+        # ordinary summary text, outside the wire projection's source check.
+        content = [block for block in content if block.get("type") not in ANTHROPIC_THINKING_BLOCKS] or None
     if content not in (None, ""):
         parts.append(f"content={_clip(_content_to_text(content), max_chars)}")
 

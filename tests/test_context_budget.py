@@ -10,7 +10,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.compaction import CompactionConfig, compact_messages
+from src.compaction import COMPACTION_HEADER, CompactionConfig, compact_messages
 from src.context_budget import estimate_message_tokens, estimate_request_tokens
 from src.conversation import ConversationContext
 from src.agent_loop import AgentConfig, AgentLoop
@@ -76,6 +76,41 @@ class ContextBudgetTests(unittest.TestCase):
                 compacted, stats = compact_messages([old, *batch], config, force=True)
                 self.assertEqual(stats.compacted_messages, 1)
                 self.assertEqual(compacted[1:], batch)
+
+    def test_anthropic_summary_keeps_text_and_tools_without_flattening_thinking(self):
+        older_entry = '1. role=assistant | content=old prose with clipped signature-like text'
+        older_summary = COMPACTION_HEADER + '\n' + older_entry
+        reasoning = [
+            {'type': 'thinking', 'thinking': 'synthetic-hidden-thinking', 'signature': 'synthetic-hidden-signature'},
+            {'type': 'redacted_thinking', 'data': 'synthetic-hidden-redaction'},
+        ]
+        source = {'role': 'assistant', 'content': [*reasoning,
+            {'type': 'text', 'text': 'Visible answer before tool.'},
+            {'type': 'tool_use', 'name': 'read', 'id': 'read-older', 'input': {'path': 'older.txt'}},
+        ]}
+        result = {'role': 'user', 'content': [
+            {'type': 'tool_result', 'tool_use_id': 'read-older', 'content': 'Visible tool result.'},
+        ]}
+        tail = [{'role': 'user', 'content': 'Current input.'}, {'role': 'assistant', 'content': 'Current answer.'}]
+        messages = [{'role': 'user', 'content': older_summary}, source, result, *tail]
+        config = CompactionConfig(max_messages=4, keep_recent_messages=2)
+
+        def compact(force):
+            history = ConversationContext(summary=older_summary, summary_entries=[older_entry], compacted_messages=1)
+            return compact_messages(messages, config, force=force, history=history)
+
+        for force in (False, True):
+            with self.subTest(force=force):
+                compacted, stats = compact(force)
+                self.assertTrue(stats.changed)
+                self.assertEqual(compacted, compact(force)[0])
+                self.assertEqual(compacted[1:], tail)
+                summary = compacted[0]['content']
+                self.assertNotIn('synthetic-hidden-', summary)
+                for visible in (older_entry, 'Visible answer before tool.', 'Visible tool result.',
+                                '"type":"tool_use"', '"id":"read-older"', '"tool_use_id":"read-older"', 'older.txt'):
+                    self.assertIn(visible, summary)
+        self.assertEqual(source['content'][:2], reasoning)
 
     def test_current_execution_input_is_pinned_and_latest_message_is_kept(self):
         history = ConversationContext()

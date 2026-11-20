@@ -13,7 +13,7 @@ from src.agent_loop import AgentConfig, AgentLoop
 from src.compaction import CompactionConfig
 from src.desktop_service import DesktopService
 from src.feedback import project_read_results, with_observation
-from src.message_projection import project_messages
+from src.message_projection import ANTHROPIC_THINKING_SOURCE, project_messages
 from src.provider import ProviderConfig
 
 
@@ -31,14 +31,24 @@ class MessageProjectionTests(unittest.TestCase):
             {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'a',
                 'is_error': True, 'content': receipt('a', '完整错误', 'failed')},
                 {'type': 'text', 'text': '追加要求'}]}]
+        legacy = copy.deepcopy(anthropic)
+        visible_blocks = legacy[0]['content'][2:]
+        self.assertEqual(project_messages(legacy, 'anthropic', anthropic_source='source-a'),
+                         [{'role': 'assistant', 'content': visible_blocks}, legacy[1]])
+        anthropic[0][ANTHROPIC_THINKING_SOURCE] = 'source-a'
         original = copy.deepcopy(anthropic)
-        self.assertEqual(project_messages(anthropic, 'anthropic'), anthropic)
+        self.assertEqual(project_messages(anthropic, 'anthropic', anthropic_source='source-a'), legacy)
+        switched = project_messages(anthropic, 'anthropic', anthropic_source='source-b')
+        self.assertEqual(switched, [{'role': 'assistant', 'content': visible_blocks}, legacy[1]])
+        self.assertEqual(project_messages([{'role': 'assistant', 'content': legacy[0]['content'][:2]}],
+                                          'anthropic', anthropic_source='source-a'), [])
         openai = project_messages(anthropic, 'openai')
         self.assertEqual(openai[0]['tool_calls'][0]['id'], 'a')
         self.assertEqual(openai[1]['content'], receipt('a', '完整错误', 'failed'))
         self.assertEqual(openai[2]['content'], [{'type': 'text', 'text': '追加要求'}])
         self.assertNotIn('opaque', json.dumps(openai))
         self.assertNotIn('private', json.dumps(openai))
+        self.assertNotIn(ANTHROPIC_THINKING_SOURCE, json.dumps(openai))
         self.assertEqual(anthropic, original)
         native_openai = [{'role': 'assistant', 'content': 'answer', 'reasoning_content': 'private'}]
         self.assertEqual(project_messages(native_openai, 'openai'), native_openai)

@@ -4,12 +4,13 @@ from __future__ import annotations
 import json
 
 
-def project_messages(messages: list[dict], target_format: str, *, delivered_reads: set[str] | None = None) -> list[dict]:
-    """Keep history intact, including reasoning which only its provider can replay.
+ANTHROPIC_THINKING_SOURCE = '_thinkflow_anthropic_thinking_source'
+ANTHROPIC_THINKING_BLOCKS = ('thinking', 'redacted_thinking')
 
-    This covers the text and native tool messages emitted by AgentLoop. Native
-    messages keep their fields verbatim; only foreign tool/reasoning forms change.
-    """
+
+def project_messages(messages: list[dict], target_format: str, *, anthropic_source: str | None = None,
+                     delivered_reads: set[str] | None = None) -> list[dict]:
+    """Project history without editing it. Replay opaque Anthropic blocks only to their source."""
     projected: list[dict] = []
     for original in messages:
         if delivered_reads is not None:
@@ -24,14 +25,23 @@ def project_messages(messages: list[dict], target_format: str, *, delivered_read
                     header = text.partition('\n')[0]
                     if header.startswith('[THINKFLOW RECEIPT ') and 'tool="read" status="success"' in header:
                         delivered_reads.add(native_id)
-        message = ({key: value for key, value in original.items() if key != '_thinkflow_reads'}
-                   if '_thinkflow_reads' in original else original)
+        message = ({key: value for key, value in original.items()
+                    if key not in ('_thinkflow_reads', ANTHROPIC_THINKING_SOURCE)}
+                   if '_thinkflow_reads' in original or ANTHROPIC_THINKING_SOURCE in original else original)
         content = message.get('content')
         if isinstance(content, list) and any('_thinkflow_reads' in block for block in content):
             content = [{key: value for key, value in block.items() if key != '_thinkflow_reads'}
                        for block in content]
             message = {**message, 'content': content}
         if target_format == 'anthropic':
+            if (message.get('role') == 'assistant' and isinstance(content, list)
+                    and (anthropic_source is None or original.get(ANTHROPIC_THINKING_SOURCE) != anthropic_source)):
+                visible = [block for block in content if block.get('type') not in ANTHROPIC_THINKING_BLOCKS]
+                if len(visible) != len(content):
+                    if not visible:
+                        continue
+                    content = visible
+                    message = {**message, 'content': content}
             if message.get('role') == 'tool':
                 block = {'type': 'tool_result', 'tool_use_id': message['tool_call_id'],
                          'content': content}

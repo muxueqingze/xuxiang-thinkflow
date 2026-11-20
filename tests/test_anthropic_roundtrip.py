@@ -1,16 +1,20 @@
 """Anthropic wire blocks survive real SSE consumption, tool turns and snapshots."""
 import asyncio
 import copy
+from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import httpx
 
 from src.agent_loop import AgentConfig, AgentLoop
+from src.cli import handle_slash_command
 from src.compaction import CompactionConfig
-from src.provider import ProviderConfig
+from src.message_projection import ANTHROPIC_THINKING_SOURCE
+from src.provider import ProviderConfig, ProviderProfileConfig
 from src.session import SessionStore
 
 
@@ -71,6 +75,69 @@ class AnthropicRoundtripTests(unittest.IsolatedAsyncioTestCase):
         await agent.client.aclose()
         agent.client = httpx.AsyncClient(base_url='http://127.0.0.1:1', transport=httpx.MockTransport(receive))
         return agent
+
+    async def test_thinking_replay_requires_matching_model_profile_endpoint_and_path(self):
+        signed = {'type': 'thinking', 'thinking': 'fixture summary', 'signature': 'fixture signature'}
+        redacted = {'type': 'redacted_thinking', 'data': 'fixture redaction'}
+        visible = {'type': 'text', 'text': 'Visible answer.'}
+        initial = block_events(0, signed) + block_events(1, redacted) + block_events(2, visible) + finish()
+        subsequent = block_events(0, {'type': 'text', 'text': 'Follow-up answer.'}) + finish()
+        requests = []
+
+        def receive(request):
+            requests.append(request)
+            return httpx.Response(200, stream=EventStream(initial if len(requests) == 1 else subsequent))
+
+        def mock_client(agent):
+            return httpx.AsyncClient(base_url=agent.config.provider.base_url, headers=agent._build_headers(),
+                                     transport=httpx.MockTransport(receive))
+
+        alpha = ProviderProfileConfig(name='alpha', format='anthropic', model='fixture-a', max_tokens=2048,
+            base_url='https://fixture-user:fixture-password@alpha.invalid/prefix', api_key='fixture-api-key',
+            api_path='/v1/messages?route=fixture-query-value')
+        provider = ProviderConfig(profile_name=alpha.name, format=alpha.format, base_url=alpha.base_url,
+            api_path=alpha.api_path, api_key=alpha.api_key, model=alpha.model, max_tokens=alpha.max_tokens,
+            provider_profiles=[alpha])
+        with patch.object(AgentLoop, '_new_http_client', mock_client), patch('src.cli.renderer.render_info'):
+            agent = AgentLoop(AgentConfig(cwd=self.directory.name, provider=provider,
+                                         compaction=CompactionConfig(enabled=False)), event_sink=lambda _: None)
+            self.agents.append(agent)
+            await agent.run('First prompt.')
+            stored = next(m for m in agent.messages if m['role'] == 'assistant')
+            self.assertEqual(stored['content'], [signed, redacted, visible])
+            fingerprint = stored[ANTHROPIC_THINKING_SOURCE]
+            self.assertRegex(fingerprint, r'^[0-9a-f]{64}$')
+            snapshot = json.dumps(agent.to_snapshot())
+            for secret in ('fixture-user', 'fixture-password', 'fixture-api-key', 'fixture-query-value'):
+                self.assertNotIn(secret, snapshot)
+
+            selections = (
+                (alpha, 'fixture-a', True),
+                (alpha, 'fixture-b', False),
+                (replace(alpha, name='alias'), 'fixture-a', False),
+                (replace(alpha, base_url='https://other.invalid/prefix'), 'fixture-a', False),
+                (replace(alpha, api_path='/other/messages'), 'fixture-a', False),
+                (replace(alpha, api_path='/v1/messages?route=other'), 'fixture-a', False),
+                (alpha, 'fixture-a', True),
+            )
+            for profile, model, replay in selections:
+                with self.subTest(profile=profile.name, host=httpx.URL(profile.base_url).host,
+                                  path=profile.api_path, model=model):
+                    provider.provider_profiles = [profile]
+                    self.assertTrue(handle_slash_command(f'/model {profile.name}/{model}', agent))
+                    count = len(requests)
+                    await agent.run('Follow-up prompt.')
+                    self.assertEqual(len(requests), count + 1)
+                    request = requests[-1]
+                    self.assertEqual(request.url.host, httpx.URL(profile.base_url).host)
+                    self.assertEqual(request.url.raw_path.decode('ascii'), '/prefix' + profile.api_path)
+                    body = json.loads(request.content)
+                    self.assertEqual(body['model'], model)
+                    sent = next(m for m in body['messages'] if m['role'] == 'assistant')
+                    self.assertEqual(sent, {'role': 'assistant', 'content':
+                                            [signed, redacted, visible] if replay else [visible]})
+                    self.assertNotIn(fingerprint, request.content.decode())
+                    self.assertEqual(stored['content'], [signed, redacted, visible])
 
     async def test_trailing_text_intents_preserve_closed_native_results(self):
         frames = block_events(0, {'type': 'tool_use', 'id': 'reader', 'name': 'read', 'input': {}}, [
@@ -192,6 +259,23 @@ class AnthropicRoundtripTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next(m for m in restored.build_request_body('')['messages']
                               if m['role'] == 'assistant')['content'], expected)
 
+        legacy_snapshot = store.load()
+        restored.load_snapshot(legacy_snapshot)
+        continued = restored.build_request_body('')['messages']
+        legacy = next(m for m in legacy_snapshot['messages'] if m['role'] == 'assistant')
+        legacy.pop(ANTHROPIC_THINKING_SOURCE)
+        restored.load_snapshot(legacy_snapshot)
+        projected = restored.build_request_body('')['messages']
+        assistant = next(m for m in projected if m['role'] == 'assistant')
+        self.assertEqual(assistant['content'], [block for block in expected if block['type'] in ('text', 'tool_use')])
+        projected_results = [block for m in projected if isinstance(m['content'], list)
+                             for block in m['content'] if block['type'] == 'tool_result']
+        continued_results = [block for m in continued if isinstance(m['content'], list)
+                             for block in m['content'] if block['type'] == 'tool_result']
+        self.assertEqual([block['tool_use_id'] for block in projected_results], ['read-1', 'read-2'])
+        self.assertEqual(projected_results, continued_results)
+        self.assertEqual(legacy['content'], expected)
+
     async def test_cancel_during_native_execution_keeps_signed_prefix_once(self):
         signed = {'type': 'thinking', 'thinking': '', 'signature': 'native-cancel-signature'}
         frames = block_events(0, signed) + block_events(1, {
@@ -208,7 +292,9 @@ class AnthropicRoundtripTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         snapshot = json.loads(json.dumps(agent.to_snapshot()))
-        self.assertEqual([m['content'] for m in snapshot['messages'] if m['role'] == 'assistant'], [[signed]])
+        assistant = [m for m in snapshot['messages'] if m['role'] == 'assistant']
+        self.assertEqual([m['content'] for m in assistant], [[signed]])
+        self.assertIn(ANTHROPIC_THINKING_SOURCE, assistant[0])
         self.assertEqual([record.status for record in agent.context.records], ['cancelled'])
 
     async def test_closed_invalid_native_arguments_keep_existing_failure_receipt(self):
