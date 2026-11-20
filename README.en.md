@@ -283,4 +283,6 @@ Use [GitHub Issues](https://github.com/muxueqingze/xuxiang-thinkflow/issues) for
 
 ## Current desktop source
 
+The development source supports opt-in local plugin directories across CLI, Desktop and the Python SDK. A package can provide command tools and skills. The default plugin list is empty. [Plugin manifest and working example](docs/plugins.md)
+
 The desktop now exposes model, permission, and reasoning controls beside the composer, with context details on demand, full-screen searchable settings, real tool and skill catalogs, inline Git patches, multiple file tabs, and workspace-scoped PowerShell terminals. Panels resize without losing state. The default CLI and full-screen TUI share verbatim input queues and await cancellation and snapshot saving on exit. Reasoning controls map to DeepSeek effort, explicit OpenAI-compatible effort, or Anthropic token budgets. [Desktop guide](docs/desktop.md) · [Reference study](docs/research/zcode-interaction-20261111.md) · [Current interaction milestone](docs/interaction-handoff.md). Published npm and older portable builds are separate from these source changes.

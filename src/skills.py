@@ -41,9 +41,10 @@ class SkillInfo:
 class SkillManager:
     """Discover and read local SKILL.md files with a small context budget."""
 
-    def __init__(self, cwd: str, config: SkillConfig):
+    def __init__(self, cwd: str, config: SkillConfig, *, plugin_roots=()):
         self.cwd = os.path.abspath(os.path.expanduser(cwd))
         self.config = config
+        self.plugin_roots = plugin_roots
         self._cache: list[SkillInfo] | None = None
 
     def list_skills(self, query: str = "", max_results: int = 80) -> list[SkillInfo]:
@@ -169,6 +170,7 @@ class SkillManager:
             roots.append((path, "config"))
         # Bundled skills ship with the package and always sit after user roots,
         # so a user skill with the same name overrides the built-in one.
+        roots.extend(self.plugin_roots)
         roots.append((bundled_skills_root(), "builtin"))
         return roots
 

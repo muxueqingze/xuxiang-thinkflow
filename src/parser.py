@@ -113,6 +113,13 @@ OPEN_TAG_RE = build_open_tag_re(allow_legacy_tags=True)
 EDIT_DIVIDER_RE = re.compile(r'</old>\s*<new>')
 
 
+def command_tag_prefixes(allow_legacy_tags: bool, plugin_tools: tuple[str, ...]) -> tuple[str, ...]:
+    prefixes = tuple(f"<tf-{tool}" for tool in (*TOOLS, *plugin_tools))
+    if allow_legacy_tags:
+        prefixes += tuple(f"<{tool}" for tool in TOOLS)
+    return prefixes
+
+
 class StreamingParser:
     """
     流式命令块解析器。
@@ -128,14 +135,18 @@ class StreamingParser:
         incomplete = parser.flush()  # 检查残留
     """
 
-    def __init__(self, allow_legacy_tags: bool = True, *, check_receipt: Callable[[str], bool] | None = None):
+    def __init__(self, allow_legacy_tags: bool = True, *, check_receipt: Callable[[str], bool] | None = None,
+                 plugin_tools: tuple[str, ...] = ()):
         self.buffer: str = ""
         self.errors: list[ParseError] = []
         self._seen_ids: set[str] = set()
         self._seen_ids_order: deque[str] = deque()
         self._check_receipt = check_receipt
         self.allow_legacy_tags = allow_legacy_tags
-        self._open_tag_re = build_open_tag_re(allow_legacy_tags)
+        self.tools = (*TOOLS, *plugin_tools)
+        self.json_tools = (*JSON_TOOLS, *plugin_tools)
+        self.tag_prefixes = command_tag_prefixes(allow_legacy_tags, plugin_tools)
+        self.tag_start_re = re.compile('(?:' + '|'.join(map(re.escape, self.tag_prefixes)) + r')(?=[\s/>]|$)')
 
     def feed(self, text: str) -> list[Command]:
         """
@@ -250,15 +261,8 @@ class StreamingParser:
 
     def _find_open_start(self) -> Optional[int]:
         """Find the first executable ThinkFlow tag candidate in the buffer."""
-        best: Optional[int] = None
-        starts = [f"<tf-{tool}" for tool in TOOLS]
-        if self.allow_legacy_tags:
-            starts.extend(f"<{tool}" for tool in TOOLS)
-        for needle in starts:
-            pos = self.buffer.find(needle)
-            if pos >= 0 and (best is None or pos < best):
-                best = pos
-        return best
+        match = self.tag_start_re.search(self.buffer)
+        return match.start() if match else None
 
     def _keep_possible_tag_tail(self) -> None:
         last_lt = self.buffer.rfind("<")
@@ -271,10 +275,7 @@ class StreamingParser:
     def _is_potential_tag_prefix(self, tail: str) -> bool:
         if not tail or tail == "<":
             return True
-        starts = [f"<tf-{tool}" for tool in TOOLS]
-        if self.allow_legacy_tags:
-            starts.extend(f"<{tool}" for tool in TOOLS)
-        return any(start.startswith(tail) or tail.startswith(start) for start in starts)
+        return any(prefix.startswith(tail) for prefix in self.tag_prefixes)
 
     def _parse_open_tag(self, start: int) -> Optional[tuple[str, str, str, bool, int]]:
         tag_end = self._find_unquoted_gt(start)
@@ -298,7 +299,7 @@ class StreamingParser:
             tool = name[3:]
         elif not self.allow_legacy_tags:
             return None
-        if tool not in TOOLS:
+        if tool not in self.tools:
             return None
         return tool, prefix, attrs_str.strip(), self_closing, tag_end + 1
 
@@ -448,7 +449,7 @@ class StreamingParser:
                 setattr(command, name, number)
 
         # 按工具处理正文
-        if tool in ("write", "append", *JSON_TOOLS):
+        if tool in ("write", "append") or tool in self.json_tools:
             command.content = _unescape_command_tags(content or "")
 
         elif tool == "python":

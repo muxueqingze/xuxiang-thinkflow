@@ -7,7 +7,7 @@ if/elif chain.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable
 import uuid
 
@@ -75,6 +75,7 @@ class ToolSpec:
     risk: str = TOOL_RISK_LOW
     handler: ToolHandler | None = None
     pass_call_id: bool = False
+    available: Callable[[], bool] | None = None
 
     def without_handler(self) -> dict:
         return {
@@ -90,23 +91,21 @@ class ToolRegistry:
     def __init__(self):
         self._tools: dict[str, ToolSpec] = {}
 
-    def register(self, spec: ToolSpec, handler: ToolHandler, *, pass_call_id: bool = False) -> None:
-        self._tools[spec.name] = ToolSpec(
-            name=spec.name,
-            description=spec.description,
-            parameters=spec.parameters,
-            kind=spec.kind,
-            flow=spec.flow,
-            risk=spec.risk,
-            handler=handler,
-            pass_call_id=pass_call_id,
-        )
+    def register(self, spec: ToolSpec, handler: ToolHandler, *, pass_call_id: bool | None = None) -> None:
+        self._tools[spec.name] = replace(spec, handler=handler,
+                                         pass_call_id=spec.pass_call_id if pass_call_id is None else pass_call_id)
 
     def has(self, name: str) -> bool:
         return name in self._tools
 
-    def schemas(self, *, exclude=()) -> list[dict]:
-        return [tool.without_handler() for name, tool in self._tools.items() if name not in exclude]
+    def available_names(self, *, allow=(), deny=()) -> set[str]:
+        return {name for name, spec in self._tools.items()
+                if (not allow or name in allow) and name not in deny
+                and (spec.available is None or spec.available())}
+
+    def schemas(self, *, names=None, exclude=()) -> list[dict]:
+        return [tool.without_handler() for name, tool in self._tools.items()
+                if (names is None or name in names) and name not in exclude]
 
     def kind(self, name: str) -> str:
         spec = self._tools.get(name)
@@ -139,7 +138,7 @@ class ToolRegistry:
     def risk_map(self) -> dict[str, str]:
         return {name: spec.risk for name, spec in self._tools.items()}
 
-    def openai_tools(self) -> list[dict]:
+    def openai_tools(self, *, names=None) -> list[dict]:
         return [
             {
                 "type": "function",
@@ -149,17 +148,17 @@ class ToolRegistry:
                     "parameters": schema["parameters"],
                 },
             }
-            for schema in self.schemas()
+            for schema in self.schemas(names=names)
         ]
 
-    def anthropic_tools(self) -> list[dict]:
+    def anthropic_tools(self, *, names=None) -> list[dict]:
         return [
             {
                 "name": schema["name"],
                 "description": schema["description"],
                 "input_schema": schema["parameters"],
             }
-            for schema in self.schemas()
+            for schema in self.schemas(names=names)
         ]
 
     async def execute(self, name: str, tool_input: dict, *, call_id: str = "") -> ToolResult | ExecutionResult:

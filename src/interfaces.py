@@ -51,6 +51,10 @@ class ImageGenerationConfig:
     timeout_seconds: float = 180.0
     allow_outside_cwd: bool = False
 
+    def available(self) -> bool:
+        return self.enabled and bool((self.provider == "command" and self.command) or
+                                     (self.provider == "webhook" and self.webhook_url))
+
     @classmethod
     def from_config(cls, data: dict) -> "ImageGenerationConfig":
         image = ((data.get("interfaces", {}) or {}).get("image_generation", {}) or {})
@@ -104,6 +108,7 @@ class InterfaceConfig:
     web: WebInterfaceConfig = field(default_factory=WebInterfaceConfig)
     image_generation: ImageGenerationConfig = field(default_factory=ImageGenerationConfig)
     custom_tools: list[CustomToolConfig] = field(default_factory=list)
+    plugins: list[str] = field(default_factory=list)
 
     @classmethod
     def from_config(cls, data: dict) -> "InterfaceConfig":
@@ -111,6 +116,7 @@ class InterfaceConfig:
         return cls(
             web=WebInterfaceConfig.from_config(data),
             image_generation=ImageGenerationConfig.from_config(data),
+            plugins=list(interfaces.get("plugins", [])),
             custom_tools=[
                 CustomToolConfig.from_config(item)
                 for item in (interfaces.get("custom_tools", []) or [])

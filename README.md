@@ -12,6 +12,8 @@ Language: [中文](README.md) | [English](README.en.md)
 
 日常开发与发布使用 `main`。[待发布改动](docs/unreleased.md) · [参与贡献](CONTRIBUTING.md) · [仓库管理](docs/repository-management.md) · [私密漏洞报告](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new)
 
+在开发版中，CLI、SDK 和 Desktop 可显式启用同一个本地插件包。默认零插件。[编写并启用第一个插件](docs/plugins.md)
+
 续想 ThinkFlow 是一个实验性流式工具调用 agent harness。它验证一个核心判断：并不是所有工具调用都应该成为模型回合边界。
 
 0.10.0 将可预测计划更新接入同一流式链，搜索遵循项目忽略规则；支持运行中补充要求，以及复用现有计划的可选阶段上下文。正常无补充路径的请求正文和次数保持一致。[本轮改动与验证](docs/release-0.10.0.md)

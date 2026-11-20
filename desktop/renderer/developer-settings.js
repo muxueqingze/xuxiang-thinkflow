@@ -41,7 +41,15 @@ function initializeDeveloperSettings() {
   }
 
   const tools = makePage('extensions', '工具', '搜索工具');
-  tools.heading.append(element('p', '', '此处设置向模型开放的原生工具。流式入口仍按当前执行权限运行。'));
+  const pluginSettings = element('details', 'skill-discovery-settings');
+  const pluginLabel = element('label', '', '插件目录');
+  const pluginPaths = element('textarea');
+  pluginPaths.rows = 3;
+  pluginPaths.dataset.runtimePath = 'interfaces.plugins';
+  pluginPaths.dataset.kind = 'lines';
+  pluginLabel.append(pluginPaths, element('span', 'field-hint', '每行一个包含 thinkflow-plugin.json 的目录。相对路径从当前工作区解析。'));
+  pluginSettings.append(element('summary', '', '配置本地插件'), pluginLabel);
+  tools.heading.after(pluginSettings);
   const skills = makePage('skills', '技能', '搜索技能');
   skills.heading.append(element('p', '', '浏览当前工作区可用的本地技能。'));
   const skillConfig = element('div', 'form-grid');
@@ -120,11 +128,11 @@ function initializeDeveloperSettings() {
       else if (!nativeSwitch.checked) nativeStatus = '原生总开关关闭';
       else if (!catalog.enable_native_tools) nativeStatus = '原生总开关待保存';
       details.append(element('strong', '', tool.name), element('p', 'field-hint', description.length > 180 ? `${description.slice(0, 180)}…` : description),
-        element('p', 'field-hint', [tool.text_protocol ? '有流式入口' : '', nativeStatus, tool.extension ? '扩展工具' : ''].filter(Boolean).join(' · ')));
-      const label = element('label', 'checkbox-label', '允许原生');
+        element('p', 'field-hint', [tool.text_protocol ? '有流式入口' : '', nativeStatus, tool.plugin || (tool.extension ? '扩展工具' : '')].filter(Boolean).join(' · ')));
+      const label = element('label', 'checkbox-label', tool.plugin ? '允许插件工具' : '允许原生');
       const checkbox = element('input');
       checkbox.type = 'checkbox';
-      checkbox.setAttribute('aria-label', `允许原生工具 ${tool.name}`);
+      checkbox.setAttribute('aria-label', `${tool.plugin ? '允许插件工具' : '允许原生工具'} ${tool.name}`);
       checkbox.checked = !excluded && !denied;
       checkbox.disabled = !lists || !!excluded;
       checkbox.addEventListener('change', () => {

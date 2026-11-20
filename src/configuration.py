@@ -35,6 +35,9 @@ def validate_runtime_settings(config: dict) -> None:
     for key in ('compaction', 'context', 'interfaces', 'tool_protocol'):
         if key in config and config[key] is not None and not isinstance(config[key], dict):
             raise ValueError(f'{key} must be a configuration object or null')
+    plugins = (config.get('interfaces') or {}).get('plugins', [])
+    if not isinstance(plugins, list) or not all(isinstance(path, str) and path.strip() for path in plugins):
+        raise ValueError('interfaces.plugins must be a list of plugin directories')
     for key in ('native_tools', 'disabled_native_tools'):
         if key in config:
             value = config[key]

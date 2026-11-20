@@ -2,21 +2,20 @@
 
 import re
 
-from .parser import TOOLS
+from .parser import command_tag_prefixes
 
 
 class _MarkdownCommandStream:
-    def __init__(self, allow_legacy_tags: bool, *, visible: bool):
+    def __init__(self, allow_legacy_tags: bool, *, visible: bool, plugin_tools: tuple[str, ...]):
         self._visible = visible
-        self._tag_prefixes = [f"<tf-{tool}" for tool in TOOLS]
-        if allow_legacy_tags:
-            self._tag_prefixes.extend(f"<{tool}" for tool in TOOLS)
+        self._tag_prefixes = command_tag_prefixes(allow_legacy_tags, plugin_tools)
         self._start_re = re.compile(
             r"<(?P<name>" + "|".join(re.escape(prefix[1:]) for prefix in self._tag_prefixes) + r")(?=\s|/?>)"
         )
         self.reset()
 
     def feed(self, text: str) -> str:
+        self.command_ends.clear()
         lines = text.split("\n")
         out = [self._feed_line_piece(line + "\n", ended=True) for line in lines[:-1]]
         if lines[-1]:
@@ -24,12 +23,13 @@ class _MarkdownCommandStream:
         return "".join(out)
 
     def flush(self) -> str:
+        self.command_ends.clear()
         return self._feed_line_piece("", ended=True)
 
     def reset(self):
         self._line_prefix = ""
-        self._source_end = 0
-        self.command_ends: dict[str, int] = {}
+        self.source_end = 0
+        self.command_ends: list[int] = []
         self._pass_line = None
         self._fence_marker = ""
         self._inline_width = 0
@@ -39,7 +39,7 @@ class _MarkdownCommandStream:
         self._close_tail = ""
 
     def _feed_line_piece(self, text: str, *, ended: bool) -> str:
-        self._source_end += len(text)
+        self.source_end += len(text)
         if self._pass_line is None:
             text = self._line_prefix + text
             self._line_prefix = ""
@@ -52,14 +52,14 @@ class _MarkdownCommandStream:
             out = text if self._visible else ""
         else:
             line = text.removesuffix("\n")
-            line_end = self._source_end - int(text.endswith("\n"))
+            line_end = self.source_end - int(text.endswith("\n"))
             out = self._feed_plain(line, line_end)
             if ended:
                 if self._visible and self._backticks:
                     ticks = "`" * self._backticks
                     out += ticks if self._inline_width else self._track_commands(ticks, line_end)
                 if text.endswith("\n"):
-                    out += self._track_commands("\n", self._source_end)
+                    out += self._track_commands("\n", self.source_end)
         if ended:
             # An unclosed inline example is scoped to the current logical line.
             self._inline_width = self._backticks = 0
@@ -145,8 +145,7 @@ class _MarkdownCommandStream:
                     self._close_tail = text[-(len(self._active_close) - 1):]
                     break
                 text = text[end + len(self._active_close):]
-                tool = self._active_close[2:-1].removeprefix("tf-")
-                self.command_ends[tool] = end_offset - len(text)
+                self.command_ends.append(end_offset - len(text))
                 self._active_close = self._close_tail = ""
                 continue
             match = self._start_re.search(text)
@@ -180,8 +179,7 @@ class _MarkdownCommandStream:
             if not text[match.start():end].rstrip().endswith("/"):
                 self._active_close = f"</{match.group('name')}>"
             else:
-                tool = match.group('name').removeprefix("tf-")
-                self.command_ends[tool] = end_offset - len(text) + end + 1
+                self.command_ends.append(end_offset - len(text) + end + 1)
             text = text[end + 1:]
         return "".join(visible) if self._visible else original
 
@@ -189,8 +187,8 @@ class _MarkdownCommandStream:
 class SafeTextStreamFilter(_MarkdownCommandStream):
     """Keep Markdown examples and remove live commands from visible text."""
 
-    def __init__(self, allow_legacy_tags: bool = True):
-        super().__init__(allow_legacy_tags, visible=True)
+    def __init__(self, allow_legacy_tags: bool = True, *, plugin_tools: tuple[str, ...] = ()):
+        super().__init__(allow_legacy_tags, visible=True, plugin_tools=plugin_tools)
 
     def flush(self) -> str:
         visible = super().flush()
@@ -201,11 +199,11 @@ class SafeTextStreamFilter(_MarkdownCommandStream):
 class MarkdownFenceCommandGate(_MarkdownCommandStream):
     """Exclude top-level fences and same-line inline code from live commands."""
 
-    def __init__(self, allow_legacy_tags: bool = False):
-        super().__init__(allow_legacy_tags, visible=False)
+    def __init__(self, allow_legacy_tags: bool = False, *, plugin_tools: tuple[str, ...] = ()):
+        super().__init__(allow_legacy_tags, visible=False, plugin_tools=plugin_tools)
 
 
-def strip_command_blocks(text: str, *, allow_legacy_tags: bool) -> str:
-    stream_filter = SafeTextStreamFilter(allow_legacy_tags=allow_legacy_tags)
+def strip_command_blocks(text: str, *, allow_legacy_tags: bool, plugin_tools: tuple[str, ...] = ()) -> str:
+    stream_filter = SafeTextStreamFilter(allow_legacy_tags, plugin_tools=plugin_tools)
     visible = stream_filter.feed(text) + stream_filter.flush()
     return re.sub(r"\n{3,}", "\n\n", visible).strip()

@@ -749,6 +749,8 @@ def render_interfaces(agent: AgentLoop):
     renderer.console.print(
         f"  custom     count={len(agent.config.interfaces.custom_tools)}"
     )
+    for plugin in agent.plugins:
+        renderer.console.print(f"  plugin     {plugin.name}  {plugin.directory}", markup=False)
     renderer.console.print()
 
 
@@ -1680,19 +1682,11 @@ def main():
         cwd=cwd,
     )
 
-    if args.print_system_prompt:
-        agent = create_agent(config, system_prompt, cwd=cwd)
-        try:
-            print(agent.build_system_prompt())
-        finally:
-            asyncio.run(agent.close())
-        return
-
     missing = [
         name for name in ("api_key", "base_url", "model")
         if not config.get(name)
     ]
-    if missing:
+    if missing and not args.print_system_prompt:
         renderer.render_error(
             "缺少模型配置: "
             + ", ".join(missing)
@@ -1701,7 +1695,19 @@ def main():
         sys.exit(1)
 
     autosave = not args.no_autosave
-    agent = create_agent(config, system_prompt, cwd=cwd, session_store=store if autosave else None)
+    try:
+        agent = create_agent(config, system_prompt, cwd=cwd,
+                             session_store=store if autosave and not args.print_system_prompt else None)
+    except ValueError as error:
+        renderer.render_error(f'配置错误: {error}')
+        raise SystemExit(1) from None
+
+    if args.print_system_prompt:
+        try:
+            print(agent.build_system_prompt())
+        finally:
+            asyncio.run(agent.close())
+        return
 
     if args.resume:
         if store.exists():

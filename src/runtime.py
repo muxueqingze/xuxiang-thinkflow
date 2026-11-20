@@ -249,7 +249,8 @@ def effective_config(config: dict, cwd: str = None) -> dict:
                           'profile': normalize_security_profile((config.get('security') or {}).get('profile', 'balanced'))}
     result['compaction'] = asdict(runtime.compaction)
     result['interfaces'] = {**asdict(runtime.interfaces), 'skills': asdict(runtime.skills)}
-    result['tool_protocol'] = {'allow_legacy_tags': runtime.allow_legacy_tool_tags}
+    result['tool_protocol'] = {'allow_legacy_tags': runtime.allow_legacy_tool_tags,
+                               'require_final_response': runtime.require_final_response}
     result['context'] = {'enabled': True, 'files': [], 'max_chars': 80000, **(config.get('context') or {})}
     result.setdefault('system_prompt', '')
     result.setdefault('use_builtin_system_prompt', True)

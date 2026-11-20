@@ -28,9 +28,10 @@ class RuntimeEvents:
 class RuntimeView:
     """Headless instances never touch renderer globals or stdout."""
 
-    def __init__(self, events: RuntimeEvents, *, allow_legacy_tags: bool = False):
+    def __init__(self, events: RuntimeEvents, *, allow_legacy_tags: bool = False, plugin_tools: tuple[str, ...] = ()):
         self.events = events
         self.allow_legacy_tags = allow_legacy_tags
+        self.plugin_tools = plugin_tools
 
     def __getattr__(self, name):
         terminal_method = getattr(renderer, name)
@@ -47,7 +48,7 @@ class RuntimeView:
         return render
 
     def strip_command_blocks(self, text: str) -> str:
-        return strip_command_blocks(text, allow_legacy_tags=self.allow_legacy_tags)
+        return strip_command_blocks(text, allow_legacy_tags=self.allow_legacy_tags, plugin_tools=self.plugin_tools)
 
     def newline(self):
         if self.events.sink is None:
