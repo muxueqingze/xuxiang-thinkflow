@@ -9,6 +9,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 import httpx
+from .http_client import make_async_client, make_sync_client
 
 
 DEEPSEEK_EFFORTS = ("low", "high", "max")
@@ -119,7 +120,7 @@ class AnthropicProvider:
 
     def __init__(self, config: ProviderConfig):
         self.config = config
-        self.client = httpx.AsyncClient(
+        self.client = make_async_client(
             base_url=config.base_url,
             headers={
                 "x-api-key": config.api_key,
@@ -170,7 +171,7 @@ class OpenAIProvider:
 
     def __init__(self, config: ProviderConfig):
         self.config = config
-        self.client = httpx.AsyncClient(
+        self.client = make_async_client(
             base_url=config.base_url,
             headers={
                 "Authorization": f"Bearer {config.api_key}",

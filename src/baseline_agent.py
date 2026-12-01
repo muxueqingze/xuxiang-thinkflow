@@ -13,6 +13,7 @@ import sys
 from typing import Optional
 
 import httpx
+from .http_client import make_async_client, make_sync_client
 
 from .usage_tracker import SessionUsage, TurnUsage
 
@@ -77,7 +78,7 @@ class BaselineAgent:
         self.api_key = api_key
         self.model = model
         self.cwd = cwd
-        self.client = httpx.AsyncClient(
+        self.client = make_async_client(
             base_url=base_url,
             headers={
                 "Authorization": f"Bearer {api_key}",

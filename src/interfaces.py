@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+from .http_client import make_async_client, make_sync_client
 
 from .tool_registry import ToolResult
 from .executor import Executor, ExecutionResult
@@ -236,7 +237,7 @@ class ExternalInterfaces:
     async def _get_text(self, url: str, *, max_chars: int, web: WebInterfaceConfig) -> str:
         from . import __version__
 
-        async with httpx.AsyncClient(
+        async with make_async_client(
             follow_redirects=False,
             timeout=httpx.Timeout(web.timeout_seconds, connect=10.0),
             headers={"user-agent": f"ThinkFlow/{__version__}"},
@@ -281,7 +282,7 @@ class ExternalInterfaces:
             if token:
                 headers["authorization"] = f"Bearer {token}"
         try:
-            async with httpx.AsyncClient(timeout=image.timeout_seconds) as client:
+            async with make_async_client(timeout=image.timeout_seconds) as client:
                 response = await client.post(image.webhook_url, json=payload, headers=headers)
             if response.status_code >= 400:
                 return ToolResult.failure(f"image_generate webhook HTTP {response.status_code}: {response.text[:500]}")

@@ -6,6 +6,7 @@ import time
 from urllib.parse import urlsplit
 
 import httpx
+from .http_client import make_async_client, make_sync_client
 
 from .model_registry import extract_model_ids, openai_models_path
 
@@ -30,7 +31,7 @@ async def _request(config, method, path, body=None):
     base, headers = _settings(config)
     try:
         async with asyncio.timeout(22):
-            async with httpx.AsyncClient(base_url=base, headers=headers,
+            async with make_async_client(base_url=base, headers=headers,
                                          timeout=httpx.Timeout(20, connect=10), follow_redirects=False) as client:
                 async with client.stream(method, path, json=body) as response:
                     if response.status_code != 200:

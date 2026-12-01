@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from .http_client import make_async_client, make_sync_client
 
 
 MODEL_PREFERENCE = [
@@ -82,7 +83,7 @@ def discover_openai_models(
 ) -> ModelCatalog:
     path = openai_models_path(base_url, models_path)
     try:
-        with httpx.Client(
+        with make_sync_client(
             base_url=base_url,
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=httpx.Timeout(timeout_seconds, connect=15.0),
