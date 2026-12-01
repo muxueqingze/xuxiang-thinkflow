@@ -130,7 +130,7 @@ _DSML_INVOKE_ATTR_RE = re.compile(
 )
 _DSML_ATTR_RE = re.compile(r"(\w+)\s*=\"(?P<value>[^\"]*)\"")
 _DSML_PARAM_RE = re.compile(
-    r"<｜DSML｜\s*parameter\s+name=\"(?P<name>[^\"]+)\"(?:\s+string=\"(?:true|false)\")?\s*>(?P<value>.*?)</｜DSML｜\s*parameter>",
+    r"<｜DSML｜\s*parameter\s+name=\"(?P<name>[^\"]+)\"(?:\s+string=\"(?P<strflag>true|false)\")?\s*>(?P<value>.*?)</｜DSML｜\s*parameter>",
     re.DOTALL,
 )
 
@@ -181,15 +181,53 @@ class StreamingParser:
             return []
 
         commands: list[Command] = []
-        commands.extend(self._extract_dsml_blocks())
-
         while True:
-            cmd = self._extract_next()
-            if cmd is None:
+            batch = self._extract_next_ordered()
+            if not batch:
                 break
-            commands.append(cmd)
+            commands.extend(batch)
 
         return commands
+
+    def _extract_next_ordered(self) -> list[Command]:
+        """按源顺序提取下一个协议单元（tf 命令或 DSML 调用）。
+
+        谁在缓冲区中先出现就先提取谁，保证 tf 与 DSML 混排时顺序不反；
+        tf 命令先出现时，其正文整体作为负载消费，正文中内嵌的 DSML
+        不会被误当作顶层调用执行；DSML 先出现但尚未闭合时，停在
+        边界等待后续分片，不让后面的 tf 命令越过它（否则未闭合
+        DSML 会被静默丢弃，flush 也无从报错）。
+        """
+        dsml_start = self._dsml_start()
+        tf_start = self._find_open_start()
+        if dsml_start is not None and (tf_start is None or dsml_start <= tf_start):
+            return self._extract_dsml_at(dsml_start)
+        cmd = self._extract_next()
+        return [cmd] if cmd is not None else []
+
+    def _dsml_start(self) -> Optional[int]:
+        starts = [i for i in (self.buffer.find(DSML_OPEN),
+                              self.buffer.find("<｜DSML｜ invoke")) if i >= 0]
+        return min(starts) if starts else None
+
+    def _extract_dsml_at(self, start: int) -> list[Command]:
+        if self.buffer.startswith(DSML_OPEN, start):
+            end = self.buffer.find(DSML_CLOSE, start)
+            if end < 0:
+                return []
+            block = self.buffer[start:end + len(DSML_CLOSE)]
+            self.buffer = self.buffer[:start] + self.buffer[end + len(DSML_CLOSE):]
+            return self._parse_dsml_block(block)
+        match = _DSML_INVOKE_RE.match(self.buffer, start)
+        if match is None:
+            for candidate in _DSML_INVOKE_ATTR_RE.finditer(self.buffer, start):
+                if candidate.start() == start and DSML_MARK not in candidate.group("body"):
+                    match = candidate
+                    break
+        if match is None:
+            return []
+        self.buffer = self.buffer[:start] + self.buffer[match.end():]
+        return self._parse_dsml_block(match.group(0))
 
     def flush(self) -> Optional[ParseError]:
         """
@@ -308,6 +346,10 @@ class StreamingParser:
             self.buffer = ""
             return
         tail = self.buffer[last_lt:]
+        if DSML_MARK.startswith(tail) or "</｜DSML｜".startswith(tail):
+            # DSML 开标记正好被分片切断时同样保留尾部，等待后续分片补齐。
+            self.buffer = tail
+            return
         self.buffer = tail if self._is_potential_tag_prefix(tail) else ""
 
     def _is_potential_tag_prefix(self, tail: str) -> bool:
@@ -531,39 +573,6 @@ class StreamingParser:
         return command
 
 
-    def _extract_dsml_blocks(self) -> list[Command]:
-        """提取缓冲区中完整的 DSML calls 块并翻译为 Command。
-
-        块未闭合时保持缓冲等待后续分片；块外的普通文本保留给常规解析。
-        模型偶尔会省略 calls 外层包装、直接输出裸 invoke，同样予以提取。
-        """
-        commands: list[Command] = []
-        while True:
-            start = self.buffer.find(DSML_OPEN)
-            if start < 0:
-                break
-            end = self.buffer.find(DSML_CLOSE, start)
-            if end < 0:
-                break
-            block = self.buffer[start:end + len(DSML_CLOSE)]
-            self.buffer = self.buffer[:start] + self.buffer[end + len(DSML_CLOSE):]
-            commands.extend(self._parse_dsml_block(block))
-        if DSML_OPEN in self.buffer:
-            # 存在未闭合的 calls 块：等它闭合，不能把块内未完成的
-            # invoke 当作裸 invoke 提前摘走（会截断参数）。
-            return commands
-        while True:
-            match = _DSML_INVOKE_RE.search(self.buffer)
-            if match is None:
-                for candidate in _DSML_INVOKE_ATTR_RE.finditer(self.buffer):
-                    if "<｜DSML｜" not in candidate.group("body"):
-                        match = candidate
-                        break
-            if match is None:
-                return commands
-            commands.extend(self._parse_dsml_block(match.group(0)))
-            self.buffer = self.buffer[:match.start()] + self.buffer[match.end():]
-
     def _parse_dsml_block(self, block: str) -> list[Command]:
         commands: list[Command] = []
         matches = list(_DSML_INVOKE_RE.finditer(block))
@@ -571,15 +580,22 @@ class StreamingParser:
             # 属性式变体的正文里不能含 parameter 子元素；含了说明这是标准
             # 形式尚未闭合的片段（流式分片中途），不能提前摘走。
             matches = [m for m in _DSML_INVOKE_ATTR_RE.finditer(block)
-                       if "<｜DSML｜" not in m.group("body")]
+                       if DSML_MARK not in m.group("body")]
         for match in matches:
+            errors_before = len(self.errors)
             tool = (match.group("name") or "").strip()
             if tool.startswith("tf-"):
                 tool = tool[3:]
             params = {m.group(1): m.group("value")
                       for m in _DSML_ATTR_RE.finditer(match.group("attrs") or "")}
-            params.update({m.group("name"): m.group("value")
-                           for m in _DSML_PARAM_RE.finditer(match.group("body"))})
+            typed: dict = {}
+            for m in _DSML_PARAM_RE.finditer(match.group("body")):
+                params[m.group("name")] = m.group("value")
+                if m.group("strflag") == "false":
+                    try:
+                        typed[m.group("name")] = json.loads(m.group("value"))
+                    except (ValueError, TypeError):
+                        pass
             if len(params) <= 1:
                 # 属性式变体把参数直接写在 invoke 标签的 > 之后、正文位置。
                 params.update({m.group(1): m.group("value")
@@ -588,11 +604,26 @@ class StreamingParser:
                 self.errors.append(ParseError(
                     message="DSML invoke 缺少 name 属性，无法确定工具",
                     kind="dsml_invalid", raw=block[:200]))
-                continue
-            cmd = self._build_dsml_command(tool, params, block)
+                break
+            cmd = self._build_dsml_command(tool, params, block, typed)
             if cmd is not None:
                 commands.append(cmd)
+            if len(self.errors) > errors_before:
+                # 批次内首错即停：前一条调用已畸形时，后续调用不得越过它执行。
+                break
         return commands
+
+    def note_executed_ids(self, ids) -> None:
+        """恢复会话时把 DSML 自动 id 计数器推过已执行区段。
+
+        只推进计数器，不动 _seen_ids：已执行 id 的重放/冲突判定由
+        agent 层的回执账本负责，解析器层重复登记会把合法重放
+        误判为 id 重复。
+        """
+        for value in ids:
+            text = str(value)
+            if text.isascii() and text.isdecimal() and int(text) > 800000:
+                self._dsml_seq = max(self._dsml_seq, int(text) - 800000)
 
     def _dsml_auto_id(self) -> str:
         while True:
@@ -601,13 +632,23 @@ class StreamingParser:
             if candidate not in self._seen_ids:
                 return candidate
 
-    def _build_dsml_command(self, tool: str, params: dict, raw: str) -> Optional[Command]:
+    def _build_dsml_command(self, tool: str, params: dict, raw: str,
+                            typed: Optional[dict] = None) -> Optional[Command]:
         if tool not in TOOLS:
             self.errors.append(ParseError(
                 message=f"DSML 调用了未知工具: {tool}", kind="dsml_invalid", raw=raw[:200]))
             return None
-        cmd_id = (params.get("id") or "").strip()
-        if not cmd_id or not cmd_id.isascii() or not cmd_id.isdecimal() or len(cmd_id) > 32:
+        raw_id = params.get("id")
+        if raw_id is not None and raw_id.strip():
+            cmd_id = raw_id.strip()
+            if not cmd_id.isascii() or not cmd_id.isdecimal() or len(cmd_id) > 32:
+                # 显式给出的畸形 id 必须报错，不能悄悄换成自动 id：
+                # 否则同一调用重试时会绕过防重复执行的回执校验。
+                self.errors.append(ParseError(
+                    message=f"DSML id={cmd_id!r} 不是合法的十进制 id",
+                    kind="invalid_id", raw=raw[:100]))
+                return None
+        else:
             cmd_id = self._dsml_auto_id()
         repeated = cmd_id in self._seen_ids
         if repeated and not (self._check_receipt and self._check_receipt(tool)):
@@ -651,7 +692,7 @@ class StreamingParser:
                 return None
             command.old_text, command.new_text = _unescape_command_tags(old), _unescape_command_tags(new)
         elif tool in JSON_TOOLS:
-            payload = {k: v for k, v in params.items() if k != "id"}
+            payload = {k: (typed or {}).get(k, v) for k, v in params.items() if k != "id"}
             command.content = json.dumps(payload, ensure_ascii=False)
         elif tool == "recall":
             command.ref = params.get("ref")

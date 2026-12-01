@@ -2,6 +2,7 @@
 - DSML tool calls were silently dropped (long-task phase-1 / resume deaths)
 - httpx crashed at startup on malformed proxy env (NO_PROXY with [::1])
 """
+import json
 import os
 import sys
 import unittest
@@ -117,3 +118,94 @@ class DsmlVariantTests(unittest.TestCase):
             out.extend(p.feed(sample[i:i + 17]))
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0].cmd, "cat store/orders.py")
+
+
+class CodexReviewRegressionTests(unittest.TestCase):
+    """Codex 对 PR #13 的 9 条 review 意见的回归用例。"""
+
+    def test_order_preserved_tf_before_dsml(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<tf-write id="1" path="a.txt">hello</tf-write>'
+                '<｜DSML｜ calls> <｜DSML｜ invoke name="append"> '
+                '<｜DSML｜ parameter name="path" string="true">a.txt</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="content" string="true">world</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual([c.tool for c in cmds], ["write", "append"])
+
+    def test_dsml_inside_tf_payload_not_executed(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        inner = ('<｜DSML｜ calls> <｜DSML｜ invoke name="bash"> '
+                 '<｜DSML｜ parameter name="cmd" string="true">echo hi</｜DSML｜ parameter> '
+                 '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(f'<tf-write id="1" path="doc.md">{inner}</tf-write>')
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].tool, "write")
+        self.assertIn("echo hi", cmds[0].content)
+
+    def test_unclosed_dsml_blocks_later_tf(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="write"> '
+                '<｜DSML｜ parameter name="path" string="true">x.py</｜DSML｜ parameter>'
+                '<tf-write id="1" path="a.txt">hi</tf-write>')
+        self.assertEqual(p.feed(text), [])
+        err = p.flush()
+        self.assertIsNotNone(err)
+        self.assertEqual(err.kind, "unclosed_block")
+
+    def test_batch_stops_at_first_invalid(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> '
+                '<｜DSML｜ invoke name="bash"> <｜DSML｜ parameter name="id" string="true">1</｜DSML｜ parameter> </｜DSML｜ invoke> '
+                '<｜DSML｜ invoke name="bash"> <｜DSML｜ parameter name="id" string="true">2</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="cmd" string="true">ls</｜DSML｜ parameter> </｜DSML｜ invoke> '
+                '</｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(cmds, [])
+        self.assertTrue(p.errors)
+
+    def test_typed_params_decoded_for_json_tools(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="list_files"> '
+                '<｜DSML｜ parameter name="path" string="true">.</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="recursive" string="false">false</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        payload = json.loads(cmds[0].content)
+        self.assertIs(payload["recursive"], False)
+
+    def test_malformed_explicit_id_rejected(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="bash"> '
+                '<｜DSML｜ parameter name="id" string="true">abc</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="cmd" string="true">ls</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(cmds, [])
+        self.assertEqual(p.errors[-1].kind, "invalid_id")
+
+    def test_partial_dsml_marker_survives_chunks(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        sample = DSML_BASH
+        out = []
+        for i in range(0, len(sample), 3):
+            out.extend(p.feed(sample[i:i + 3]))
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].tool, "bash")
+
+    def test_note_executed_ids_seeds_auto_id(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        p.note_executed_ids(["800001", "800002"])
+        cmds = p.feed(DSML_READS)
+        self.assertEqual([c.id for c in cmds], ["800003", "800004"])
+
+    def test_strip_dsml_blocks(self):
+        from src.text_filter import strip_dsml_blocks
+        text = "前文 " + DSML_BASH + " 后文"
+        stripped = strip_dsml_blocks(text)
+        self.assertNotIn("DSML", stripped)
+        self.assertIn("前文", stripped)
+        # 不完整的 DSML 碎片保留，协议检查仍能命中
+        frag = "x <｜DSML｜ parameter name=\"cmd\">ls"
+        self.assertIn("DSML", strip_dsml_blocks(frag))

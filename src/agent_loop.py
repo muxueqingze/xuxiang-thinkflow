@@ -2512,6 +2512,8 @@ class AgentLoop:
             restored = restored[-MAX_EXECUTED_IDS:]
         self._executed_ids = set(restored)
         self._executed_ids_order = deque(restored)
+        for _parser in (self.parser, self.text_parser):
+            _parser.note_executed_ids(self._executed_ids)
         self._command_fingerprints = {
             str(key): str(value) for key, value in data.get("command_fingerprints", {}).items()
             if str(key) in self._executed_ids

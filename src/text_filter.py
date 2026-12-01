@@ -205,7 +205,25 @@ class MarkdownFenceCommandGate(_MarkdownCommandStream):
         super().__init__(allow_legacy_tags, visible=False)
 
 
+_DSML_BLOCK_RE = re.compile(
+    r"<｜DSML｜\s*calls>.*?</｜DSML｜\s*calls>"
+    r"|<｜DSML｜\s*invoke\b.*?</｜DSML｜\s*invoke>",
+    re.DOTALL,
+)
+
+
+def strip_dsml_blocks(text: str) -> str:
+    """移除完整的 DSML 工具调用块。
+
+    完整的 DSML 块由解析器负责执行/报错，不是未执行的残片；
+    协议完整性检查（如 DeepSeek 的 DSML 正文检查）不应把已执行的
+    DSML 再判为未执行。不完整的 DSML 碎片保留，仍会被检查命中。
+    """
+    return _DSML_BLOCK_RE.sub("", text)
+
+
 def strip_command_blocks(text: str, *, allow_legacy_tags: bool) -> str:
     stream_filter = SafeTextStreamFilter(allow_legacy_tags=allow_legacy_tags)
     visible = stream_filter.feed(text) + stream_filter.flush()
+    visible = strip_dsml_blocks(visible)
     return re.sub(r"\n{3,}", "\n\n", visible).strip()
