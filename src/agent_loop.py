@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from .parser import StreamingParser, Command, TOOLS, JSON_TOOLS
+from .parser import StreamingParser, Command, TOOLS, JSON_TOOLS, DsmlIdAllocator
 from .executor import Executor, ExecutionResult, ExecutionCancelled
 from .context import ContextManager, _command_hash
 from .conversation import ConversationContext
@@ -330,8 +330,11 @@ class AgentLoop:
         def check_receipt(tool):
             return self.tool_registry.flow(tool) == TOOL_FLOW_DELAYED
 
-        self.parser = StreamingParser(config.allow_legacy_tool_tags, check_receipt=check_receipt)
-        self.text_parser = StreamingParser(config.allow_legacy_tool_tags, check_receipt=check_receipt)
+        dsml_allocator = DsmlIdAllocator()
+        self.parser = StreamingParser(config.allow_legacy_tool_tags, check_receipt=check_receipt,
+                                      dsml_allocator=dsml_allocator)
+        self.text_parser = StreamingParser(config.allow_legacy_tool_tags, check_receipt=check_receipt,
+                                           dsml_allocator=dsml_allocator)
         self.text_filter = SafeTextStreamFilter(allow_legacy_tags=config.allow_legacy_tool_tags)
         self.text_command_gate = MarkdownFenceCommandGate(allow_legacy_tags=config.allow_legacy_tool_tags)
         if event_sink is None:

@@ -4,6 +4,10 @@ import re
 
 from .parser import TOOLS
 
+_DSML_START_RE = re.compile(r"<｜DSML｜\s*(?:calls|invoke)\b")
+_DSML_CALLS_RE = re.compile(r"<｜DSML｜\s*calls\b")
+_DSML_INVOKE_NAME_RE = re.compile(r"<｜DSML｜\s*invoke\s+name=\"(?P<name>[^\"]+)\"")
+
 
 class _MarkdownCommandStream:
     def __init__(self, allow_legacy_tags: bool, *, visible: bool):
@@ -37,6 +41,9 @@ class _MarkdownCommandStream:
         self._pending_tag = ""
         self._active_close = ""
         self._close_tail = ""
+        self._dsml_close = ""
+        self._dsml_tail = ""
+        self._dsml_segment = ""
 
     def _feed_line_piece(self, text: str, *, ended: bool) -> str:
         self._source_end += len(text)
@@ -68,7 +75,7 @@ class _MarkdownCommandStream:
 
     def _classify_line(self, text: str, ended: bool) -> bool | None:
         # Once a command body opens, its line prefixes belong to the payload.
-        if self._active_close or (self._visible and self._start_re.match(self._pending_tag)):
+        if self._active_close or self._dsml_close or (self._visible and self._start_re.match(self._pending_tag)):
             return True
         start = text.lstrip()
         marker = start[:1]
@@ -138,6 +145,37 @@ class _MarkdownCommandStream:
         text = self._pending_tag + text
         self._pending_tag = ""
         while text:
+            if self._dsml_close:
+                text = self._dsml_tail + text
+                self._dsml_tail = ""
+                end = text.find(self._dsml_close)
+                if end < 0:
+                    keep = min(len(text), len(self._dsml_close) - 1)
+                    self._dsml_segment += text[:len(text) - keep] if keep else text
+                    self._dsml_tail = text[len(text) - keep:] if keep else ""
+                    break
+                consumed_end = end + len(self._dsml_close)
+                self._dsml_segment += text[:consumed_end]
+                for name_match in _DSML_INVOKE_NAME_RE.finditer(self._dsml_segment):
+                    tool = name_match.group("name")
+                    if tool.startswith("tf-"):
+                        tool = tool[3:]
+                    self.command_ends[tool] = end_offset - (len(text) - consumed_end)
+                self._dsml_segment = ""
+                self._dsml_close = ""
+                text = text[consumed_end:]
+                continue
+            dsml_match = _DSML_START_RE.search(text)
+            tf_match = self._start_re.search(text)
+            if dsml_match is not None and (tf_match is None or dsml_match.start() < tf_match.start()):
+                if self._visible:
+                    visible.append(text[:dsml_match.start()])
+                rest = text[dsml_match.start():]
+                self._dsml_close = ("</｜DSML｜ calls>" if _DSML_CALLS_RE.match(rest)
+                                    else "</｜DSML｜ invoke>")
+                self._dsml_segment = ""
+                text = rest
+                continue
             if self._active_close:
                 text = self._close_tail + text
                 end = text.find(self._active_close)
@@ -152,7 +190,9 @@ class _MarkdownCommandStream:
             match = self._start_re.search(text)
             if match is None:
                 tail = text[text.rfind("<"):] if "<" in text else ""
-                if tail and any(prefix.startswith(tail) for prefix in self._tag_prefixes):
+                if tail and (any(prefix.startswith(tail) for prefix in self._tag_prefixes)
+                             or "<｜DSML｜".startswith(tail)
+                             or re.match(r"<｜DSML｜\s*[a-z]*$", tail)):
                     self._pending_tag = tail
                 if self._visible:
                     visible.append(text[:-len(self._pending_tag)] if self._pending_tag else text)

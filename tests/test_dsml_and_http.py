@@ -209,3 +209,74 @@ class CodexReviewRegressionTests(unittest.TestCase):
         # 不完整的 DSML 碎片保留，协议检查仍能命中
         frag = "x <｜DSML｜ parameter name=\"cmd\">ls"
         self.assertIn("DSML", strip_dsml_blocks(frag))
+
+
+class CodexRound2RegressionTests(unittest.TestCase):
+    """Codex 对 8232a43 复审的 7 条意见的回归用例。"""
+
+    def test_shared_allocator_across_parsers(self):
+        from src.parser import DsmlIdAllocator
+        alloc = DsmlIdAllocator()
+        p1 = StreamingParser(allow_legacy_tags=False, dsml_allocator=alloc)
+        p2 = StreamingParser(allow_legacy_tags=False, dsml_allocator=alloc)
+        a = p1.feed(DSML_READS)
+        b = p2.feed(DSML_READS)
+        self.assertEqual([c.id for c in a], ["800001", "800002"])
+        self.assertEqual([c.id for c in b], ["800003", "800004"])
+
+    def test_dsml_no_space_and_multi_space_forms(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜invoke name="bash"> <｜DSML｜ parameter name="cmd" '
+                'string="true">ls</｜DSML｜ parameter> </｜DSML｜ invoke>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].cmd, "ls")
+        p2 = StreamingParser(allow_legacy_tags=False)
+        text2 = ('<｜DSML｜  calls> <｜DSML｜ invoke name="bash"> '
+                 '<｜DSML｜ parameter name="cmd" string="true">ls</｜DSML｜ parameter> '
+                 '</｜DSML｜ invoke> </｜DSML｜  calls>')
+        cmds2 = p2.feed(text2)
+        self.assertEqual(len(cmds2), 1)
+
+    def test_outer_extraction_stops_after_dsml_batch_error(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> '
+                '<｜DSML｜ invoke name="bash"> <｜DSML｜ parameter name="id" string="true">1</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="cmd" string="true">ls</｜DSML｜ parameter> </｜DSML｜ invoke> '
+                '<｜DSML｜ invoke name="bash"> <｜DSML｜ parameter name="id" string="true">2</｜DSML｜ parameter> </｜DSML｜ invoke> '
+                '</｜DSML｜ calls>'
+                '<tf-write id="9" path="later.txt">x</tf-write>')
+        cmds = p.feed(text)
+        self.assertEqual([c.tool for c in cmds], ["bash"])
+        self.assertTrue(p.errors)
+
+    def test_empty_calls_block_with_broken_invoke_errors(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = '<｜DSML｜ calls> <｜DSML｜ invoke name="bash" /> </｜DSML｜ calls>'
+        cmds = p.feed(text)
+        self.assertEqual(cmds, [])
+        self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors))
+
+    def test_recall_offset_limit_parsed(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="recall"> '
+                '<｜DSML｜ parameter name="ref" string="true">receipt:1</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="offset" string="true">10</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="limit" string="true">200</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual((cmds[0].offset, cmds[0].limit), (10, 200))
+
+    def test_live_filter_hides_dsml_and_tracks_end(self):
+        from src.text_filter import SafeTextStreamFilter
+        f = SafeTextStreamFilter(allow_legacy_tags=False)
+        out = ""
+        full = "答 " + DSML_BASH + " 完"
+        for i in range(0, len(full), 7):
+            out += f.feed(full[i:i + 7])
+        out += f.flush()
+        self.assertNotIn("DSML", out)
+        self.assertIn("答", out)
+        self.assertIn("完", out)
+        self.assertIn("bash", f.command_ends)

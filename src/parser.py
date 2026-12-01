@@ -119,6 +119,9 @@ OPEN_TAG_RE = build_open_tag_re(allow_legacy_tags=True)
 DSML_OPEN = "<｜DSML｜ calls>"
 DSML_CLOSE = "</｜DSML｜ calls>"
 DSML_MARK = "<｜DSML｜"
+_DSML_LOCATE_RE = re.compile(r"<｜DSML｜\s*(?:calls|invoke)\b")
+_DSML_CALLS_OPEN_RE = re.compile(r"<｜DSML｜\s*calls\s*>")
+_DSML_CALLS_CLOSE_RE = re.compile(r"</｜DSML｜\s*calls\s*>")
 _DSML_INVOKE_RE = re.compile(
     r"<｜DSML｜\s*invoke(?:\s+name=\"(?P<name>[^\"]+)\")?(?P<attrs>[^>]*)>(?P<body>.*?)</｜DSML｜\s*invoke>",
     re.DOTALL,
@@ -137,6 +140,18 @@ _DSML_PARAM_RE = re.compile(
 EDIT_DIVIDER_RE = re.compile(r'</old>\s*<new>')
 
 
+class DsmlIdAllocator:
+    """会话级 DSML 自动 id 分配器。
+
+    AgentLoop 的 thinking/text 两个解析器必须共享同一个分配器，
+    否则两个通道的无 id DSML 调用会拿到相同的 800001，被 agent
+    层回执账本误判为冲突重放而永不执行。
+    """
+
+    def __init__(self) -> None:
+        self.seq = 0
+
+
 class StreamingParser:
     """
     流式命令块解析器。
@@ -152,7 +167,8 @@ class StreamingParser:
         incomplete = parser.flush()  # 检查残留
     """
 
-    def __init__(self, allow_legacy_tags: bool = True, *, check_receipt: Callable[[str], bool] | None = None):
+    def __init__(self, allow_legacy_tags: bool = True, *, check_receipt: Callable[[str], bool] | None = None,
+                 dsml_allocator: "DsmlIdAllocator | None" = None):
         self.buffer: str = ""
         self.errors: list[ParseError] = []
         self._seen_ids: set[str] = set()
@@ -160,7 +176,7 @@ class StreamingParser:
         self._check_receipt = check_receipt
         self.allow_legacy_tags = allow_legacy_tags
         self._open_tag_re = build_open_tag_re(allow_legacy_tags)
-        self._dsml_seq = 0
+        self._dsml_allocator = dsml_allocator if dsml_allocator is not None else DsmlIdAllocator()
 
     def feed(self, text: str) -> list[Command]:
         """
@@ -182,10 +198,15 @@ class StreamingParser:
 
         commands: list[Command] = []
         while True:
+            errors_before = len(self.errors)
             batch = self._extract_next_ordered()
             if not batch:
                 break
             commands.extend(batch)
+            if len(self.errors) > errors_before:
+                # 本批出现解析错误时停在边界：后续单元不得越过错误执行，
+                # dispatch 会先处理已提取部分并按错误中断本轮。
+                break
 
         return commands
 
@@ -206,17 +227,16 @@ class StreamingParser:
         return [cmd] if cmd is not None else []
 
     def _dsml_start(self) -> Optional[int]:
-        starts = [i for i in (self.buffer.find(DSML_OPEN),
-                              self.buffer.find("<｜DSML｜ invoke")) if i >= 0]
-        return min(starts) if starts else None
+        match = _DSML_LOCATE_RE.search(self.buffer)
+        return match.start() if match else None
 
     def _extract_dsml_at(self, start: int) -> list[Command]:
-        if self.buffer.startswith(DSML_OPEN, start):
-            end = self.buffer.find(DSML_CLOSE, start)
-            if end < 0:
+        if _DSML_CALLS_OPEN_RE.match(self.buffer, start):
+            close = _DSML_CALLS_CLOSE_RE.search(self.buffer, start)
+            if close is None:
                 return []
-            block = self.buffer[start:end + len(DSML_CLOSE)]
-            self.buffer = self.buffer[:start] + self.buffer[end + len(DSML_CLOSE):]
+            block = self.buffer[start:close.end()]
+            self.buffer = self.buffer[:start] + self.buffer[close.end():]
             return self._parse_dsml_block(block)
         match = _DSML_INVOKE_RE.match(self.buffer, start)
         if match is None:
@@ -239,7 +259,7 @@ class StreamingParser:
             self.buffer = ""
             return None
 
-        if DSML_MARK in self.buffer and (DSML_OPEN in self.buffer or "<｜DSML｜ invoke" in self.buffer):
+        if DSML_MARK in self.buffer and _DSML_LOCATE_RE.search(self.buffer):
             error = ParseError(
                 message="检测到未闭合的 DSML 工具调用块（流被截断）",
                 kind="unclosed_block", position_scope="parser_buffer",
@@ -581,6 +601,11 @@ class StreamingParser:
             # 形式尚未闭合的片段（流式分片中途），不能提前摘走。
             matches = [m for m in _DSML_INVOKE_ATTR_RE.finditer(block)
                        if DSML_MARK not in m.group("body")]
+        if not matches and ("<｜DSML｜" in block and "invoke" in block):
+            self.errors.append(ParseError(
+                message="DSML calls 块中未解析出任何可执行的 invoke",
+                kind="dsml_invalid", raw=block[:200]))
+            return commands
         for match in matches:
             errors_before = len(self.errors)
             tool = (match.group("name") or "").strip()
@@ -623,12 +648,12 @@ class StreamingParser:
         for value in ids:
             text = str(value)
             if text.isascii() and text.isdecimal() and int(text) > 800000:
-                self._dsml_seq = max(self._dsml_seq, int(text) - 800000)
+                self._dsml_allocator.seq = max(self._dsml_allocator.seq, int(text) - 800000)
 
     def _dsml_auto_id(self) -> str:
         while True:
-            self._dsml_seq += 1
-            candidate = str(800000 + self._dsml_seq)
+            self._dsml_allocator.seq += 1
+            candidate = str(800000 + self._dsml_allocator.seq)
             if candidate not in self._seen_ids:
                 return candidate
 
@@ -697,7 +722,7 @@ class StreamingParser:
         elif tool == "recall":
             command.ref = params.get("ref")
             command.query = params.get("query")
-        if tool == "read":
+        if tool in ("read", "recall"):
             for name in ("offset", "limit"):
                 value = params.get(name)
                 if value and value.isascii() and value.isdecimal():
