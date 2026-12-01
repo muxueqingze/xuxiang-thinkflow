@@ -65,6 +65,7 @@ from . import renderer
 from .events import RuntimeEvents, RuntimeView
 
 import httpx
+from .http_client import make_async_client, make_sync_client
 
 
 TOOL_SCHEMAS = [spec.without_handler() for spec in BUILTIN_TOOL_SPECS]
@@ -774,7 +775,7 @@ class AgentLoop:
             }
 
     def _new_http_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
+        return make_async_client(
             base_url=self.config.provider.base_url,
             headers=self._build_headers(),
             timeout=httpx.Timeout(600.0, connect=30.0),
@@ -1241,7 +1242,7 @@ class AgentLoop:
                     for command in reversed(commands[:dispatched]):
                         if command.tool != 'update_plan':
                             text_before_delivery = (len(assistant_text) if channel == 'thinking'
-                                                    else self.text_command_gate.command_ends[command.tool])
+                                                    else self.text_command_gate.command_ends.get(command.tool, len(assistant_text)))
                             break
                 if reason != AbortReason.NONE:
                     self.view.flush_text()

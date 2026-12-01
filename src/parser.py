@@ -5,6 +5,7 @@ ThinkFlow Parser — 流式命令块解析器
 状态机处理流式输入，支持不完整命令的缓冲等待。
 """
 
+import json
 import re
 from collections import deque
 from dataclasses import dataclass
@@ -57,6 +58,7 @@ PARSER_ERROR_KINDS = frozenset({
     "invalid_id", "duplicate_id", "invalid_injected", "missing_path",
     "missing_dest", "missing_cmd", "missing_edit_sections", "missing_edit_body",
     "missing_ref", "invalid_offset", "invalid_limit", "invalid_query", "invalid_match",
+    "dsml_invalid",
 })
 
 
@@ -110,6 +112,28 @@ def build_open_tag_re(allow_legacy_tags: bool = True) -> re.Pattern:
 OPEN_TAG_RE = build_open_tag_re(allow_legacy_tags=True)
 
 
+
+# DeepSeek 原生工具调用标记（DSML）。部分 DeepSeek 部署/恢复会话会让模型
+# 改用这种格式输出工具调用；解析器将其翻译为与 tf-* 等价的 Command，
+# 而不是当作普通文本丢弃（此前会导致整轮静默无执行、甚至以成功退出）。
+DSML_OPEN = "<｜DSML｜ calls>"
+DSML_CLOSE = "</｜DSML｜ calls>"
+DSML_MARK = "<｜DSML｜"
+_DSML_INVOKE_RE = re.compile(
+    r"<｜DSML｜\s*invoke(?:\s+name=\"(?P<name>[^\"]+)\")?(?P<attrs>[^>]*)>(?P<body>.*?)</｜DSML｜\s*invoke>",
+    re.DOTALL,
+)
+# 属性式变体：参数直接写在 invoke 标签上，且闭合标签错位成 parameter。
+_DSML_INVOKE_ATTR_RE = re.compile(
+    r"<｜DSML｜\s*invoke(?:\s+name=\"(?P<name>[^\"]+)\")?(?P<attrs>[^>]*)>(?P<body>.*?)</｜DSML｜\s*parameter>",
+    re.DOTALL,
+)
+_DSML_ATTR_RE = re.compile(r"(\w+)\s*=\"(?P<value>[^\"]*)\"")
+_DSML_PARAM_RE = re.compile(
+    r"<｜DSML｜\s*parameter\s+name=\"(?P<name>[^\"]+)\"(?:\s+string=\"(?:true|false)\")?\s*>(?P<value>.*?)</｜DSML｜\s*parameter>",
+    re.DOTALL,
+)
+
 EDIT_DIVIDER_RE = re.compile(r'</old>\s*<new>')
 
 
@@ -136,6 +160,7 @@ class StreamingParser:
         self._check_receipt = check_receipt
         self.allow_legacy_tags = allow_legacy_tags
         self._open_tag_re = build_open_tag_re(allow_legacy_tags)
+        self._dsml_seq = 0
 
     def feed(self, text: str) -> list[Command]:
         """
@@ -156,6 +181,7 @@ class StreamingParser:
             return []
 
         commands: list[Command] = []
+        commands.extend(self._extract_dsml_blocks())
 
         while True:
             cmd = self._extract_next()
@@ -174,6 +200,17 @@ class StreamingParser:
         if not self.buffer.strip():
             self.buffer = ""
             return None
+
+        if DSML_MARK in self.buffer and (DSML_OPEN in self.buffer or "<｜DSML｜ invoke" in self.buffer):
+            error = ParseError(
+                message="检测到未闭合的 DSML 工具调用块（流被截断）",
+                kind="unclosed_block", position_scope="parser_buffer",
+                raw=self.buffer[:200],
+                position=self.buffer.find(DSML_MARK),
+            )
+            self.errors.append(error)
+            self.buffer = ""
+            return error
 
         start = self._find_open_start()
         if start is not None:
@@ -261,6 +298,11 @@ class StreamingParser:
         return best
 
     def _keep_possible_tag_tail(self) -> None:
+        dsml_pos = self.buffer.find(DSML_MARK)
+        if dsml_pos >= 0:
+            # DSML 块可能跨分片到达，整段保留等待闭合，不能按普通文本丢弃。
+            self.buffer = self.buffer[dsml_pos:]
+            return
         last_lt = self.buffer.rfind("<")
         if last_lt < 0:
             self.buffer = ""
@@ -486,6 +528,146 @@ class StreamingParser:
             oldest = self._seen_ids_order.popleft()
             self._seen_ids.discard(oldest)
 
+        return command
+
+
+    def _extract_dsml_blocks(self) -> list[Command]:
+        """提取缓冲区中完整的 DSML calls 块并翻译为 Command。
+
+        块未闭合时保持缓冲等待后续分片；块外的普通文本保留给常规解析。
+        模型偶尔会省略 calls 外层包装、直接输出裸 invoke，同样予以提取。
+        """
+        commands: list[Command] = []
+        while True:
+            start = self.buffer.find(DSML_OPEN)
+            if start < 0:
+                break
+            end = self.buffer.find(DSML_CLOSE, start)
+            if end < 0:
+                break
+            block = self.buffer[start:end + len(DSML_CLOSE)]
+            self.buffer = self.buffer[:start] + self.buffer[end + len(DSML_CLOSE):]
+            commands.extend(self._parse_dsml_block(block))
+        if DSML_OPEN in self.buffer:
+            # 存在未闭合的 calls 块：等它闭合，不能把块内未完成的
+            # invoke 当作裸 invoke 提前摘走（会截断参数）。
+            return commands
+        while True:
+            match = _DSML_INVOKE_RE.search(self.buffer)
+            if match is None:
+                for candidate in _DSML_INVOKE_ATTR_RE.finditer(self.buffer):
+                    if "<｜DSML｜" not in candidate.group("body"):
+                        match = candidate
+                        break
+            if match is None:
+                return commands
+            commands.extend(self._parse_dsml_block(match.group(0)))
+            self.buffer = self.buffer[:match.start()] + self.buffer[match.end():]
+
+    def _parse_dsml_block(self, block: str) -> list[Command]:
+        commands: list[Command] = []
+        matches = list(_DSML_INVOKE_RE.finditer(block))
+        if not matches:
+            # 属性式变体的正文里不能含 parameter 子元素；含了说明这是标准
+            # 形式尚未闭合的片段（流式分片中途），不能提前摘走。
+            matches = [m for m in _DSML_INVOKE_ATTR_RE.finditer(block)
+                       if "<｜DSML｜" not in m.group("body")]
+        for match in matches:
+            tool = (match.group("name") or "").strip()
+            if tool.startswith("tf-"):
+                tool = tool[3:]
+            params = {m.group(1): m.group("value")
+                      for m in _DSML_ATTR_RE.finditer(match.group("attrs") or "")}
+            params.update({m.group("name"): m.group("value")
+                           for m in _DSML_PARAM_RE.finditer(match.group("body"))})
+            if len(params) <= 1:
+                # 属性式变体把参数直接写在 invoke 标签的 > 之后、正文位置。
+                params.update({m.group(1): m.group("value")
+                               for m in _DSML_ATTR_RE.finditer(match.group("body"))})
+            if not tool:
+                self.errors.append(ParseError(
+                    message="DSML invoke 缺少 name 属性，无法确定工具",
+                    kind="dsml_invalid", raw=block[:200]))
+                continue
+            cmd = self._build_dsml_command(tool, params, block)
+            if cmd is not None:
+                commands.append(cmd)
+        return commands
+
+    def _dsml_auto_id(self) -> str:
+        while True:
+            self._dsml_seq += 1
+            candidate = str(800000 + self._dsml_seq)
+            if candidate not in self._seen_ids:
+                return candidate
+
+    def _build_dsml_command(self, tool: str, params: dict, raw: str) -> Optional[Command]:
+        if tool not in TOOLS:
+            self.errors.append(ParseError(
+                message=f"DSML 调用了未知工具: {tool}", kind="dsml_invalid", raw=raw[:200]))
+            return None
+        cmd_id = (params.get("id") or "").strip()
+        if not cmd_id or not cmd_id.isascii() or not cmd_id.isdecimal() or len(cmd_id) > 32:
+            cmd_id = self._dsml_auto_id()
+        repeated = cmd_id in self._seen_ids
+        if repeated and not (self._check_receipt and self._check_receipt(tool)):
+            self.errors.append(ParseError(
+                message=f"id={cmd_id} 重复", kind="duplicate_id", raw=raw[:100]))
+            return None
+        path = params.get("path")
+        dest = params.get("dest") or params.get("destination")
+        if tool in ("read", "write", "append", "mkdir", "touch", "copy", "edit") and not path:
+            self.errors.append(ParseError(
+                message=f"<{tool} id={cmd_id}> 缺少 path 属性", kind="missing_path", raw=raw[:100]))
+            return None
+        if tool == "copy" and not dest:
+            self.errors.append(ParseError(
+                message=f"<copy id={cmd_id}> 缺少 dest 属性", kind="missing_dest", raw=raw[:100]))
+            return None
+        command = Command(
+            id=cmd_id, tool=tool, path=path, dest=dest,
+            need_result=params.get("need_result") == "true",
+            raw=raw,
+            repeated_id=repeated,
+        )
+        if tool == "bash":
+            command.cmd = params.get("cmd") or params.get("command")
+            if not command.cmd:
+                self.errors.append(ParseError(
+                    message=f"<bash id={cmd_id}> 缺少 cmd 属性", kind="missing_cmd", raw=raw[:100]))
+                return None
+        elif tool == "python":
+            command.cmd = _unescape_command_tags(params.get("code") or params.get("cmd") or params.get("content") or "")
+            command.ref = params.get("ref")
+        elif tool in ("write", "append"):
+            command.content = _unescape_command_tags(params.get("content") or params.get("text") or "")
+        elif tool == "edit":
+            old = params.get("old_text") or params.get("old")
+            new = params.get("new_text") or params.get("new")
+            if old is None or new is None:
+                self.errors.append(ParseError(
+                    message=f"<edit id={cmd_id}> DSML 形式需要 old/new 参数",
+                    kind="missing_edit_sections", raw=raw[:200]))
+                return None
+            command.old_text, command.new_text = _unescape_command_tags(old), _unescape_command_tags(new)
+        elif tool in JSON_TOOLS:
+            payload = {k: v for k, v in params.items() if k != "id"}
+            command.content = json.dumps(payload, ensure_ascii=False)
+        elif tool == "recall":
+            command.ref = params.get("ref")
+            command.query = params.get("query")
+        if tool == "read":
+            for name in ("offset", "limit"):
+                value = params.get(name)
+                if value and value.isascii() and value.isdecimal():
+                    setattr(command, name, int(value))
+        if repeated:
+            return command
+        self._seen_ids.add(cmd_id)
+        self._seen_ids_order.append(cmd_id)
+        if len(self._seen_ids_order) > MAX_SEEN_IDS:
+            oldest = self._seen_ids_order.popleft()
+            self._seen_ids.discard(oldest)
         return command
 
     def reset(self):
