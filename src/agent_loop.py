@@ -141,7 +141,7 @@ class AgentConfig:
     require_final_response: bool = field(default=False, kw_only=True)  # Raw hosts may finish on receipts.
     auto_verify_runnable_artifacts: bool = False
     max_delivery_fix_attempts: int = 3
-    max_run_turns: Optional[int] = 40  # None disables the turn budget.
+    max_run_turns: Optional[int] = 40  # Turns per window; progress can earn another window.
     max_run_seconds: Optional[float] = 1800.0  # None disables the wall-clock budget.
     max_consecutive_failures: Optional[int] = None
 
@@ -354,6 +354,8 @@ class AgentLoop:
         self.usage = SessionUsage(label="thinkflow")
         self._turn_count = 0
         self._auto_continue_count = 0
+        self._run_file_effects: set[tuple[str, str]] = set()
+        self._run_python_syntax_errors: dict[str, ExecutionResult] = {}
         self._delivery_fix_count = 0
         self._delivery = DeliveryChecks()
         self._final_response_effects: set[str] | None = None
@@ -713,6 +715,13 @@ class AgentLoop:
             if token is not None:
                 self._model_read_id.reset(token)
         if isinstance(result, ExecutionResult):
+            if self._run_active and result.content_changed:
+                path = os.path.normcase(result.path)
+                if result.python_syntax_error:
+                    self._run_python_syntax_errors[path] = result
+                elif result.success:
+                    self._run_file_effects.add((path, result.revision))
+                    self._run_python_syntax_errors.pop(path, None)
             if self.config.delivery_verify or self.config.auto_verify_runnable_artifacts:
                 self._delivery.observe(name, arguments, result, cwd=self.executor.cwd,
                                        builds=self.config.delivery_verify, scripts=self.config.auto_verify_runnable_artifacts)
@@ -984,11 +993,16 @@ class AgentLoop:
         self.stopped_reason = "completed"
         self._plan_continuation_progress = None
         self._auto_continue_count = 0
+        self._run_file_effects.clear()
+        self._run_python_syntax_errors.clear()
         self._delivery_fix_count = 0
         self._delivery = DeliveryChecks()
         cancelled = False
         failures = 0
         turns = 0
+        window_size = self.config.max_run_turns
+        turn_limit = None if window_size is None else max(1, window_size)
+        window_start_effects = 0
         completion_retry = False
         deadline = (None if self.config.max_run_seconds is None
                     else time.monotonic() + max(0.01, self.config.max_run_seconds))
@@ -998,11 +1012,12 @@ class AgentLoop:
                                              user_input if user_request is None else user_request,
                                              user_input, attachment_paths=attachment_paths)
             self.messages.append({"role": "user", "content": user_input})
-            while self.config.max_run_turns is None or turns < max(1, self.config.max_run_turns):
+            while True:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     self.stopped_reason = "max_run_seconds"
                     break
+                continues_before = self._auto_continue_count
                 try:
                     should_continue = await asyncio.wait_for(self._run_one_turn(), remaining)
                 except asyncio.TimeoutError:
@@ -1016,9 +1031,24 @@ class AgentLoop:
                         and failures >= max(1, self.config.max_consecutive_failures)):
                     self.stopped_reason = "max_consecutive_failures"
                     break
+                turns_left = turn_limit is None or turns < turn_limit
+                if should_continue and not turns_left:
+                    continuation_charged = self._auto_continue_count > continues_before
+                    budget = self.config.max_auto_continues
+                    budget_exhausted = budget is not None and self._auto_continue_count >= budget
+                    blocked = self._plan_continuation_progress is not None and any(
+                        step['status'] == 'blocked' for step in self.task_plan['steps'])
+                    if (not window_size or blocked or len(self._run_file_effects) == window_start_effects
+                            or (budget_exhausted and not continuation_charged)):
+                        self.stopped_reason = 'max_run_turns'
+                        break
+                    if not continuation_charged:
+                        self._auto_continue_count += 1
+                    turn_limit += window_size
+                    window_start_effects = len(self._run_file_effects)
+                    turns_left = True
                 # Admit user steering only after this response and all its tools
                 # settle. No timer, cancelled stream, or acknowledgement request.
-                turns_left = self.config.max_run_turns is None or turns < self.config.max_run_turns
                 if (self.steering_source is not None
                         and (should_continue or not self.last_error)
                         and turns_left
@@ -1046,9 +1076,11 @@ class AgentLoop:
                         step['status'] == 'blocked' for step in self.task_plan['steps']):
                     self.stopped_reason = 'awaiting_input'
                     break
-                if check_completion is None:
+                if check_completion is None and not self._run_python_syntax_errors:
                     break
-                missing = check_completion()
+                missing = await self._unresolved_python_syntax_errors()
+                if not missing and check_completion is not None:
+                    missing = check_completion()
                 if deadline is not None and time.monotonic() >= deadline:
                     self.stopped_reason = 'max_run_seconds'
                     break
@@ -1068,8 +1100,6 @@ class AgentLoop:
                     f'[THINKFLOW CONTINUE] 任务验收仍缺：{missing}\n根据已有回执继续。'})
                 completion_retry = True
                 self._auto_continue_count += 1
-            else:
-                self.stopped_reason = "max_run_turns"
             if self.stopped_reason.startswith("max_"):
                 self.last_error = f"Run stopped at configured limit: {self.stopped_reason}"
                 self.view.render_error(self.last_error)
@@ -1089,6 +1119,12 @@ class AgentLoop:
             self.usage.finish_run()
             self.events.emit("run_finished", cancelled=cancelled, error=self.last_error,
                              stopped_reason=self.stopped_reason, turns=turns)
+
+    async def _unresolved_python_syntax_errors(self) -> str:
+        return '\n'.join([
+            result.error for result in self._run_python_syntax_errors.values()
+            if await self.executor.matches_file_revision(result.path, result.revision)
+        ])
 
     def _attachment_view(self, messages):
         config = self.config.compaction
@@ -1242,7 +1278,7 @@ class AgentLoop:
                     # Updating the plan can follow an answer or a question for the user.
                     for command in reversed(commands[:dispatched]):
                         if command.tool != 'update_plan':
-                            text_before_delivery = (len(assistant_text) if channel == 'thinking'
+                            text_before_delivery = (len(assistant_text) if channel != 'text'
                                                     else self.text_command_gate.command_ends[command.tool])
                             break
                 if reason != AbortReason.NONE:
@@ -1337,6 +1373,17 @@ class AgentLoop:
                     finish_reason = event.finish_reason or ""
                     await dispatch_channel(thinking_command_gate.flush(), self.parser, "thinking")
                     await dispatch_channel(self.text_command_gate.flush(), self.text_parser, "text")
+                    if dsml and dsml.text_commands and abort_reason == AbortReason.NONE:
+                        await command_queue.barrier()
+                        stamp = self.context.start_stamp
+                        reserved = {command.id for command in dsml.text_commands if command.id}
+                        for command in dsml.text_commands:
+                            if not command.id:
+                                while str(stamp) in reserved:
+                                    stamp += 1
+                                command.id = str(stamp)
+                            stamp = max(stamp, int(command.id) + 1)
+                        await dispatch_parsed(dsml.text_commands, (), "dsml")
                     # A native call start is not proof of complete arguments.
                     # Discard the unfinished native batch on length; text effects
                     # already executed still have their own durable receipts.
@@ -1743,12 +1790,10 @@ class AgentLoop:
         commands: list[Command],
         command_queue: CommandExecutionQueue,
     ) -> tuple[int, str]:
-        """Queue only complete, parser-approved commands in stream order.
+        """Queue only complete, decoded commands in stream order.
 
-        The parser is the only component that turns raw stream text into Command
-        objects. The executor never sees raw text. Non-result commands enter a
-        single-worker FIFO queue, so fast model output cannot make dependent
-        commands run concurrently or out of order.
+        Non-result commands enter a single-worker FIFO queue, so fast model
+        output cannot make dependent commands run concurrently or out of order.
         """
         dispatched = 0
         for index, cmd in enumerate(commands):

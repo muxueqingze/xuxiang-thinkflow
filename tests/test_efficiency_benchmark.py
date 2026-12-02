@@ -218,7 +218,7 @@ class EfficiencyBenchmarkTests(unittest.TestCase):
 
     def test_both_thinkflow_source_trees_build_uncapped_high_requests_without_model_call(self):
         baseline, _ = prepare_baseline()
-        for source in (ROOT, baseline):
+        for source, expected_thinking in ((ROOT, None), (baseline, {'type': 'enabled'})):
             with self.subTest(source=str(source)), tempfile.TemporaryDirectory() as directory:
                 destination = Path(directory)
                 env = {**os.environ, 'BENCH_SOURCE': str(source), 'BENCH_URL': 'http://127.0.0.1:1/v1',
@@ -229,7 +229,7 @@ class EfficiencyBenchmarkTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 values = json.loads(result.stdout)
                 self.assertEqual(values['output_limits'], {})
-                self.assertEqual(values['thinking'], {'type': 'enabled'})
+                self.assertEqual(values['thinking'], expected_thinking)
                 self.assertEqual(values['effort'], 'high')
                 self.assertIsNone(values['max_run_turns'])
                 self.assertIsNone(values['max_run_seconds'])

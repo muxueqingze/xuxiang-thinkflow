@@ -4,6 +4,10 @@
 
 CLI、桌面和 `create_agent` 默认要求正文交付。模型可在同一响应中连续写入多个文件，接着直接说明结果。需要读取新信息或运行检查时，框架先回传工具结果。只有操作前的预告或工具命令时，框架会要求继续。补做产生了新的成功操作，可以在预算内继续收尾；再次空答或重复相同操作则返回 `incomplete_response`。专门消费工具回执的宿主可设 `tool_protocol.require_final_response=false`。直接构造低层 `AgentConfig` 的调用方默认可静默结束。
 
+`write`、`append`、`edit` 实际改变 `.py` 文件内容后，框架会编译检查，不导入或运行文件。检查失败时保留已落盘的内容和变更记录，向模型回传文件、行号（如有）和错误。如果收尾时本次任务写出的已知语法错误版本仍在，框架按验收续跑预算提示修复；仍未修复则不标记完成。
+
+`max_run_turns` 默认每段 40 轮。到达上限时，只有仍需下一轮、且本段通过文件工具实际改变了文件内容并写出了本次任务的新版本，才用 `max_auto_continues` 自动续跑。读取、创建空文件或目录、原样写回以及仅有 shell/Python 退出码都不算文件进展。`max_auto_continues` 默认 8 次，与输出截断等现有续写共享；设为 `0` 不续跑。没有进展或额度不足时仍返回 `max_run_turns`，总时限和连续失败上限不重置。
+
 ## 直接修改配置
 
 如果启用了 HTTP 代理，ThinkFlow 使用 HTTPX 的代理与证书环境设置。HTTPX 0.28.1 在 `NO_PROXY` 含 `[::1]` 时可能在启动阶段报告 `InvalidURL: Invalid port`。将该主机条目写成裸 IPv6 地址，如 `NO_PROXY=localhost,::1,fd8b::1`。这里改的是排除列表中的地址，URL 中的 IPv6 地址仍保留方括号。
@@ -22,6 +26,8 @@ thinkflow config path --project
 `set`、`unset`默认写用户配置，加`--project`写项目覆盖；`--cwd`选择项目目录，`--config`选择指定文件。默认show/get显示合并结果，加`--project`或`--global`则单独预览该文件层。set只保存这项修改，unset移除该项并恢复继承，不把有效配置全文复制进项目。保存供下一次启动使用，已有会话可以带`--resume`重启。会话中的`/model`、`/thinking`、`/sandbox`仍可直接调整当前运行。
 
 值支持JSON布尔、数字、null、对象、数组，普通文字可直接填写。show/get显示核心实际默认值；`--sources`显示文件、环境变量、命令行或默认来源。API key等凭据字段显示为已配置，不输出原值。
+
+通过 OpenAI 兼容接口对话时，只有 `api.deepseek.com` 会收到 DeepSeek 专用的 `thinking`；第三方网关的思考档位仅通过 `reasoning_effort` 发送。DeepSeek 模型的 DSML 回收和 `reasoning_content` 处理不受影响。
 
 CLI默认按以下顺序读取：
 

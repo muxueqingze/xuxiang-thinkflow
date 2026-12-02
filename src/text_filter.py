@@ -2,7 +2,7 @@
 
 import re
 
-from .deepseek_dsml import CALLS_OPEN, code_indented
+from .deepseek_dsml import DSML_OPENINGS, code_indented
 from .parser import TOOLS
 
 
@@ -86,10 +86,10 @@ class _MarkdownCommandStream:
         if not start:
             return True if ended else None
         if code_indented(text[:len(text) - len(start)]):
-            if self._indented_dsml or start.startswith(CALLS_OPEN):
+            if self._indented_dsml or start.startswith(DSML_OPENINGS):
                 self._indented_dsml = True
                 return False
-            if not ended and CALLS_OPEN.startswith(start):
+            if not ended and any(opening.startswith(start) for opening in DSML_OPENINGS):
                 return None
         self._indented_dsml = False
         if marker not in ("`", "~"):
@@ -218,6 +218,6 @@ def strip_command_blocks(text: str, *, allow_legacy_tags: bool) -> str:
     stream_filter = SafeTextStreamFilter(allow_legacy_tags=allow_legacy_tags)
     visible = stream_filter.feed(text) + stream_filter.flush()
     head = visible.lstrip()
-    if head.startswith(CALLS_OPEN) and code_indented(visible[:len(visible) - len(head)]):
+    if head.startswith(DSML_OPENINGS) and code_indented(visible[:len(visible) - len(head)]):
         return visible
     return re.sub(r"\n{3,}", "\n\n", visible).strip()

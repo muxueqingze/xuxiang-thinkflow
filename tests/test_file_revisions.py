@@ -75,6 +75,58 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.cwd / "copy.txt").read_text(), "final next")
         self.assertEqual(len(self.store.list_changes()), 6)
 
+    async def test_python_mutations_report_syntax_errors_without_losing_change_receipts(self):
+        original = "count = 1\n"
+        invalid = "total - count = 2\n"
+        cases = (("write", {"content": original + invalid}), ("append", {"content": invalid}),
+                 ("edit", {"old_text": original, "new_text": original + invalid}))
+        for tool, args in cases:
+            with self.subTest(tool=tool):
+                name = f"{tool}.py"
+                if tool != "write":
+                    self.assertTrue((await self.command("write", name, content=original)).success)
+                result = await self.command(tool, name, **args)
+                self.assertFalse(result.success)
+                self.assertEqual(result.status_str, "failed")
+                self.assertTrue(result.python_syntax_error)
+                self.assertIn(f"{name}:2: SyntaxError: cannot assign to expression", result.error)
+                self.assertTrue(result.content_changed)
+                data = (self.cwd / name).read_bytes()
+                self.assertEqual(data, (original + invalid).encode())
+                self.assertEqual(result.revision, content_revision(data))
+                change = self.store.list_changes()[-1]
+                self.assertEqual((change["id"], change["status"]), (result.change_id, "success"))
+                repair = await self.command("edit", name, old_text="total - count", new_text="total")
+                self.assertTrue(repair.success, repair.error)
+
+    async def test_compiles_only_changed_python_source_without_running_it(self):
+        invalid = "return 1\n"
+        self.seed("unchanged.py", invalid.encode())
+        self.assertTrue((await self.executor.read("unchanged.py")).success)
+        source = 'raise RuntimeError("not run by the tool")\n'
+        with patch("src.executor.compile", wraps=compile, create=True) as validator:
+            self.assertTrue((await self.command("write", "unchanged.py", content=invalid)).success)
+            self.assertTrue((await self.command("edit", "unchanged.py", old_text=invalid, new_text=invalid)).success)
+            self.assertTrue((await self.command("copy", "unchanged.py", dest="copy.py")).success)
+            self.assertTrue((await self.command("write", "notes.txt", content=invalid)).success)
+            result = await self.command("write", "valid.py", content=source)
+        self.assertTrue(result.success, result.error)
+        validator.assert_called_once_with(source.encode(), str(self.cwd / "valid.py"), "exec", dont_inherit=True)
+
+    async def test_python_compilation_respects_size_guard_and_surfaces_compiler_exceptions(self):
+        with patch("src.executor.compile", create=True, side_effect=RecursionError("compiler recursion limit")) as validator:
+            with patch("src.executor.MAX_GUARDED_FILE_BYTES", 32):
+                oversized = await self.command("write", "large.py", content="#" * 33)
+            self.assertIn("file_too_large", oversized.error)
+            self.assertFalse((self.cwd / "large.py").exists())
+            validator.assert_not_called()
+            result = await self.command("write", "small.py", content="value = 1\n")
+        self.assertFalse(result.success)
+        self.assertEqual(result.status_str, "failed")
+        self.assertFalse(result.python_syntax_error)
+        self.assertIn("small.py: RecursionError: compiler recursion limit", result.error)
+        self.assertEqual((self.cwd / "small.py").read_bytes(), b"value = 1\n")
+
     async def test_whole_file_prediction_uses_exact_bytes_and_existing_undo(self):
         path = self.seed(data="甲\r\n甲\r\n".encode())
         for wrong in ("甲", "甲\n甲\n", "甲\r\n甲"):

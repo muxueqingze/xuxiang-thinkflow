@@ -50,6 +50,8 @@ class ExecutionResult:
     output_refs: dict[str, str] = field(default_factory=dict)
     output_sizes: dict[str, int] = field(default_factory=dict)
     read_note: str = ""
+    content_changed: bool = False
+    python_syntax_error: bool = False
 
     @property
     def status_str(self) -> str:
@@ -166,6 +168,16 @@ class Executor:
     @staticmethod
     def _revision_key(path: str) -> str:
         return os.path.normcase(os.path.abspath(path))
+
+    async def matches_file_revision(self, path: str, revision: str) -> bool:
+        def matches() -> bool:
+            try:
+                data = read_optional_bytes(self._resolve_path(path, "read"))
+            except (OSError, ValueError):
+                return False
+            return content_revision(data) == revision
+
+        return await self._file_io(matches)
 
     async def execute(self, command: Command, *, bash_cwd: str | None = None) -> ExecutionResult:
         """执行命令，返回结果。"""
@@ -602,6 +614,7 @@ class Executor:
                         raise FileRevisionConflict("revision_conflict: file changed during write")
                 if receipt:
                     self.change_store.complete(receipt)
+                revision = ""
                 if command.tool != "mkdir":
                     revision = content_revision(after)
                     if observed is not None:
@@ -611,15 +624,28 @@ class Executor:
                         self._read_revisions[key] = revision
                         self._read_observations.pop(key, None)
                 size = len(command.content.encode("utf-8")) if command.tool == "append" else len(after or b"")
-                return ExecutionResult(True, tool=command.tool, path=path, bytes_written=size,
-                                       revision=content_revision(after) if command.tool != "mkdir" else "",
-                                       change_id=receipt)
+                result = ExecutionResult(True, tool=command.tool, path=path, bytes_written=size, revision=revision,
+                                         change_id=receipt, content_changed=(before or b"") != (after or b""))
             except Exception as error:
                 # A durable intent with no success receipt is deliberately left
                 # unknown, including final receipt storage failures after a write.
                 status = "unknown" if receipt else ("conflict" if isinstance(error, FileRevisionConflict) else "failed")
                 return ExecutionResult(False, tool=command.tool, path=path,
                                        error=str(error), status=status, change_id=receipt)
+            if result.content_changed and command.tool in {"write", "append", "edit"} and path.endswith(".py"):
+                try:
+                    compile(after, path, "exec", dont_inherit=True)
+                except Exception as error:
+                    result.success = False
+                    if isinstance(error, SyntaxError):
+                        result.python_syntax_error = True
+                        location = f"{path}:{error.lineno}" if error.lineno is not None else path
+                        detail = error.msg
+                    else:
+                        location, detail = path, str(error)
+                    result.error = (f"{location}: {type(error).__name__}: {detail}\n"
+                                    "File changes were applied, but Python compilation failed.")
+            return result
 
     @staticmethod
     def _write_file(path: str, data: bytes):
