@@ -46,6 +46,8 @@ class _ModuleNames(ast.NodeVisitor):
         elif isinstance(node.ctx, ast.Load):
             self._record_load(node)
         elif isinstance(node.ctx, ast.Del):
+            if node.id not in self.bound:
+                self._record_load(node)
             self.bound.discard(node.id)
             self.reported.discard(node.id)
 
@@ -107,7 +109,17 @@ class _ModuleNames(ast.NodeVisitor):
             for statement in (node.body if test.value else node.orelse):
                 self.visit(statement)
             return
-        self.generic_visit(node)
+        self.visit(node.test)
+        snapshot = set(self.bound)
+        self.bound = set(snapshot)
+        for statement in node.body:
+            self.visit(statement)
+        body_bound = self.bound
+        self.bound = set(snapshot)
+        for statement in node.orelse:
+            self.visit(statement)
+        orelse_bound = self.bound
+        self.bound = snapshot | (body_bound & orelse_bound)
 
     def visit_While(self, node):
         test = node.test
@@ -183,15 +195,18 @@ class _ModuleNames(ast.NodeVisitor):
         self.visit(node.value)
 
     def visit_AnnAssign(self, node):
-        if self.eager_annotations and node.annotation is not None:
-            self.visit(node.annotation)
         if node.value is not None:
             self.visit(node.value)
             self.visit(node.target)
-        elif isinstance(node.target, ast.Name):
-            self.annotation_only.add(node.target.id)
+            if self.eager_annotations and node.annotation is not None:
+                self.visit(node.annotation)
         else:
-            self.visit(node.target)
+            if self.eager_annotations and node.annotation is not None:
+                self.visit(node.annotation)
+            if isinstance(node.target, ast.Name):
+                self.annotation_only.add(node.target.id)
+            else:
+                self.visit(node.target)
 
     def visit_NamedExpr(self, node):
         self.visit(node.value)

@@ -666,6 +666,36 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         self.assertEqual(self.undefined(
             "token = 1\ndel token\ntoken = 2\nprint(token)\n"), [])
 
+    async def test_annotated_assignment_evaluates_value_before_annotation(self):
+        for source in (
+                "x: x = 1\n",
+                "x: list[x] = []\n",
+                "y = 1\nx: x = y\n"):
+            with self.subTest(source=source):
+                self.assertEqual(self.undefined(source), [])
+        self.assertEqual(self.undefined("x: y = 1\n"), ["y"])
+        self.assertEqual(self.undefined(
+            "from __future__ import annotations\nx: x = 1\n"), [])
+
+    async def test_non_literal_if_branches_do_not_share_bindings(self):
+        self.assertEqual(self.undefined(
+            "c = True\nif c:\n    x = 1\nelse:\n    y = 2\nprint(x)\nprint(y)\n"),
+            ["x", "y"])
+        self.assertEqual(self.undefined(
+            "c = True\nif c:\n    x = 1\nelse:\n    x = 2\nprint(x)\n"), [])
+        self.assertEqual(self.undefined(
+            "c = True\nif c:\n    x = 1\nelif c:\n    x = 2\nelse:\n    x = 3\nprint(x)\n"),
+            [])
+        self.assertEqual(self.undefined(
+            "c = True\nif c:\n    x = 1\nprint(x)\n"), ["x"])
+
+    async def test_deleting_unbound_name_reports_undefined(self):
+        self.assertEqual(self.undefined("del missing\n"), ["missing"])
+        self.assertEqual(self.undefined("a = 1\ndel a, b\n"), ["b"])
+        self.assertEqual(self.undefined("x = 1\ndel x\ndel x\n"), ["x"])
+        self.assertEqual(self.undefined("x = 1\ndel x\nx = 2\nprint(x)\n"), [])
+        self.assertEqual(self.undefined("del __name__\n"), [])
+
     async def test_named_expression_evaluates_value_before_target(self):
         unbound = "result = (counter := counter + 1)\n"
         self.assertEqual(self.undefined(unbound), ["counter"])
