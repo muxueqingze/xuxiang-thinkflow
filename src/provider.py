@@ -297,4 +297,6 @@ def openai_thinking_options(config: ProviderConfig) -> dict:
         options = {}
     if enabled:
         options["reasoning_effort"] = config.reasoning_effort
+    elif config.thinking_mode == "disabled" and is_deepseek(config) and not _is_deepseek_endpoint(config):
+        options["reasoning_effort"] = "none"
     return options

@@ -134,12 +134,12 @@ async function verify() {
   await selectThinking('low', 'deepseek', '低');
   assert.equal(requests.length, 0);
   await turn('DeepSeek low', { path: '/v1/chat/completions', model: 'deepseek-flash',
-    options: { thinking: { type: 'enabled' }, reasoning_effort: 'low' } });
+    options: { reasoning_effort: 'low' } });
   await showThinkingChoices(deepseek);
   await selectThinking('off', 'deepseek', '关闭');
   assert.equal(requests.length, 1);
   await turn('DeepSeek off', { path: '/v1/chat/completions', model: 'deepseek-flash',
-    options: { thinking: { type: 'disabled' } } });
+    options: { reasoning_effort: 'none' } });
 
   await control('settings-top').click();
   await control('model-picker-search').fill('fixture-compatible');

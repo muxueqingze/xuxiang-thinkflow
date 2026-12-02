@@ -305,7 +305,7 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
                 ("/thinking low", {"reasoning_effort": "low"}, "low"),
                 ("/thinking high", {"reasoning_effort": "high"}, "high"),
                 ("/thinking max", {"reasoning_effort": "max"}, "max"),
-                ("/thinking off", {}, "关闭"),
+                ("/thinking off", {"reasoning_effort": "none"}, "关闭"),
                 ("/thinking high", {"reasoning_effort": "high"}, "high"),
                 ("/model compatible-model", {}, "模型默认"),
                 ("/thinking xhigh", {"reasoning_effort": "xhigh"}, "xhigh"),
