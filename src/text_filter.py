@@ -7,6 +7,11 @@ from .parser import TOOLS
 _DSML_START_RE = re.compile(r"<｜DSML｜\s*(?:calls|invoke)\b")
 _DSML_CALLS_RE = re.compile(r"<｜DSML｜\s*calls\b")
 _DSML_INVOKE_NAME_RE = re.compile(r"<｜DSML｜\s*invoke\s+name=\"(?P<name>[^\"]+)\"")
+_DSML_CLOSE_RES = {
+    "calls": re.compile(r"</｜DSML｜\s*calls\s*>"),
+    "invoke": re.compile(r"</｜DSML｜\s*invoke\s*>"),
+}
+_DSML_TAIL_KEEP = len("</｜DSML｜ calls>") - 1
 
 
 class _MarkdownCommandStream:
@@ -41,7 +46,7 @@ class _MarkdownCommandStream:
         self._pending_tag = ""
         self._active_close = ""
         self._close_tail = ""
-        self._dsml_close = ""
+        self._dsml_close_kind = ""
         self._dsml_tail = ""
         self._dsml_segment = ""
 
@@ -75,7 +80,7 @@ class _MarkdownCommandStream:
 
     def _classify_line(self, text: str, ended: bool) -> bool | None:
         # Once a command body opens, its line prefixes belong to the payload.
-        if self._active_close or self._dsml_close or (self._visible and self._start_re.match(self._pending_tag)):
+        if self._active_close or self._dsml_close_kind or (self._visible and self._start_re.match(self._pending_tag)):
             return True
         start = text.lstrip()
         marker = start[:1]
@@ -112,7 +117,7 @@ class _MarkdownCommandStream:
         position = end_offset - len(text)
         for part in re.findall(r"`+|[^`]+", text):
             position += len(part)
-            if part.startswith("`") and not (self._active_close or self._start_re.match(self._pending_tag)):
+            if part.startswith("`") and not (self._active_close or self._dsml_close_kind or self._start_re.match(self._pending_tag)):
                 self._backticks += len(part)
                 continue
             if self._backticks:
@@ -145,16 +150,16 @@ class _MarkdownCommandStream:
         text = self._pending_tag + text
         self._pending_tag = ""
         while text:
-            if self._dsml_close:
+            if self._dsml_close_kind:
                 text = self._dsml_tail + text
                 self._dsml_tail = ""
-                end = text.find(self._dsml_close)
-                if end < 0:
-                    keep = min(len(text), len(self._dsml_close) - 1)
+                close_match = _DSML_CLOSE_RES[self._dsml_close_kind].search(text)
+                if close_match is None:
+                    keep = min(len(text), _DSML_TAIL_KEEP)
                     self._dsml_segment += text[:len(text) - keep] if keep else text
                     self._dsml_tail = text[len(text) - keep:] if keep else ""
                     break
-                consumed_end = end + len(self._dsml_close)
+                consumed_end = close_match.end()
                 self._dsml_segment += text[:consumed_end]
                 for name_match in _DSML_INVOKE_NAME_RE.finditer(self._dsml_segment):
                     tool = name_match.group("name")
@@ -162,7 +167,7 @@ class _MarkdownCommandStream:
                         tool = tool[3:]
                     self.command_ends[tool] = end_offset - (len(text) - consumed_end)
                 self._dsml_segment = ""
-                self._dsml_close = ""
+                self._dsml_close_kind = ""
                 text = text[consumed_end:]
                 continue
             dsml_match = _DSML_START_RE.search(text)
@@ -171,8 +176,7 @@ class _MarkdownCommandStream:
                 if self._visible:
                     visible.append(text[:dsml_match.start()])
                 rest = text[dsml_match.start():]
-                self._dsml_close = ("</｜DSML｜ calls>" if _DSML_CALLS_RE.match(rest)
-                                    else "</｜DSML｜ invoke>")
+                self._dsml_close_kind = "calls" if _DSML_CALLS_RE.match(rest) else "invoke"
                 self._dsml_segment = ""
                 text = rest
                 continue
@@ -265,5 +269,4 @@ def strip_dsml_blocks(text: str) -> str:
 def strip_command_blocks(text: str, *, allow_legacy_tags: bool) -> str:
     stream_filter = SafeTextStreamFilter(allow_legacy_tags=allow_legacy_tags)
     visible = stream_filter.feed(text) + stream_filter.flush()
-    visible = strip_dsml_blocks(visible)
     return re.sub(r"\n{3,}", "\n\n", visible).strip()

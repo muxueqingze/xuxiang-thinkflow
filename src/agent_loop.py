@@ -331,10 +331,15 @@ class AgentLoop:
             return self.tool_registry.flow(tool) == TOOL_FLOW_DELAYED
 
         dsml_allocator = DsmlIdAllocator()
+        # 原生工具中不在 tf 文本协议白名单内的名字（如 read_skill、
+        # load_tools）也允许以 DSML 形式返回，按 JSON 参数路由执行。
+        self._extra_text_tools = frozenset(CORE_NATIVE_TOOLS) - frozenset(TOOLS)
         self.parser = StreamingParser(config.allow_legacy_tool_tags, check_receipt=check_receipt,
-                                      dsml_allocator=dsml_allocator)
+                                      dsml_allocator=dsml_allocator,
+                                      extra_tools=self._extra_text_tools)
         self.text_parser = StreamingParser(config.allow_legacy_tool_tags, check_receipt=check_receipt,
-                                           dsml_allocator=dsml_allocator)
+                                           dsml_allocator=dsml_allocator,
+                                           extra_tools=self._extra_text_tools)
         self.text_filter = SafeTextStreamFilter(allow_legacy_tags=config.allow_legacy_tool_tags)
         self.text_command_gate = MarkdownFenceCommandGate(allow_legacy_tags=config.allow_legacy_tool_tags)
         if event_sink is None:
@@ -690,7 +695,7 @@ class AgentLoop:
                              query=tool_input.get('query'))
 
     async def _execute_builtin(self, command: Command) -> ExecutionResult:
-        if command.tool in JSON_TOOLS:
+        if command.tool in JSON_TOOLS or command.tool in getattr(self, "_extra_text_tools", frozenset()):
             try:
                 arguments = json.loads(command.content)
                 if not isinstance(arguments, dict):

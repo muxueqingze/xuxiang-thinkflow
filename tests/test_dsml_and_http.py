@@ -280,3 +280,90 @@ class CodexRound2RegressionTests(unittest.TestCase):
         self.assertIn("答", out)
         self.assertIn("完", out)
         self.assertIn("bash", f.command_ends)
+
+
+class CodexRound3RegressionTests(unittest.TestCase):
+    """Codex 第三轮 review（针对 b960f83）8 条意见的回归用例。"""
+
+    def test_cross_protocol_id_registration(self):
+        from src.parser import DsmlIdAllocator
+        alloc = DsmlIdAllocator()
+        p1 = StreamingParser(allow_legacy_tags=False, dsml_allocator=alloc)
+        p2 = StreamingParser(allow_legacy_tags=False, dsml_allocator=alloc)
+        tf_cmds = p1.feed('<tf-write id="800002" path="a.txt">x</tf-write>')
+        self.assertEqual(len(tf_cmds), 1)
+        dsml_cmds = p2.feed(DSML_READS)
+        self.assertEqual([c.id for c in dsml_cmds], ["800001", "800003"])
+
+    def test_extra_native_tools_accepted(self):
+        p = StreamingParser(allow_legacy_tags=False, extra_tools={"read_skill", "load_tools"})
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="read_skill"> '
+                '<｜DSML｜ parameter name="name" string="true">thinkflow</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].tool, "read_skill")
+        self.assertEqual(json.loads(cmds[0].content), {"name": "thinkflow"})
+
+    def test_gate_preserves_backticks_inside_dsml(self):
+        from src.text_filter import MarkdownFenceCommandGate
+        gate = MarkdownFenceCommandGate(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="bash"> '
+                '<｜DSML｜ parameter name="cmd" string="true">echo `whoami`</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        out = gate.feed(text) + gate.flush()
+        self.assertIn("echo `whoami`", out)
+
+    def test_filter_close_whitespace_variants(self):
+        from src.text_filter import SafeTextStreamFilter
+        f = SafeTextStreamFilter(allow_legacy_tags=False)
+        text = ('<｜DSML｜ invoke name="bash"> <｜DSML｜ parameter name="cmd" '
+                'string="true">ls</｜DSML｜ parameter> </｜DSML｜invoke> 后文')
+        out = f.feed(text) + f.flush()
+        self.assertNotIn("DSML", out)
+        self.assertIn("后文", out)
+        self.assertIn("bash", f.command_ends)
+
+    def test_strip_preserves_fenced_dsml_example(self):
+        from src.text_filter import strip_command_blocks
+        fenced = "说明：\n```\n" + DSML_BASH + "\n```\n结束"
+        out = strip_command_blocks(fenced, allow_legacy_tags=False)
+        self.assertIn("DSML", out)
+        top = "前 " + DSML_BASH + " 后"
+        out2 = strip_command_blocks(top, allow_legacy_tags=False)
+        self.assertNotIn("DSML", out2)
+
+    def test_dsml_invalid_ranges_rejected(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="read"> '
+                '<｜DSML｜ parameter name="path" string="true">a.py</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="offset" string="true">-1</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        self.assertEqual(p.feed(text), [])
+        self.assertEqual(p.errors[-1].kind, "invalid_offset")
+        p2 = StreamingParser(allow_legacy_tags=False)
+        text2 = text.replace('offset', 'limit').replace('-1', 'abc')
+        self.assertEqual(p2.feed(text2), [])
+        self.assertEqual(p2.errors[-1].kind, "invalid_limit")
+
+    def test_dsml_edit_empty_new_text_allowed(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="edit"> '
+                '<｜DSML｜ parameter name="path" string="true">a.py</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="old_text" string="true">删除我</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="new_text" string="true"></｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].new_text, "")
+
+    def test_mixed_batch_broken_invoke_reported(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> '
+                '<｜DSML｜ invoke name="bash"> <｜DSML｜ parameter name="id" string="true">1</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="cmd" string="true">ls</｜DSML｜ parameter> </｜DSML｜ invoke> '
+                '<｜DSML｜ invoke name="bash" /> '
+                '</｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual([c.tool for c in cmds], ["bash"])
+        self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors))

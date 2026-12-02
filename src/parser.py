@@ -145,11 +145,17 @@ class DsmlIdAllocator:
 
     AgentLoop 的 thinking/text 两个解析器必须共享同一个分配器，
     否则两个通道的无 id DSML 调用会拿到相同的 800001，被 agent
-    层回执账本误判为冲突重放而永不执行。
+    层回执账本误判为冲突重放而永不执行。分配器同时登记所有已被
+    接受的命令 id（tf 与 DSML、显式与自动），自动分配时统一避让，
+    避免跨协议撞号。
     """
 
     def __init__(self) -> None:
         self.seq = 0
+        self.used: set[str] = set()
+
+    def note(self, cmd_id: str) -> None:
+        self.used.add(str(cmd_id))
 
 
 class StreamingParser:
@@ -168,7 +174,8 @@ class StreamingParser:
     """
 
     def __init__(self, allow_legacy_tags: bool = True, *, check_receipt: Callable[[str], bool] | None = None,
-                 dsml_allocator: "DsmlIdAllocator | None" = None):
+                 dsml_allocator: "DsmlIdAllocator | None" = None,
+                 extra_tools: "frozenset | set | None" = None):
         self.buffer: str = ""
         self.errors: list[ParseError] = []
         self._seen_ids: set[str] = set()
@@ -177,6 +184,7 @@ class StreamingParser:
         self.allow_legacy_tags = allow_legacy_tags
         self._open_tag_re = build_open_tag_re(allow_legacy_tags)
         self._dsml_allocator = dsml_allocator if dsml_allocator is not None else DsmlIdAllocator()
+        self._extra_tools = frozenset(extra_tools or ())
 
     def feed(self, text: str) -> list[Command]:
         """
@@ -584,6 +592,7 @@ class StreamingParser:
         # and may be corrected using the same ID on the next response.
         if repeated:
             return command
+        self._dsml_allocator.note(cmd_id)
         self._seen_ids.add(cmd_id)
         self._seen_ids_order.append(cmd_id)
         if len(self._seen_ids_order) > MAX_SEEN_IDS:
@@ -594,6 +603,7 @@ class StreamingParser:
 
 
     def _parse_dsml_block(self, block: str) -> list[Command]:
+        errors_at_entry = len(self.errors)
         commands: list[Command] = []
         matches = list(_DSML_INVOKE_RE.finditer(block))
         if not matches:
@@ -614,14 +624,15 @@ class StreamingParser:
             params = {m.group(1): m.group("value")
                       for m in _DSML_ATTR_RE.finditer(match.group("attrs") or "")}
             typed: dict = {}
-            for m in _DSML_PARAM_RE.finditer(match.group("body")):
+            param_matches = list(_DSML_PARAM_RE.finditer(match.group("body")))
+            for m in param_matches:
                 params[m.group("name")] = m.group("value")
                 if m.group("strflag") == "false":
                     try:
                         typed[m.group("name")] = json.loads(m.group("value"))
                     except (ValueError, TypeError):
                         pass
-            if len(params) <= 1:
+            if not param_matches:
                 # 属性式变体把参数直接写在 invoke 标签的 > 之后、正文位置。
                 params.update({m.group(1): m.group("value")
                                for m in _DSML_ATTR_RE.finditer(match.group("body"))})
@@ -636,6 +647,13 @@ class StreamingParser:
             if len(self.errors) > errors_before:
                 # 批次内首错即停：前一条调用已畸形时，后续调用不得越过它执行。
                 break
+        markers = len(re.findall(r"<｜DSML｜\s*invoke\b", block))
+        if markers > len(matches) and len(self.errors) == errors_at_entry:
+            # 块内有 invoke 标记未被任何一种形式匹配到（自闭合/残缺），
+            # 不能静默吞掉，按 dsml_invalid 报错。
+            self.errors.append(ParseError(
+                message="DSML 块中存在无法解析的 invoke 标记",
+                kind="dsml_invalid", raw=block[:200]))
         return commands
 
     def note_executed_ids(self, ids) -> None:
@@ -647,6 +665,7 @@ class StreamingParser:
         """
         for value in ids:
             text = str(value)
+            self._dsml_allocator.note(text)
             if text.isascii() and text.isdecimal() and int(text) > 800000:
                 self._dsml_allocator.seq = max(self._dsml_allocator.seq, int(text) - 800000)
 
@@ -654,12 +673,12 @@ class StreamingParser:
         while True:
             self._dsml_allocator.seq += 1
             candidate = str(800000 + self._dsml_allocator.seq)
-            if candidate not in self._seen_ids:
+            if candidate not in self._seen_ids and candidate not in self._dsml_allocator.used:
                 return candidate
 
     def _build_dsml_command(self, tool: str, params: dict, raw: str,
                             typed: Optional[dict] = None) -> Optional[Command]:
-        if tool not in TOOLS:
+        if tool not in TOOLS and tool not in self._extra_tools:
             self.errors.append(ParseError(
                 message=f"DSML 调用了未知工具: {tool}", kind="dsml_invalid", raw=raw[:200]))
             return None
@@ -708,27 +727,44 @@ class StreamingParser:
         elif tool in ("write", "append"):
             command.content = _unescape_command_tags(params.get("content") or params.get("text") or "")
         elif tool == "edit":
-            old = params.get("old_text") or params.get("old")
-            new = params.get("new_text") or params.get("new")
+            old = params["old_text"] if "old_text" in params else params.get("old")
+            new = params["new_text"] if "new_text" in params else params.get("new")
             if old is None or new is None:
                 self.errors.append(ParseError(
                     message=f"<edit id={cmd_id}> DSML 形式需要 old/new 参数",
                     kind="missing_edit_sections", raw=raw[:200]))
                 return None
             command.old_text, command.new_text = _unescape_command_tags(old), _unescape_command_tags(new)
-        elif tool in JSON_TOOLS:
+        elif tool in JSON_TOOLS or tool in self._extra_tools:
             payload = {k: (typed or {}).get(k, v) for k, v in params.items() if k != "id"}
             command.content = json.dumps(payload, ensure_ascii=False)
         elif tool == "recall":
             command.ref = params.get("ref")
             command.query = params.get("query")
         if tool in ("read", "recall"):
-            for name in ("offset", "limit"):
-                value = params.get(name)
-                if value and value.isascii() and value.isdecimal():
-                    setattr(command, name, int(value))
+            ranges = ((("offset", "0", 0, None, "非负整数"),
+                       ("limit", "8000", 1, 200000, "1..200000之间的整数")) if tool == "recall" else
+                      (("offset", None, 1, None, "从1开始的整数行号"),
+                       ("limit", None, 1, None, "正整数行数")))
+            for name, default, minimum, maximum, requirement in ranges:
+                value = params.get(name, default)
+                if value is None:
+                    continue
+                if not value.isascii() or not value.isdecimal():
+                    self.errors.append(ParseError(
+                        message=f"<{tool} id={cmd_id}> {name} 必须是{requirement}",
+                        kind=f"invalid_{name}", raw=raw[:100]))
+                    return None
+                number = int(value)
+                if number < minimum or (maximum is not None and number > maximum):
+                    self.errors.append(ParseError(
+                        message=f"<{tool} id={cmd_id}> {name} 必须是{requirement}",
+                        kind=f"invalid_{name}", raw=raw[:100]))
+                    return None
+                setattr(command, name, number)
         if repeated:
             return command
+        self._dsml_allocator.note(cmd_id)
         self._seen_ids.add(cmd_id)
         self._seen_ids_order.append(cmd_id)
         if len(self._seen_ids_order) > MAX_SEEN_IDS:
