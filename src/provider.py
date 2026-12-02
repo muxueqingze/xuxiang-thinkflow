@@ -234,14 +234,18 @@ def create_provider(config: ProviderConfig):
         raise ValueError(f"未知 format: {config.format}")
 
 
+def _is_deepseek_endpoint(config: ProviderConfig) -> bool:
+    return urlsplit(config.base_url).hostname == 'api.deepseek.com'
+
+
 def is_deepseek(config: ProviderConfig) -> bool:
-    return urlsplit(config.base_url).hostname == 'api.deepseek.com' or config.model.startswith('deepseek-')
+    return _is_deepseek_endpoint(config) or 'deepseek' in config.model.lower()
 
 
 def thinking_kind(config: ProviderConfig) -> str:
     if config.format == "anthropic":
         return "anthropic"
-    return "deepseek" if is_deepseek(config) else "openai"
+    return "deepseek" if _is_deepseek_endpoint(config) else "openai"
 
 
 def thinking_setting(config: ProviderConfig) -> str | int:
@@ -287,7 +291,7 @@ def anthropic_thinking_options(config: ProviderConfig) -> dict:
 
 def openai_thinking_options(config: ProviderConfig) -> dict:
     enabled = config.thinking_mode == "enabled"
-    if is_deepseek(config):
+    if _is_deepseek_endpoint(config):
         options = {"thinking": {"type": config.thinking_mode}}
     else:
         options = {}
