@@ -629,3 +629,55 @@ class CodexRound8RegressionTests(unittest.TestCase):
         self.assertEqual([c.tool for c in cmds], ["read", "write"])
         self.assertEqual(cmds[1].content, "hi")
         self.assertFalse(any(e.kind == "dsml_invalid" for e in p.errors))
+
+
+class CodexRound9RegressionTests(unittest.TestCase):
+    """Codex 第九轮 review（针对 a17ab98）3 条 P2 的回归用例。
+
+    第 1、2 条主体由 DeepSeek-V4.1-Flash 经 ThinkFlow 完成（两次续跑：
+    首轮停在计划阶段、第二轮在计划叙述后只输出一行就停；第三轮
+    经历一次 edit 冲突后产出两处改动，第 3 条因命令格式错误中断）；
+    人工审核时发现只改排序救不回第二条调用——标准正则的 finditer
+    会被跨接匹配吞掉后一个 invoke 的起始位置，须重叠收集候选，
+    故第 1 条的收集逻辑与第 3 条修复、全部回归测试由人工完成。
+    """
+
+    def test_attr_first_standard_second_both_execute(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> '
+                '<｜DSML｜ invoke name="write" path="/tmp/r9a" content="x">'
+                '</｜DSML｜ parameter> '
+                '<｜DSML｜ invoke name="read"> '
+                '<｜DSML｜ parameter name="path" string="true">/tmp/r9b</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual([c.tool for c in cmds], ["write", "read"])
+        self.assertEqual(cmds[0].path, "/tmp/r9a")
+        self.assertEqual(cmds[0].content, "x")
+        self.assertEqual(cmds[1].path, "/tmp/r9b")
+        self.assertEqual(p.errors, [])
+
+    def test_extra_tool_body_style_id_kept_as_argument(self):
+        p = StreamingParser(allow_legacy_tags=False, extra_tools={"project_lookup"})
+        text = ('<｜DSML｜ calls> '
+                '<｜DSML｜ invoke name="project_lookup" id="5"> '
+                'id="proj-7" q="x"</｜DSML｜ parameter> '
+                '</｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].id, "5")
+        self.assertEqual(json.loads(cmds[0].content),
+                         {"id": "proj-7", "q": "x"})
+        self.assertEqual(p.errors, [])
+
+    def test_unterminated_parameter_rejected_before_dispatch(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> '
+                '<｜DSML｜ invoke name="write"> '
+                '<｜DSML｜ parameter name="path" string="true">/tmp/r9c</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="content" string="true">hello '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(cmds, [])
+        self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors))
+

@@ -629,11 +629,26 @@ class StreamingParser:
         # 两种 DSML 语法按出现位置合并：第 8 轮之前只取其一，同一个
         # calls 块里标准 invoke 与属性式 bare invoke 混用时后者会被丢弃。
         # 属性式正则可能截到标准 invoke 的前缀（止于首个 </parameter>），
-        # 其正文含 DSML 标记，用老条件排除；起始相同优先标准形式。
-        candidates = [(m.start(), 0, m) for m in _DSML_INVOKE_RE.finditer(block)]
-        candidates += [(m.start(), 1, m) for m in _DSML_INVOKE_ATTR_RE.finditer(block)
+        # 其正文含 DSML 标记，用老条件排除；起始相同取较短者（第 9 轮）。
+        # 注意：finditer 是不重叠扫描，标准正则一旦从属性式 opener
+        # 跨接到后一个 invoke 的 closer，就会吞掉后一个 invoke 的
+        # 起始位置；所以按起始位置 +1 步进重叠收集，否则排序再优
+        # 也找不回被跨接吞掉的第二个调用。
+        def _overlapping(regex):
+            found = []
+            pos = 0
+            while True:
+                m = regex.search(block, pos)
+                if m is None:
+                    break
+                found.append(m)
+                pos = m.start() + 1
+            return found
+
+        candidates = [(m.start(), 0, m) for m in _overlapping(_DSML_INVOKE_RE)]
+        candidates += [(m.start(), 1, m) for m in _overlapping(_DSML_INVOKE_ATTR_RE)
                        if DSML_MARK not in m.group("body")]
-        candidates.sort(key=lambda item: (item[0], item[1]))
+        candidates.sort(key=lambda item: (item[0], item[2].end()))
         matches: list = []
         last_end = -1
         for start, _kind, match in candidates:
@@ -656,6 +671,18 @@ class StreamingParser:
             envelope_id = params.get("id")
             typed: dict = {}
             param_matches = list(_DSML_PARAM_RE.finditer(match.group("body")))
+            # 参数标记覆盖校验（第 9 轮）：body 里的 parameter opener
+            # 多于已匹配的完整 parameter 元素时，必有未闭合的 parameter
+            # （如 content 缺 closer）；此时 finditer 只返回了已闭合的
+            # 部分，若直接建命令会以空值派发一次成功的空写/空命令。
+            # 必须报 dsml_invalid 并停批，不得用 continue 跳过。
+            param_openers = len(re.findall(r"<｜DSML｜\s*parameter\b",
+                                           match.group("body")))
+            if param_openers > len(param_matches):
+                self.errors.append(ParseError(
+                    message="DSML invoke 中存在未闭合的 parameter 标记",
+                    kind="dsml_invalid", raw=match.group("body")[:200]))
+                break
             invalid_param = False
             for m in param_matches:
                 params[m.group("name")] = m.group("value")
@@ -677,10 +704,15 @@ class StreamingParser:
                 # 提取（与下方首错停批同一语义，不能用 continue
                 # 跳过检查、让下一条越过错误被构建）。
                 break
+            body_attr_names: set = set()
             if not param_matches:
                 # 属性式变体把参数直接写在 invoke 标签的 > 之后、正文位置。
-                params.update({m.group(1): m.group("value")
-                               for m in _DSML_ATTR_RE.finditer(match.group("body"))})
+                # 这些属性名同样属于工具参数，需并入 param_names，否则注册表
+                # 分支会把业务 id 误当信封元数据剔掉（第 9 轮）。
+                body_attrs = {m.group(1): m.group("value")
+                              for m in _DSML_ATTR_RE.finditer(match.group("body"))}
+                params.update(body_attrs)
+                body_attr_names = set(body_attrs)
             if not tool:
                 self.errors.append(ParseError(
                     message="DSML invoke 缺少 name 属性，无法确定工具",
@@ -688,7 +720,7 @@ class StreamingParser:
                 break
             cmd = self._build_dsml_command(tool, params, block, typed,
                                            envelope_id=envelope_id,
-                                           param_names={m.group("name") for m in param_matches})
+                                           param_names={m.group("name") for m in param_matches} | body_attr_names)
             if cmd is not None:
                 commands.append(cmd)
             if len(self.errors) > errors_before:
