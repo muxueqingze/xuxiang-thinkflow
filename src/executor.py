@@ -11,6 +11,7 @@ import fnmatch
 import os
 import re
 import stat
+import subprocess
 import sys
 import threading
 from collections import defaultdict
@@ -29,6 +30,44 @@ from .changes import (
     ChangeStore, MAX_GUARDED_FILE_BYTES, atomic_write_bytes, content_revision,
     read_optional_bytes, reject_symbolic_path,
 )
+
+
+_PYTHON_SYNTAX_CHECK_SCRIPT = (
+    "import sys\n"
+    "source = sys.stdin.buffer.read()\n"
+    "try:\n"
+    "    compile(source, sys.argv[1], 'exec', dont_inherit=True)\n"
+    "except SyntaxError as error:\n"
+    "    sys.stderr.write(f'{error.lineno or 0}\\t{error.msg}\\n')\n"
+    "    sys.exit(2)\n"
+)
+
+
+def _compile_python_source(source: bytes, filename: str) -> None:
+    executable = os.environ.get("THINKFLOW_PYTHON")
+    if executable and os.path.isfile(executable):
+        try:
+            completed = subprocess.run(
+                [executable, "-c", _PYTHON_SYNTAX_CHECK_SCRIPT, filename],
+                input=source, capture_output=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        else:
+            if completed.returncode == 0:
+                return
+            if completed.returncode == 2:
+                first = completed.stderr.decode("utf-8", "replace").splitlines()
+                lineno_text, sep, message = (first[0] if first else "").partition("\t")
+                if sep:
+                    try:
+                        lineno = int(lineno_text)
+                    except ValueError:
+                        lineno = 0
+                    error = SyntaxError(message)
+                    error.lineno = lineno
+                    raise error
+    compile(source, filename, "exec", dont_inherit=True)
 
 
 @dataclass
@@ -635,7 +674,7 @@ class Executor:
                                        error=str(error), status=status, change_id=receipt)
             if result.content_changed and command.tool in {"write", "append", "edit"} and path.lower().endswith(".py"):
                 try:
-                    compile(after, path, "exec", dont_inherit=True)
+                    _compile_python_source(after, path)
                 except Exception as error:
                     result.success = False
                     if isinstance(error, SyntaxError):
@@ -647,7 +686,10 @@ class Executor:
                     result.error = (f"{location}: {type(error).__name__}: {detail}\n"
                                     "File changes were applied, but Python compilation failed.")
                 else:
-                    undefined = undefined_python_names(after, path)
+                    try:
+                        undefined = undefined_python_names(after, path)
+                    except SyntaxError:
+                        undefined = []
                     if undefined:
                         result.success = False
                         result.python_syntax_error = True

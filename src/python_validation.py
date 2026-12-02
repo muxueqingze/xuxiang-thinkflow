@@ -172,28 +172,66 @@ def _undefined_method_names(module):
     return [load for load in undefined if load.id not in global_bindings]
 
 
-def _installs_gettext(tree) -> bool:
+_DYNAMIC = object()
+
+
+def _gettext_static_names(value):
+    if isinstance(value, ast.Constant) and value.value is None:
+        return {"_"}
+    if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+        names = set()
+        for element in value.elts:
+            if not (isinstance(element, ast.Constant) and isinstance(element.value, str)):
+                return _DYNAMIC
+            names.add(element.value)
+        return names
+    return _DYNAMIC
+
+
+def _install_names(node, *, positional: bool):
+    for keyword in node.keywords:
+        if keyword.arg == "names":
+            return _gettext_static_names(keyword.value)
+    if positional and node.args:
+        return _gettext_static_names(node.args[0])
+    return {"_"}
+
+
+def _installed_gettext_names(tree):
+    """Names gettext installs into builtins (empty when it never installs).
+
+    Returns None when an install call passes a names= argument that cannot
+    be determined statically; callers release validation in that case.
+    """
     imported_install = any(
         isinstance(node, ast.ImportFrom) and node.module == "gettext"
         and any(alias.name == "install" for alias in node.names)
         for node in ast.walk(tree)
     )
+    installed = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
         if isinstance(func, ast.Name) and func.id == "install" and imported_install:
-            return True
-        if isinstance(func, ast.Attribute) and func.attr == "install":
+            names = _install_names(node, positional=False)
+        elif isinstance(func, ast.Attribute) and func.attr == "install":
             owner = func.value
             if isinstance(owner, ast.Name) and owner.id == "gettext":
-                return True
-            if (isinstance(owner, ast.Call) and isinstance(owner.func, ast.Attribute)
+                names = _install_names(node, positional=False)
+            elif (isinstance(owner, ast.Call) and isinstance(owner.func, ast.Attribute)
                     and owner.func.attr == "translation"
                     and isinstance(owner.func.value, ast.Name)
                     and owner.func.value.id == "gettext"):
-                return True
-    return False
+                names = _install_names(node, positional=True)
+            else:
+                continue
+        else:
+            continue
+        if names is _DYNAMIC:
+            return None
+        installed.update(names)
+    return installed
 
 
 def undefined_python_names(source: bytes, filename: str) -> list[ast.Name]:
@@ -212,8 +250,10 @@ def undefined_python_names(source: bytes, filename: str) -> list[ast.Name]:
             skip_module = True
 
     names = _ModuleNames(set(vars(builtins)) | _MODULE_NAMES)
-    if _installs_gettext(tree):
-        names.bound.add("_")
+    installed = _installed_gettext_names(tree)
+    if installed is None:
+        return []
+    names.bound.update(installed)
     try:
         names.visit(tree)
     except RecursionError:

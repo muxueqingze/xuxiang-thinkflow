@@ -296,6 +296,28 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         self.assertTrue(undefined.python_syntax_error)
         self.assertIn("no_install.py:1: NameError: name '_' is not defined", undefined.error)
 
+    async def test_gettext_install_binds_configured_names(self):
+        custom = await self.command(
+            "write", "gettext_custom.py",
+            content='import gettext\ngettext.install("app", names=["ngettext"])\nprint(ngettext("Hello"))\n')
+        self.assertTrue(custom.success, custom.error)
+        missing = await self.command(
+            "write", "gettext_missing_underscore.py",
+            content='import gettext\ngettext.install("app", names=["ngettext"])\nprint(_("Hello"))\n')
+        self.assertFalse(missing.success)
+        self.assertTrue(missing.python_syntax_error)
+        self.assertIn("NameError: name '_' is not defined", missing.error)
+        both = await self.command(
+            "write", "gettext_both.py",
+            content='import gettext\ngettext.install("app", names=["_", "ngettext"])\n'
+                    'print(_("Hello"), ngettext("Hello"))\n')
+        self.assertTrue(both.success, both.error)
+        dynamic = await self.command(
+            "write", "gettext_dynamic.py",
+            content='import gettext\nNAMES = ["ngettext"]\ngettext.install("app", names=NAMES)\n'
+                    'print(ngettext("Hello"))\n')
+        self.assertTrue(dynamic.success, dynamic.error)
+
     async def test_uppercase_py_suffix_is_validated_like_lowercase(self):
         syntax = await self.command("write", "module.PY", content="return 1\n")
         self.assertFalse(syntax.success)
@@ -338,6 +360,40 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         self.assertFalse(result.python_syntax_error)
         self.assertIn("small.py: RecursionError: compiler recursion limit", result.error)
         self.assertEqual((self.cwd / "small.py").read_bytes(), b"value = 1\n")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX shebang stub")
+    async def test_python_syntax_check_follows_configured_interpreter(self):
+        interpreter = self.root / "stub_python"
+        interpreter.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "source = sys.stdin.buffer.read()\n"
+            "if b'type X = int' in source:\n"
+            "    sys.stderr.write('1\\tinvalid syntax\\n')\n"
+            "    sys.exit(2)\n"
+            "compile(source, sys.argv[1], 'exec', dont_inherit=True)\n"
+        )
+        interpreter.chmod(0o755)
+        with patch.dict(os.environ, {"THINKFLOW_PYTHON": str(interpreter)}):
+            result = await self.command("write", "pep695.py", content="type X = int\n")
+        self.assertFalse(result.success)
+        self.assertTrue(result.python_syntax_error)
+
+    async def test_python_syntax_check_uses_configured_host_interpreter(self):
+        with patch.dict(os.environ, {"THINKFLOW_PYTHON": sys.executable}):
+            valid = await self.command("write", "configured_valid.py", content="value = 1\n")
+            invalid = await self.command("write", "configured_invalid.py", content="total - count = 2\n")
+        self.assertTrue(valid.success, valid.error)
+        self.assertFalse(invalid.success)
+        self.assertTrue(invalid.python_syntax_error)
+        self.assertIn("SyntaxError", invalid.error)
+
+    async def test_python_syntax_check_falls_back_when_interpreter_missing(self):
+        with patch.dict(os.environ, {"THINKFLOW_PYTHON": str(self.root / "missing_python")}):
+            result = await self.command("write", "fallback.py", content="total - count = 2\n")
+        self.assertFalse(result.success)
+        self.assertTrue(result.python_syntax_error)
+        self.assertIn("SyntaxError", result.error)
 
     async def test_whole_file_prediction_uses_exact_bytes_and_existing_undo(self):
         path = self.seed(data="甲\r\n甲\r\n".encode())
