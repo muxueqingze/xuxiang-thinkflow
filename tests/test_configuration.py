@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.configuration import (Configuration, load_configuration, merge_settings,
                                read_config, redact_config, write_config)
-from src.provider import ProviderConfig, openai_thinking_options, thinking_kind
+from src.provider import (ProviderConfig, openai_thinking_options, thinking_kind,
+                          thinking_setting)
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -175,6 +176,21 @@ class ThinkingKindTests(unittest.TestCase):
         config = ProviderConfig(base_url="https://api.deepseek.com/v1",
                                 model="deepseek-flash", thinking_mode="disabled")
         self.assertEqual(openai_thinking_options(config), {"thinking": {"type": "disabled"}})
+
+    def test_gateway_deepseek_maps_persisted_alias_effort(self):
+        config = ProviderConfig(base_url="https://api.tokenlab.amd.com/v1",
+                                model="DeepSeek-V4.1-Flash", thinking_mode="enabled",
+                                reasoning_effort="xhigh")
+        self.assertEqual(openai_thinking_options(config), {"reasoning_effort": "high"})
+        self.assertEqual(thinking_setting(config), "high")
+
+    def test_official_deepseek_maps_persisted_alias_effort(self):
+        config = ProviderConfig(base_url="https://api.deepseek.com/v1",
+                                model="deepseek-flash", thinking_mode="enabled",
+                                reasoning_effort="medium")
+        options = openai_thinking_options(config)
+        self.assertEqual(options["reasoning_effort"], "high")
+        self.assertIn("thinking", options)
 
 
 if __name__ == '__main__':
