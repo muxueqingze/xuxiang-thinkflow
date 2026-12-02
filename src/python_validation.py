@@ -6,7 +6,7 @@ import builtins
 
 _MODULE_NAMES = {
     "__annotations__", "__builtins__", "__cached__", "__doc__", "__file__",
-    "__loader__", "__name__", "__package__", "__spec__",
+    "__loader__", "__name__", "__package__", "__path__", "__spec__",
 }
 _DYNAMIC_NAMES = {"exec", "eval", "globals", "locals", "vars", "__builtins__"}
 _RECEIVER_NAMES = {"self", "cls"}
