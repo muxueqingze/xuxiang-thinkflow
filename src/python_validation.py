@@ -64,7 +64,7 @@ class _ModuleNames(ast.NodeVisitor):
         if self.check_class_bodies:
             self.in_class_body = True
             outer = self.bound
-            self.bound = set(outer)
+            self.bound = set(outer) | {"__module__", "__qualname__"}
             try:
                 for statement in node.body:
                     self.visit(statement)
@@ -74,6 +74,30 @@ class _ModuleNames(ast.NodeVisitor):
         if not in_class:
             self.definitions.append(node)
         self.bound.add(node.name)
+
+    def visit_If(self, node):
+        test = node.test
+        if isinstance(test, ast.Constant) and type(test.value) is bool:
+            for statement in (node.body if test.value else node.orelse):
+                self.visit(statement)
+            return
+        self.generic_visit(node)
+
+    def visit_While(self, node):
+        test = node.test
+        if isinstance(test, ast.Constant) and test.value is False:
+            for statement in node.orelse:
+                self.visit(statement)
+            return
+        self.generic_visit(node)
+
+    def visit_For(self, node):
+        self.visit(node.iter)
+        self.visit(node.target)
+        for statement in (*node.body, *node.orelse):
+            self.visit(statement)
+
+    visit_AsyncFor = visit_For
 
     def visit_Lambda(self, node):
         self.visit(node.args)
@@ -248,11 +272,12 @@ def _installed_gettext_names(tree):
     Returns None when an install call passes a names= argument that cannot
     be determined statically; callers release validation in that case.
     """
-    imported_install = any(
-        isinstance(node, ast.ImportFrom) and node.module == "gettext"
-        and any(alias.name == "install" for alias in node.names)
-        for node in ast.walk(tree)
-    )
+    install_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "gettext":
+            for alias in node.names:
+                if alias.name == "install":
+                    install_names.add(alias.asname or "install")
     gettext_aliases = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -264,7 +289,7 @@ def _installed_gettext_names(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
-        if isinstance(func, ast.Name) and func.id == "install" and imported_install:
+        if isinstance(func, ast.Name) and func.id in install_names:
             names = _install_names(node, positional=False)
         elif isinstance(func, ast.Attribute) and func.attr == "install":
             owner = func.value

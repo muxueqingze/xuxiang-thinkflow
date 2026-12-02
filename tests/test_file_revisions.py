@@ -376,6 +376,66 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         self.assertIn("gettext_alias_missing.py:2: NameError: name '_' is not defined",
                       missing.error)
 
+    async def test_unreachable_literal_branches_do_not_report_undefined_names(self):
+        cases = (
+            "if False:\n    optional_helper()\n",
+            "while False:\n    missing()\n",
+            "if True:\n    x = 1\nelse:\n    missing()\n",
+        )
+        for index, source in enumerate(cases):
+            with self.subTest(source=index):
+                result = await self.command("write", f"dead_branch_{index}.py", content=source)
+                self.assertTrue(result.success, result.error)
+
+    async def test_bindings_inside_dead_branches_are_not_visible(self):
+        result = await self.command(
+            "write", "dead_binding.py", content="if False:\n    x = 1\nprint(x)\n")
+        self.assertFalse(result.success)
+        self.assertTrue(result.python_syntax_error)
+        self.assertIn("dead_binding.py:3: NameError: name 'x' is not defined", result.error)
+
+    async def test_class_body_sees_injected_module_and_qualname(self):
+        result = await self.command(
+            "write", "class_injected.py",
+            content="class C:\n    x = __module__\n    y = __qualname__\n")
+        self.assertTrue(result.success, result.error)
+        leaked = await self.command(
+            "write", "class_injected_leak.py",
+            content="class C:\n    x = __module__\nprint(__module__)\n")
+        self.assertFalse(leaked.success)
+        self.assertTrue(leaked.python_syntax_error)
+        self.assertIn("class_injected_leak.py:3: NameError: name '__module__' is not defined",
+                      leaked.error)
+
+    async def test_from_gettext_install_alias_binds_underscore(self):
+        bound = await self.command(
+            "write", "gettext_from_alias.py",
+            content='from gettext import install as setup\nsetup("app")\n_("x")\n')
+        self.assertTrue(bound.success, bound.error)
+        missing = await self.command(
+            "write", "gettext_from_alias_missing.py",
+            content='from gettext import install as setup\n_("x")\n')
+        self.assertFalse(missing.success)
+        self.assertTrue(missing.python_syntax_error)
+        self.assertIn("gettext_from_alias_missing.py:2: NameError: name '_' is not defined",
+                      missing.error)
+        unrelated = await self.command(
+            "write", "gettext_unrelated_setup.py",
+            content='def setup(name):\n    return name\nsetup("app")\n_("x")\n')
+        self.assertFalse(unrelated.success)
+        self.assertIn("NameError: name '_' is not defined", unrelated.error)
+
+    async def test_for_loop_evaluates_iterator_before_target_binding(self):
+        missing = await self.command(
+            "write", "for_missing.py", content="for item in item:\n    pass\n")
+        self.assertFalse(missing.success)
+        self.assertTrue(missing.python_syntax_error)
+        self.assertIn("for_missing.py:1: NameError: name 'item' is not defined", missing.error)
+        bound = await self.command(
+            "write", "for_bound.py",
+            content="items = [1]\nfor item in items:\n    print(item)\n")
+        self.assertTrue(bound.success, bound.error)
+
     async def test_uppercase_py_suffix_is_validated_like_lowercase(self):
         syntax = await self.command("write", "module.PY", content="return 1\n")
         self.assertFalse(syntax.success)
