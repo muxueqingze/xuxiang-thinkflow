@@ -301,12 +301,10 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
             "write", "gettext_custom.py",
             content='import gettext\ngettext.install("app", names=["ngettext"])\nprint(ngettext("Hello"))\n')
         self.assertTrue(custom.success, custom.error)
-        missing = await self.command(
-            "write", "gettext_missing_underscore.py",
+        underscore = await self.command(
+            "write", "gettext_underscore.py",
             content='import gettext\ngettext.install("app", names=["ngettext"])\nprint(_("Hello"))\n')
-        self.assertFalse(missing.success)
-        self.assertTrue(missing.python_syntax_error)
-        self.assertIn("NameError: name '_' is not defined", missing.error)
+        self.assertTrue(underscore.success, underscore.error)
         both = await self.command(
             "write", "gettext_both.py",
             content='import gettext\ngettext.install("app", names=["_", "ngettext"])\n'
@@ -327,6 +325,24 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         self.assertFalse(names.success)
         self.assertTrue(names.python_syntax_error)
         self.assertIn("names.PY:1: NameError: name 'missing_name' is not defined", names.error)
+
+    async def test_python_annotation_without_value_does_not_bind_name(self):
+        module_missing = await self.command(
+            "write", "annotated_missing.py", content="token: str\nprint(token)\n")
+        self.assertFalse(module_missing.success)
+        self.assertTrue(module_missing.python_syntax_error)
+        self.assertIn("annotated_missing.py:2: NameError: name 'token' is not defined",
+                      module_missing.error)
+        module_bound = await self.command(
+            "write", "annotated_bound.py", content='token: str = "x"\nprint(token)\n')
+        self.assertTrue(module_bound.success, module_bound.error)
+        function_missing = await self.command(
+            "write", "annotated_function.py",
+            content="def f():\n    token: str\n    return token\nf()\n")
+        self.assertFalse(function_missing.success)
+        self.assertTrue(function_missing.python_syntax_error)
+        self.assertIn("annotated_function.py:3: NameError: name 'token' is not defined",
+                      function_missing.error)
 
     async def test_deep_valid_python_does_not_fail_the_extra_ast_check(self):
         source = "value = " + " + ".join(["1"] * 800) + "\n"

@@ -17,6 +17,7 @@ class _ModuleNames(ast.NodeVisitor):
         self.bound = set(bound)
         self.loads: list[ast.Name] = []
         self.local_names: set[str] = set()
+        self.annotation_only: set[str] = set()
         self.definitions: list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
 
     def visit_Name(self, node):
@@ -59,9 +60,13 @@ class _ModuleNames(ast.NodeVisitor):
                 self.visit(default)
 
     def visit_AnnAssign(self, node):
-        self.visit(node.target)
         if node.value is not None:
+            self.visit(node.target)
             self.visit(node.value)
+        elif isinstance(node.target, ast.Name):
+            self.annotation_only.add(node.target.id)
+        else:
+            self.visit(node.target)
 
     def visit_TypeAlias(self, node):
         self.visit(node.name)
@@ -165,9 +170,12 @@ def _undefined_method_names(module):
         outer_bound = outer_bound | {param.name for param in node.type_params if param.name in _RECEIVER_NAMES}
         if not is_class:
             outer_bound |= (names.bound | names.global_names) & _RECEIVER_NAMES
+            targets = names.annotation_only - names.bound - names.global_names - module.bound
             if in_class:
-                targets = _receiver_names(node) - outer_bound
-                undefined.extend(_first_unbound_loads((load for load in names.loads if load.id in targets), ()))
+                targets |= _receiver_names(node) - outer_bound
+            if targets:
+                undefined.extend(_first_unbound_loads(
+                    (load for load in names.loads if load.id in targets), ()))
         pending.extend((child, outer_bound, is_class) for child in names.definitions)
     return [load for load in undefined if load.id not in global_bindings]
 
@@ -179,7 +187,7 @@ def _gettext_static_names(value):
     if isinstance(value, ast.Constant) and value.value is None:
         return {"_"}
     if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
-        names = set()
+        names = {"_"}
         for element in value.elts:
             if not (isinstance(element, ast.Constant) and isinstance(element.value, str)):
                 return _DYNAMIC
