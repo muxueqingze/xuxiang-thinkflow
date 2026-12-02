@@ -148,12 +148,7 @@ def _first_unbound_loads(loads, bound):
 
 
 def _receiver_names(method):
-    decorators = {decorator.id for decorator in method.decorator_list if isinstance(decorator, ast.Name)}
-    if "staticmethod" in decorators:
-        return _RECEIVER_NAMES
-    if "classmethod" in decorators:
-        return {"cls"}
-    return {"self"}
+    return _RECEIVER_NAMES
 
 
 def _undefined_method_names(module):

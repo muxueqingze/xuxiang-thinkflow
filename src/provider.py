@@ -258,8 +258,8 @@ def thinking_setting(config: ProviderConfig) -> str | int:
             return "off"
         if config.thinking_mode != "enabled":
             return config.thinking_mode
-        effort = config.reasoning_effort
-        return DEEPSEEK_EFFORT_ALIASES.get(effort, effort)
+        effort = DEEPSEEK_EFFORT_ALIASES.get(config.reasoning_effort, config.reasoning_effort)
+        return "off" if effort == "none" else effort
     return config.reasoning_effort if config.thinking_mode == "enabled" else "default"
 
 
@@ -290,16 +290,18 @@ def anthropic_thinking_options(config: ProviderConfig) -> dict:
 
 
 def openai_thinking_options(config: ProviderConfig) -> dict:
-    enabled = config.thinking_mode == "enabled"
+    mode = config.thinking_mode
+    effort = config.reasoning_effort
+    if mode == "enabled" and is_deepseek(config):
+        effort = DEEPSEEK_EFFORT_ALIASES.get(effort, effort)
+        if effort == "none":
+            mode = "disabled"
     if _is_deepseek_endpoint(config):
-        options = {"thinking": {"type": config.thinking_mode}}
+        options = {"thinking": {"type": mode}}
     else:
         options = {}
-    if enabled:
-        effort = config.reasoning_effort
-        if is_deepseek(config):
-            effort = DEEPSEEK_EFFORT_ALIASES.get(effort, effort)
+    if mode == "enabled":
         options["reasoning_effort"] = effort
-    elif config.thinking_mode == "disabled" and is_deepseek(config) and not _is_deepseek_endpoint(config):
+    elif mode == "disabled" and is_deepseek(config) and not _is_deepseek_endpoint(config):
         options["reasoning_effort"] = "none"
     return options

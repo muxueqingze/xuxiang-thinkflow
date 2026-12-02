@@ -149,6 +149,40 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
             for line, name in ((3, "self"), (7, "cls"), (11, "self"), (11, "cls"), (17, "self"))
         ])
 
+    async def test_python_reports_unbound_self_in_classmethod_and_cls_in_method(self):
+        source = '''class Inventory:
+    @classmethod
+    def build(cls):
+        return self.items
+
+    def count(self):
+        return cls.items
+'''
+        result = await self.command("write", "receivers.py", content=source)
+        self.assertFalse(result.success)
+        self.assertTrue(result.python_syntax_error)
+        self.assertEqual(result.error.splitlines()[:-1], [
+            f"{self.cwd / 'receivers.py'}:4: NameError: name 'self' is not defined",
+            f"{self.cwd / 'receivers.py'}:7: NameError: name 'cls' is not defined",
+        ])
+
+    async def test_python_accepts_bound_receivers_in_classmethod_and_method(self):
+        source = '''class Inventory:
+    @classmethod
+    def build(cls):
+        return cls.items
+
+    def count(self):
+        return self.items
+
+    @classmethod
+    def local(cls):
+        self = object()
+        return self
+'''
+        result = await self.command("write", "bound_receivers.py", content=source)
+        self.assertTrue(result.success, result.error)
+
     async def test_python_accepts_valid_method_receivers_and_ignores_nested_scopes(self):
         source = '''class Inventory:
     def __init__(self, /):

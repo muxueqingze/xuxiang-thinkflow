@@ -174,6 +174,27 @@ class ThinkingKindTests(unittest.TestCase):
                                 model="DeepSeek-V4.1-Flash", thinking_mode="disabled")
         self.assertEqual(openai_thinking_options(config), {"reasoning_effort": "none"})
 
+    def test_gateway_deepseek_enabled_none_normalizes_to_disabled(self):
+        from src.provider import ProviderConfig, openai_thinking_options, thinking_setting
+        config = ProviderConfig(base_url="https://api.tokenlab.amd.com/v1",
+                                model="DeepSeek-V4.1-Flash", thinking_mode="enabled",
+                                reasoning_effort="none")
+        disabled = ProviderConfig(base_url="https://api.tokenlab.amd.com/v1",
+                                  model="DeepSeek-V4.1-Flash", thinking_mode="disabled")
+        self.assertEqual(thinking_setting(config), "off")
+        self.assertEqual(openai_thinking_options(config), openai_thinking_options(disabled))
+
+    def test_official_deepseek_enabled_none_normalizes_to_disabled(self):
+        from src.provider import ProviderConfig, openai_thinking_options, thinking_setting
+        config = ProviderConfig(base_url="https://api.deepseek.com/v1",
+                                model="deepseek-flash", thinking_mode="enabled",
+                                reasoning_effort="none")
+        disabled = ProviderConfig(base_url="https://api.deepseek.com/v1",
+                                  model="deepseek-flash", thinking_mode="disabled")
+        self.assertEqual(thinking_setting(config), "off")
+        self.assertEqual(openai_thinking_options(config), openai_thinking_options(disabled))
+        self.assertEqual(openai_thinking_options(config), {"thinking": {"type": "disabled"}})
+
     def test_official_deepseek_disabled_uses_official_thinking_param(self):
         from src.provider import ProviderConfig, openai_thinking_options
         config = ProviderConfig(base_url="https://api.deepseek.com/v1",
