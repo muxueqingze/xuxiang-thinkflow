@@ -11,7 +11,25 @@ _DSML_CLOSE_RES = {
     "calls": re.compile(r"</｜DSML｜\s*calls\s*>"),
     "invoke": re.compile(r"</｜DSML｜\s*invoke\s*>"),
 }
-_DSML_TAIL_KEEP = len("</｜DSML｜ invoke>") - 1
+_DSML_PARAM_CLOSE_RE = re.compile(r"</｜DSML｜\s*parameter\s*>")
+_DSML_PARAM_OPEN_RE = re.compile(r"<｜DSML｜\s*parameter\b")
+_DSML_PARTIAL_CLOSE_RE = re.compile(r"</｜DSML｜\s*[a-z]*\s*$")
+
+
+def _dsml_close_tail(text: str) -> str:
+    """文本末尾可能构成 DSML 闭合前缀的最长后缀（跨分片保留用）。
+
+    闭合允许任意空白，固定长度保留会把标记开头丢掉；改为识别
+    后缀形态：要么是 "</｜DSML｜" 的前缀，要么已是标记后跟空白
+    与关键字部分字母的未完成闭合。
+    """
+    idx = text.rfind("<")
+    if idx < 0:
+        return ""
+    suffix = text[idx:]
+    if "</｜DSML｜".startswith(suffix) or _DSML_PARTIAL_CLOSE_RE.match(suffix):
+        return suffix
+    return ""
 
 
 class _MarkdownCommandStream:
@@ -154,10 +172,19 @@ class _MarkdownCommandStream:
                 text = self._dsml_tail + text
                 self._dsml_tail = ""
                 close_match = _DSML_CLOSE_RES[self._dsml_close_kind].search(text)
+                if self._dsml_close_kind == "invoke":
+                    # 属性式 bare invoke 以 parameter 闭合收尾（段内无
+                    # parameter 起点时才认，避免标准形式在参数中间截断）。
+                    param_match = _DSML_PARAM_CLOSE_RE.search(text)
+                    if param_match is not None and (close_match is None
+                                                    or param_match.start() < close_match.start()):
+                        context = self._dsml_segment + text[:param_match.start()]
+                        if not _DSML_PARAM_OPEN_RE.search(context):
+                            close_match = param_match
                 if close_match is None:
-                    keep = min(len(text), _DSML_TAIL_KEEP)
-                    self._dsml_segment += text[:len(text) - keep] if keep else text
-                    self._dsml_tail = text[len(text) - keep:] if keep else ""
+                    tail = _dsml_close_tail(text)
+                    self._dsml_segment += text[:len(text) - len(tail)]
+                    self._dsml_tail = tail
                     break
                 consumed_end = close_match.end()
                 self._dsml_segment += text[:consumed_end]
@@ -170,16 +197,6 @@ class _MarkdownCommandStream:
                 self._dsml_close_kind = ""
                 text = text[consumed_end:]
                 continue
-            dsml_match = _DSML_START_RE.search(text)
-            tf_match = self._start_re.search(text)
-            if dsml_match is not None and (tf_match is None or dsml_match.start() < tf_match.start()):
-                if self._visible:
-                    visible.append(text[:dsml_match.start()])
-                rest = text[dsml_match.start():]
-                self._dsml_close_kind = "calls" if _DSML_CALLS_RE.match(rest) else "invoke"
-                self._dsml_segment = ""
-                text = rest
-                continue
             if self._active_close:
                 text = self._close_tail + text
                 end = text.find(self._active_close)
@@ -190,6 +207,16 @@ class _MarkdownCommandStream:
                 tool = self._active_close[2:-1].removeprefix("tf-")
                 self.command_ends[tool] = end_offset - len(text)
                 self._active_close = self._close_tail = ""
+                continue
+            dsml_match = _DSML_START_RE.search(text)
+            tf_match = self._start_re.search(text)
+            if dsml_match is not None and (tf_match is None or dsml_match.start() < tf_match.start()):
+                if self._visible:
+                    visible.append(text[:dsml_match.start()])
+                rest = text[dsml_match.start():]
+                self._dsml_close_kind = "calls" if _DSML_CALLS_RE.match(rest) else "invoke"
+                self._dsml_segment = ""
+                text = rest
                 continue
             match = self._start_re.search(text)
             if match is None:

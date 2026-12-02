@@ -140,6 +140,20 @@ _DSML_PARAM_RE = re.compile(
 EDIT_DIVIDER_RE = re.compile(r'</old>\s*<new>')
 
 
+def _reject_json_constant(value: str):
+    raise ValueError(f"非标准 JSON 常量: {value}")
+
+
+def _all_finite(value) -> bool:
+    if isinstance(value, float):
+        return value == value and value not in (float("inf"), float("-inf"))
+    if isinstance(value, dict):
+        return all(_all_finite(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_all_finite(v) for v in value)
+    return True
+
+
 class DsmlIdAllocator:
     """会话级 DSML 自动 id 分配器。
 
@@ -635,7 +649,11 @@ class StreamingParser:
                 params[m.group("name")] = m.group("value")
                 if m.group("strflag") == "false":
                     try:
-                        typed[m.group("name")] = json.loads(m.group("value"))
+                        decoded = json.loads(m.group("value"),
+                                             parse_constant=_reject_json_constant)
+                        if not _all_finite(decoded):
+                            raise ValueError("non-finite number")
+                        typed[m.group("name")] = decoded
                     except (ValueError, TypeError):
                         self.errors.append(ParseError(
                             message=f"DSML 参数 {m.group('name')} 声明 string=\"false\" 但正文不是合法 JSON",
@@ -670,6 +688,10 @@ class StreamingParser:
                 message="DSML 块中存在无法解析的 invoke 标记",
                 kind="dsml_invalid", raw=block[:200]))
         return commands
+
+    def set_extra_tools(self, names) -> None:
+        """刷新 DSML 可接受的注册表工具名（随 load_tools 等动态变化）。"""
+        self._extra_tools = frozenset(names or ())
 
     def note_executed_ids(self, ids) -> None:
         """恢复会话时把 DSML 自动 id 计数器推过已执行区段。

@@ -465,3 +465,63 @@ class CodexRound5RegressionTests(unittest.TestCase):
                 '</｜DSML｜ calls>')
         self.assertEqual(p.feed(text), [])
         self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors))
+
+
+class CodexRound6RegressionTests(unittest.TestCase):
+    """Codex 第六轮 review（针对 4ccbb3b）5 条意见的回归用例。
+
+    本轮 DeepSeek 两次续跑都停在计划阶段未动代码，5 条由人工
+    按任务书实现并在此验收。
+    """
+
+    def test_set_extra_tools_refresh(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="project_lookup"> '
+                '<｜DSML｜ parameter name="q" string="true">x</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        self.assertEqual(p.feed(text), [])
+        p.set_extra_tools({"project_lookup"})
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].tool, "project_lookup")
+
+    def test_tf_payload_dsml_example_not_diverted(self):
+        from src.text_filter import MarkdownFenceCommandGate
+        gate = MarkdownFenceCommandGate(allow_legacy_tags=False)
+        inner = '示例：<｜DSML｜ calls> 未闭合示例'
+        text = f'前 <tf-write id="3" path="doc.md">{inner}</tf-write> 后'
+        out = gate.feed(text) + gate.flush()
+        self.assertIn(inner, out)
+        self.assertIn("write", gate.command_ends)
+
+    def test_attr_style_bare_invoke_filtered(self):
+        from src.text_filter import SafeTextStreamFilter
+        f = SafeTextStreamFilter(allow_legacy_tags=False)
+        text = ('答 <｜DSML｜ invoke name="bash" cmd="ls">ls</｜DSML｜ parameter> 后文')
+        out = f.feed(text) + f.flush()
+        self.assertNotIn("DSML", out)
+        self.assertIn("后文", out)
+        self.assertIn("bash", f.command_ends)
+
+    def test_whitespace_close_split_char_by_char(self):
+        from src.text_filter import SafeTextStreamFilter
+        f = SafeTextStreamFilter(allow_legacy_tags=False)
+        sample = ('前 <｜DSML｜ invoke name="bash"> <｜DSML｜ parameter name="cmd" '
+                  'string="true">ls</｜DSML｜ parameter> </｜DSML｜   invoke> 后')
+        out = ""
+        for i in range(len(sample)):
+            out += f.feed(sample[i:i + 1])
+        out += f.flush()
+        self.assertNotIn("DSML", out)
+        self.assertIn("后", out)
+        self.assertIn("bash", f.command_ends)
+
+    def test_typed_param_nonfinite_rejected(self):
+        for bad in ("NaN", "1e999", "Infinity"):
+            p = StreamingParser(allow_legacy_tags=False)
+            text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="update_plan"> '
+                    '<｜DSML｜ parameter name="explanation" string="true">计划</｜DSML｜ parameter> '
+                    f'<｜DSML｜ parameter name="steps" string="false">{bad}</｜DSML｜ parameter> '
+                    '</｜DSML｜ invoke> </｜DSML｜ calls>')
+            self.assertEqual(p.feed(text), [], bad)
+            self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors), bad)

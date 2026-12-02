@@ -952,13 +952,26 @@ class AgentLoop:
         deny = {name for name in p.disabled_native_tools if name}
         registered = {schema["name"] for schema in self.tool_registry.schemas()}
         if allow:
-            return (allow - deny) & registered
+            names = (allow - deny) & registered
+            extra = frozenset(names) - frozenset(TOOLS)
+            self._extra_text_tools = extra
+            for parser in (getattr(self, "parser", None), getattr(self, "text_parser", None)):
+                if parser is not None:
+                    parser.set_extra_tools(extra)
+            return names
         names = set(CORE_NATIVE_TOOLS)
         names.update(self.additional_native_tools)
         if self.native_write_fallback:
             names.update({"write", "append", "edit", "mkdir", "touch", "copy"})
         names &= registered
         names -= deny
+        # DSML 可接受工具集跟随实际启用集刷新：load_tools 追加的
+        # 工具在下一轮即可用 DSML 形式返回，不再被解析器误拒。
+        extra = frozenset(names) - frozenset(TOOLS)
+        self._extra_text_tools = extra
+        for parser in (getattr(self, "parser", None), getattr(self, "text_parser", None)):
+            if parser is not None:
+                parser.set_extra_tools(extra)
         return names
 
     def _openai_provider_tools(self) -> list[dict]:
