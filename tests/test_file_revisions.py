@@ -316,6 +316,66 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
                     'print(ngettext("Hello"))\n')
         self.assertTrue(dynamic.success, dynamic.error)
 
+    async def test_python_name_check_follows_execution_order(self):
+        read_before_bind = await self.command(
+            "write", "read_before_bind.py", content="counter = counter + 1\ncounter = 0\n")
+        self.assertFalse(read_before_bind.success)
+        self.assertTrue(read_before_bind.python_syntax_error)
+        self.assertIn("read_before_bind.py:1: NameError: name 'counter' is not defined",
+                      read_before_bind.error)
+        bind_before_read = await self.command(
+            "write", "bind_before_read.py", content="counter = 0\ncounter = counter + 1\n")
+        self.assertTrue(bind_before_read.success, bind_before_read.error)
+        augassign_missing = await self.command(
+            "write", "augassign_missing.py", content="counter += 1\n")
+        self.assertFalse(augassign_missing.success)
+        self.assertTrue(augassign_missing.python_syntax_error)
+        self.assertIn("augassign_missing.py:1: NameError: name 'counter' is not defined",
+                      augassign_missing.error)
+
+    async def test_python_checks_class_body_immediate_execution(self):
+        missing = await self.command(
+            "write", "class_missing.py",
+            content="class Inventory:\n    items = missing_items\n")
+        self.assertFalse(missing.success)
+        self.assertTrue(missing.python_syntax_error)
+        self.assertIn("class_missing.py:2: NameError: name 'missing_items' is not defined",
+                      missing.error)
+        module_bound = await self.command(
+            "write", "class_module_bound.py",
+            content="default = 1\nclass Inventory:\n    items = default\n")
+        self.assertTrue(module_bound.success, module_bound.error)
+        class_local = await self.command(
+            "write", "class_local.py",
+            content="class Inventory:\n    x = 1\n    y = x\n")
+        self.assertTrue(class_local.success, class_local.error)
+        leaked = await self.command(
+            "write", "class_leak.py",
+            content="class A:\n    x = 1\ny = x\n")
+        self.assertFalse(leaked.success)
+        self.assertTrue(leaked.python_syntax_error)
+        self.assertIn("class_leak.py:3: NameError: name 'x' is not defined", leaked.error)
+        deferred_method = await self.command(
+            "write", "class_method_deferred.py",
+            content="class Inventory:\n    def get(self):\n        return missing_items\n")
+        self.assertTrue(deferred_method.success, deferred_method.error)
+
+    async def test_gettext_alias_install_binds_underscore(self):
+        forms = (
+            'import gettext as gt\ngt.install("app")\n_("x")\n',
+            'import gettext as gt\ngt.translation("app").install()\n_("x")\n',
+        )
+        for index, source in enumerate(forms):
+            with self.subTest(form=index):
+                result = await self.command("write", f"gettext_alias_{index}.py", content=source)
+                self.assertTrue(result.success, result.error)
+        missing = await self.command(
+            "write", "gettext_alias_missing.py", content='import gettext as gt\n_("x")\n')
+        self.assertFalse(missing.success)
+        self.assertTrue(missing.python_syntax_error)
+        self.assertIn("gettext_alias_missing.py:2: NameError: name '_' is not defined",
+                      missing.error)
+
     async def test_uppercase_py_suffix_is_validated_like_lowercase(self):
         syntax = await self.command("write", "module.PY", content="return 1\n")
         self.assertFalse(syntax.success)

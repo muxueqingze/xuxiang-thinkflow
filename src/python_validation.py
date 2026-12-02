@@ -13,19 +13,30 @@ _RECEIVER_NAMES = {"self", "cls"}
 
 
 class _ModuleNames(ast.NodeVisitor):
-    def __init__(self, bound=()):
+    def __init__(self, bound=(), *, check_class_bodies=False):
         self.bound = set(bound)
         self.loads: list[ast.Name] = []
+        self.undefined: list[ast.Name] = []
+        self.reported: set[str] = set()
         self.local_names: set[str] = set()
         self.annotation_only: set[str] = set()
         self.definitions: list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
+        self.check_class_bodies = check_class_bodies
+        self.in_class_body = False
 
     def visit_Name(self, node):
-        if node.id not in self.local_names:
-            if isinstance(node.ctx, ast.Store):
-                self.bound.add(node.id)
-            elif isinstance(node.ctx, ast.Load):
-                self.loads.append(node)
+        if node.id in self.local_names:
+            return
+        if isinstance(node.ctx, ast.Store):
+            self.bound.add(node.id)
+        elif isinstance(node.ctx, ast.Load):
+            self._record_load(node)
+
+    def _record_load(self, node):
+        self.loads.append(node)
+        if node.id not in self.bound and node.id not in self.reported:
+            self.reported.add(node.id)
+            self.undefined.append(node)
 
     def visit_Import(self, node):
         self.bound.update(alias.asname or alias.name.split(".", 1)[0] for alias in node.names)
@@ -33,23 +44,36 @@ class _ModuleNames(ast.NodeVisitor):
     visit_ImportFrom = visit_Import
 
     def visit_FunctionDef(self, node):
-        self.definitions.append(node)
-        self.bound.add(node.name)
         for decorator in node.decorator_list:
             self.visit(decorator)
         if not node.type_params:
             self.visit(node.args)
+        self.bound.add(node.name)
+        if not self.in_class_body:
+            self.definitions.append(node)
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_ClassDef(self, node):
-        self.definitions.append(node)
-        self.bound.add(node.name)
+        in_class = self.in_class_body
         for expr in node.decorator_list:
             self.visit(expr)
         if not node.type_params:
             for expr in (*node.bases, *node.keywords):
                 self.visit(expr)
+        if self.check_class_bodies:
+            self.in_class_body = True
+            outer = self.bound
+            self.bound = set(outer)
+            try:
+                for statement in node.body:
+                    self.visit(statement)
+            finally:
+                self.bound = outer
+                self.in_class_body = in_class
+        if not in_class:
+            self.definitions.append(node)
+        self.bound.add(node.name)
 
     def visit_Lambda(self, node):
         self.visit(node.args)
@@ -59,10 +83,23 @@ class _ModuleNames(ast.NodeVisitor):
             if default is not None:
                 self.visit(default)
 
+    def visit_Assign(self, node):
+        self.visit(node.value)
+        for target in node.targets:
+            self.visit(target)
+
+    def visit_AugAssign(self, node):
+        if isinstance(node.target, ast.Name):
+            self._record_load(node.target)
+            self.bound.add(node.target.id)
+        else:
+            self.visit(node.target)
+        self.visit(node.value)
+
     def visit_AnnAssign(self, node):
         if node.value is not None:
-            self.visit(node.target)
             self.visit(node.value)
+            self.visit(node.target)
         elif isinstance(node.target, ast.Name):
             self.annotation_only.add(node.target.id)
         else:
@@ -216,6 +253,12 @@ def _installed_gettext_names(tree):
         and any(alias.name == "install" for alias in node.names)
         for node in ast.walk(tree)
     )
+    gettext_aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "gettext":
+                    gettext_aliases.add(alias.asname or "gettext")
     installed = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -225,12 +268,12 @@ def _installed_gettext_names(tree):
             names = _install_names(node, positional=False)
         elif isinstance(func, ast.Attribute) and func.attr == "install":
             owner = func.value
-            if isinstance(owner, ast.Name) and owner.id == "gettext":
+            if isinstance(owner, ast.Name) and owner.id in gettext_aliases:
                 names = _install_names(node, positional=False)
             elif (isinstance(owner, ast.Call) and isinstance(owner.func, ast.Attribute)
                     and owner.func.attr == "translation"
                     and isinstance(owner.func.value, ast.Name)
-                    and owner.func.value.id == "gettext"):
+                    and owner.func.value.id in gettext_aliases):
                 names = _install_names(node, positional=True)
             else:
                 continue
@@ -257,7 +300,7 @@ def undefined_python_names(source: bytes, filename: str) -> list[ast.Name]:
         if isinstance(node, ast.Global):
             skip_module = True
 
-    names = _ModuleNames(set(vars(builtins)) | _MODULE_NAMES)
+    names = _ModuleNames(set(vars(builtins)) | _MODULE_NAMES, check_class_bodies=True)
     installed = _installed_gettext_names(tree)
     if installed is None:
         return []
@@ -266,7 +309,7 @@ def undefined_python_names(source: bytes, filename: str) -> list[ast.Name]:
         names.visit(tree)
     except RecursionError:
         return []
-    undefined = [] if skip_module else list(_first_unbound_loads(names.loads, names.bound))
+    undefined = [] if skip_module else list(names.undefined)
     try:
         undefined.extend(_undefined_method_names(names))
     except RecursionError:
