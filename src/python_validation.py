@@ -43,14 +43,15 @@ def _prepare_injected_names(function):
         collector.visit(statement)
     if not collector.returns:
         return _DYNAMIC_PREPARE
-    injected = set()
+    injected = None
     for statement in collector.returns:
         value = statement.value
         if not (isinstance(value, ast.Dict) and all(
                 isinstance(key, ast.Constant) and isinstance(key.value, str)
                 for key in value.keys)):
             return _DYNAMIC_PREPARE
-        injected.update(key.value for key in value.keys)
+        keys = {key.value for key in value.keys}
+        injected = keys if injected is None else injected & keys
     return injected
 
 
@@ -81,7 +82,12 @@ def _module_class_prepares(tree):
 def _is_irrefutable_pattern(pattern):
     if isinstance(pattern, ast.MatchOr):
         return any(_is_irrefutable_pattern(alt) for alt in pattern.patterns)
-    return isinstance(pattern, ast.MatchAs) and pattern.pattern is None
+    if isinstance(pattern, ast.MatchAs):
+        if pattern.pattern is None:
+            return True
+        return (isinstance(pattern.pattern, ast.MatchAs)
+                and _is_irrefutable_pattern(pattern.pattern))
+    return False
 
 
 class _ModuleNames(ast.NodeVisitor):
@@ -228,13 +234,19 @@ class _ModuleNames(ast.NodeVisitor):
             self.visit(node.body if test.value else node.orelse)
             return
         self.visit(test)
+        snapshot = set(self.bound)
+        self.bound = set(snapshot)
         self.visit(node.body)
+        body_bound = self.bound
+        self.bound = set(snapshot)
         self.visit(node.orelse)
+        orelse_bound = self.bound
+        self.bound = body_bound & orelse_bound
 
     def visit_While(self, node):
         test = node.test
         if isinstance(test, ast.Constant):
-            if test.value is False:
+            if not test.value:
                 for statement in node.orelse:
                     self.visit(statement)
             else:
@@ -277,6 +289,11 @@ class _ModuleNames(ast.NodeVisitor):
         merged = set(branches[0])
         for branch in branches[1:]:
             merged &= branch
+        if not any(case.guard is None and _is_irrefutable_pattern(case.pattern)
+                   for case in node.cases):
+            # No case is exhaustive, so a no-match path leaves names at the
+            # pre-match bindings.
+            merged &= snapshot
         self.bound = merged
 
     def visit_BoolOp(self, node):
@@ -303,6 +320,10 @@ class _ModuleNames(ast.NodeVisitor):
     def visit_Try(self, node):
         for statement in node.body:
             self.visit(statement)
+            if isinstance(statement, (ast.Raise, ast.Return, ast.Break, ast.Continue)):
+                # Statements after an unconditional terminator are unreachable,
+                # so their bindings never seed the handlers.
+                break
         try_bound = self.bound
         self.bound = set(try_bound)
         for statement in node.orelse:
@@ -533,7 +554,10 @@ def _statically_non_empty(value):
     if isinstance(value, ast.Constant):
         return isinstance(value.value, (str, bytes)) and len(value.value) > 0
     if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
-        return bool(value.elts)
+        return any(
+            not isinstance(element, ast.Starred)
+            or _statically_non_empty(element.value)
+            for element in value.elts)
     if isinstance(value, ast.Dict):
         # A None key marks a ** unpacking, which may contribute nothing.
         return bool(value.keys) and all(key is not None for key in value.keys)

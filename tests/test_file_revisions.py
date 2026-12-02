@@ -805,13 +805,14 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
             "c = True\nif c:\n    x = 1\nprint(x)\n"), ["x"])
 
     async def test_match_captures_only_survive_when_every_branch_binds_them(self):
-        # Only names captured by every branch propagate past the match.
+        # Only names bound on every path past the match propagate: each
+        # branch and the no-match path must all bind them.
         self.assertEqual(self.undefined(
             "v = {}\n"
             "match v:\n"
             "    case [x]:\n        pass\n"
             "    case {'a': x, 'b': y}:\n        pass\n"
-            "print(x)\nprint(y)\n"), ["y"])
+            "print(x)\nprint(y)\n"), ["x", "y"])
         # Distinct captures in each branch: neither survives.
         self.assertEqual(self.undefined(
             "v = [1]\n"
@@ -819,13 +820,14 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
             "    case [x]:\n        pass\n"
             "    case {'y': y}:\n        pass\n"
             "print(x)\nprint(y)\n"), ["x", "y"])
-        # Same capture name in both branches survives.
+        # Same capture name in both branches still does not survive: the
+        # subject may match neither case, so the no-match path binds nothing.
         self.assertEqual(self.undefined(
             "v = [1]\n"
             "match v:\n"
             "    case [x]:\n        pass\n"
             "    case {'a': x}:\n        pass\n"
-            "print(x)\n"), [])
+            "print(x)\n"), ["x"])
         # A lone refutable case may match nothing, so its capture stays local.
         self.assertEqual(self.undefined(
             "v = 5\n"
@@ -850,6 +852,100 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
             "match v:\n"
             "    case [x]:\n        y = 1\n"
             "print(y)\n"), ["y"])
+
+    async def test_match_without_exhaustive_case_requires_pre_match_bindings(self):
+        # No case matches the subject, so the body binding never runs.
+        self.assertEqual(self.undefined(
+            "match 3:\n"
+            "    case 1:\n        result = 1\n"
+            "    case 2:\n        result = 2\n"
+            "print(result)\n"), ["result"])
+        # An unguarded irrefutable case makes the match exhaustive.
+        self.assertEqual(self.undefined(
+            "match 3:\n"
+            "    case 1:\n        result = 1\n"
+            "    case 2:\n        result = 2\n"
+            "    case _:\n        result = 3\n"
+            "print(result)\n"), [])
+        # A guarded wildcard cannot be proven to always match.
+        self.assertEqual(self.undefined(
+            "match 3:\n"
+            "    case 1:\n        result = 1\n"
+            "    case 2:\n        result = 2\n"
+            "    case _ if True:\n        result = 3\n"
+            "print(result)\n"), ["result"])
+
+    async def test_try_body_after_unconditional_terminator_is_unreachable(self):
+        self.assertEqual(self.undefined(
+            "try:\n"
+            "    raise ValueError\n"
+            "    result = 1\n"
+            "except ValueError:\n"
+            "    pass\n"
+            "print(result)\n"), ["result"])
+        self.assertEqual(self.undefined(
+            "try:\n"
+            "    result = 1\n"
+            "    raise ValueError\n"
+            "except ValueError:\n"
+            "    pass\n"
+            "print(result)\n"), [])
+
+    async def test_conditional_expression_branches_do_not_share_walrus_bindings(self):
+        self.assertEqual(self.undefined(
+            "flag = True\n"
+            "value = (left := 1) if flag else (right := 2)\n"
+            "print(left, right)\n"), ["left", "right"])
+        self.assertEqual(self.undefined(
+            "flag = True\n"
+            "value = (saved := 1) if flag else (saved := 2)\n"
+            "print(saved)\n"), [])
+
+    async def test_while_falsy_constant_test_skips_body(self):
+        for literal in ("0", "None", "''"):
+            with self.subTest(literal=literal):
+                self.assertEqual(self.undefined(
+                    f"while {literal}:\n    result = 1\nprint(result)\n"), ["result"])
+        self.assertEqual(self.undefined(
+            "while 1:\n    result = 1\n    break\nprint(result)\n"), [])
+
+    async def test_for_iterable_with_empty_starred_element_may_not_run(self):
+        self.assertEqual(self.undefined(
+            "for x in [*[]]:\n    result = x\nprint(result)\n"), ["result"])
+        self.assertEqual(self.undefined(
+            "for x in [1, *[]]:\n    result = x\nprint(result)\n"), [])
+        self.assertEqual(self.undefined(
+            "for x in [*[1]]:\n    result = x\nprint(result)\n"), [])
+
+    async def test_match_wildcard_as_capture_is_irrefutable(self):
+        self.assertEqual(self.undefined(
+            "match 1:\n"
+            "    case _ as captured:\n        pass\n"
+            "print(captured)\n"), [])
+        self.assertEqual(self.undefined(
+            "match 2:\n"
+            "    case 1 as captured:\n        pass\n"
+            "print(captured)\n"), ["captured"])
+
+    async def test_metaclass_prepare_injects_only_intersection_of_returns(self):
+        self.assertEqual(self.undefined(
+            "flag = True\n"
+            "class Meta(type):\n"
+            "    def __prepare__(name, bases):\n"
+            "        if flag:\n"
+            "            return {'injected': 1}\n"
+            "        return {}\n"
+            "class C(metaclass=Meta):\n"
+            "    value = injected\n"), ["injected"])
+        self.assertEqual(self.undefined(
+            "flag = True\n"
+            "class Meta(type):\n"
+            "    def __prepare__(name, bases):\n"
+            "        if flag:\n"
+            "            return {'injected': 1}\n"
+            "        return {'injected': 2}\n"
+            "class C(metaclass=Meta):\n"
+            "    value = injected\n"), [])
 
     async def test_deleting_unbound_name_reports_undefined(self):
         self.assertEqual(self.undefined("del missing\n"), ["missing"])
