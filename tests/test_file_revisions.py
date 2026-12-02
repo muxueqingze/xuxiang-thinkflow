@@ -246,6 +246,32 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
                 result = await self.command("write", "dynamic.py", content=setup + "\ndynamic\n")
                 self.assertTrue(result.success, result.error)
 
+    async def test_gettext_install_binds_underscore_for_name_validation(self):
+        forms = (
+            'import gettext\ngettext.install("myapp")\nprint(_("Hello"))\n',
+            'from gettext import install\ninstall("myapp")\nprint(_("Hello"))\n',
+            'import gettext\ngettext.translation("myapp", languages=["fr"]).install()\n'
+            'print(_("Hello"))\n',
+        )
+        for index, source in enumerate(forms):
+            with self.subTest(form=index):
+                result = await self.command("write", f"gettext_{index}.py", content=source)
+                self.assertTrue(result.success, result.error)
+        undefined = await self.command("write", "no_install.py", content='print(_("Hello"))\n')
+        self.assertFalse(undefined.success)
+        self.assertTrue(undefined.python_syntax_error)
+        self.assertIn("no_install.py:1: NameError: name '_' is not defined", undefined.error)
+
+    async def test_uppercase_py_suffix_is_validated_like_lowercase(self):
+        syntax = await self.command("write", "module.PY", content="return 1\n")
+        self.assertFalse(syntax.success)
+        self.assertTrue(syntax.python_syntax_error)
+        self.assertIn("module.PY:1: SyntaxError", syntax.error)
+        names = await self.command("write", "names.PY", content="missing_name\n")
+        self.assertFalse(names.success)
+        self.assertTrue(names.python_syntax_error)
+        self.assertIn("names.PY:1: NameError: name 'missing_name' is not defined", names.error)
+
     async def test_deep_valid_python_does_not_fail_the_extra_ast_check(self):
         source = "value = " + " + ".join(["1"] * 800) + "\n"
         result = await self.command("write", "deep.py", content=source)

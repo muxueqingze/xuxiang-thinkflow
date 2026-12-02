@@ -8,6 +8,7 @@ from unittest.mock import patch
 import httpx
 
 from src.agent_loop import AgentConfig, AgentLoop
+from src.deepseek_dsml import dsml_batch_tail
 from src.executor import ExecutionResult
 from src.provider import ProviderConfig
 
@@ -47,6 +48,22 @@ def dsml_batch(*calls, bare=False):
         parts.append('</｜DSML｜ invoke>')
     batch = ''.join(parts)
     return batch if bare else f'<｜DSML｜ calls>{batch}</｜DSML｜ calls>'
+
+
+class DsmlBatchTailTests(unittest.TestCase):
+    def test_prose_explaining_markup_is_not_a_batch(self):
+        prose = ('The opening is <｜DSML｜ calls> ... </｜DSML｜ calls>')
+        self.assertFalse(dsml_batch_tail(prose))
+
+    def test_real_batch_and_bare_invoke_still_detected(self):
+        self.assertTrue(dsml_batch_tail(DSML_READS))
+        self.assertTrue(dsml_batch_tail(dsml_batch(("read", {"path": "a.py"}))))
+        self.assertTrue(dsml_batch_tail(dsml_batch(("read", {"path": "a.py"}), bare=True)))
+        self.assertTrue(dsml_batch_tail(DSML_LOCALIZED_BASH))
+
+    def test_empty_text_is_not_a_batch(self):
+        self.assertFalse(dsml_batch_tail(""))
+        self.assertFalse(dsml_batch_tail("  \n "))
 
 
 class Stream(httpx.AsyncByteStream):

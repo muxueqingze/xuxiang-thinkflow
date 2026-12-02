@@ -633,7 +633,7 @@ class Executor:
                 status = "unknown" if receipt else ("conflict" if isinstance(error, FileRevisionConflict) else "failed")
                 return ExecutionResult(False, tool=command.tool, path=path,
                                        error=str(error), status=status, change_id=receipt)
-            if result.content_changed and command.tool in {"write", "append", "edit"} and path.endswith(".py"):
+            if result.content_changed and command.tool in {"write", "append", "edit"} and path.lower().endswith(".py"):
                 try:
                     compile(after, path, "exec", dont_inherit=True)
                 except Exception as error:

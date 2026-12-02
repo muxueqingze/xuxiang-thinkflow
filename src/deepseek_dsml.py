@@ -55,11 +55,20 @@ def dsml_batch_tail(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return False
-    if not (_CALLS_OPEN.search(stripped) or _INVOKE_OPEN.search(stripped)):
+    openers = [*_CALLS_OPEN.finditer(stripped), *_INVOKE_OPEN.finditer(stripped)]
+    if not openers:
         return False
     closers = (_CALLS_CLOSE, *_INVOKE_CLOSE.values())
-    return any(match.end() == len(stripped)
-               for closer in closers for match in closer.finditer(stripped))
+    end = max((match.end() for closer in closers for match in closer.finditer(stripped)
+               if match.end() == len(stripped)), default=0)
+    if not end:
+        return False
+    # A trailing closer alone is not an attempted batch: prose that merely
+    # shows the markup must still contain an actual invocation opening. The
+    # single-invoke batch uses its own opening as the opener.
+    open_start = min(match.start() for match in openers)
+    return any(match.start() >= open_start and match.end() <= end
+               for match in _INVOKE_OPEN.finditer(stripped))
 
 
 def _encode_args(args):

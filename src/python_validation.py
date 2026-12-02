@@ -177,6 +177,30 @@ def _undefined_method_names(module):
     return [load for load in undefined if load.id not in global_bindings]
 
 
+def _installs_gettext(tree) -> bool:
+    imported_install = any(
+        isinstance(node, ast.ImportFrom) and node.module == "gettext"
+        and any(alias.name == "install" for alias in node.names)
+        for node in ast.walk(tree)
+    )
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id == "install" and imported_install:
+            return True
+        if isinstance(func, ast.Attribute) and func.attr == "install":
+            owner = func.value
+            if isinstance(owner, ast.Name) and owner.id == "gettext":
+                return True
+            if (isinstance(owner, ast.Call) and isinstance(owner.func, ast.Attribute)
+                    and owner.func.attr == "translation"
+                    and isinstance(owner.func.value, ast.Name)
+                    and owner.func.value.id == "gettext"):
+                return True
+    return False
+
+
 def undefined_python_names(source: bytes, filename: str) -> list[ast.Name]:
     tree = ast.parse(source, filename)
     skip_module = False
@@ -193,6 +217,8 @@ def undefined_python_names(source: bytes, filename: str) -> list[ast.Name]:
             skip_module = True
 
     names = _ModuleNames(set(vars(builtins)) | _MODULE_NAMES)
+    if _installs_gettext(tree):
+        names.bound.add("_")
     try:
         names.visit(tree)
     except RecursionError:
