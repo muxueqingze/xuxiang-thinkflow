@@ -119,7 +119,16 @@ class _ModuleNames(ast.NodeVisitor):
         for statement in node.orelse:
             self.visit(statement)
         orelse_bound = self.bound
-        self.bound = snapshot | (body_bound & orelse_bound)
+        self.bound = body_bound & orelse_bound
+
+    def visit_IfExp(self, node):
+        test = node.test
+        if isinstance(test, ast.Constant) and type(test.value) is bool:
+            self.visit(node.body if test.value else node.orelse)
+            return
+        self.visit(test)
+        self.visit(node.body)
+        self.visit(node.orelse)
 
     def visit_While(self, node):
         test = node.test
@@ -138,17 +147,38 @@ class _ModuleNames(ast.NodeVisitor):
             self.visit(value)
 
     def visit_For(self, node):
-        target_names = {name.id for name in ast.walk(node.target)
-                        if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)}
         self.visit(node.iter)
-        pre_bound = target_names & self.bound
+        snapshot = set(self.bound)
         self.visit(node.target)
-        for statement in (*node.body, *node.orelse):
+        for statement in node.body:
             self.visit(statement)
         if not _statically_non_empty(node.iter):
-            self.bound -= target_names - pre_bound
+            self.bound = snapshot
+        for statement in node.orelse:
+            self.visit(statement)
 
     visit_AsyncFor = visit_For
+
+    def visit_Try(self, node):
+        for statement in node.body:
+            self.visit(statement)
+        try_bound = self.bound
+        self.bound = set(try_bound)
+        for statement in node.orelse:
+            self.visit(statement)
+        paths = [self.bound]
+        for handler in node.handlers:
+            self.bound = set(try_bound)
+            self.visit(handler)
+            paths.append(self.bound)
+        merged = set(paths[0])
+        for path in paths[1:]:
+            merged &= path
+        self.bound = merged
+        for statement in node.finalbody:
+            self.visit(statement)
+
+    visit_TryStar = visit_Try
 
     def visit_Lambda(self, node):
         self.visit(node.args)
@@ -237,18 +267,27 @@ class _ModuleNames(ast.NodeVisitor):
 
     def visit_ListComp(self, node):
         self.visit(node.generators[0].iter)
+        in_class = self.in_class_body
         outer_names = self.local_names
-        self.local_names = outer_names | {
-            name.id for generator in node.generators for name in ast.walk(generator.target)
-            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
-        }
         saved_bound = self.bound
-        if self.in_class_body:
+        target_names = {
+            name.id for generator in node.generators for name in ast.walk(generator.target)
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)}
+        if in_class:
             self.bound = set(self.class_outer_bounds[-1])
+            removed = set()
+        else:
+            removed = target_names & self.bound
+        self.bound -= target_names
+        self.local_names = set(outer_names)
         try:
             for index, generator in enumerate(node.generators):
                 if index:
                     self.visit(generator.iter)
+                generator_targets = {
+                    name.id for name in ast.walk(generator.target)
+                    if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)}
+                self.local_names |= generator_targets
                 self.visit(generator.target)
                 for condition in generator.ifs:
                     self.visit(condition)
@@ -259,6 +298,8 @@ class _ModuleNames(ast.NodeVisitor):
                 self.visit(node.elt)
         finally:
             self.bound = saved_bound
+            if not in_class:
+                self.bound |= removed
             self.local_names = outer_names
 
     visit_SetComp = visit_DictComp = visit_ListComp
@@ -292,6 +333,13 @@ class _BodyNames(_ModuleNames):
 
     def visit_Nonlocal(self, node):
         self.bound.update(node.names)
+
+    def visit_Try(self, node):
+        # Receiver analysis only needs every possible binding site, so handler
+        # targets and branch-local bindings all count as bound.
+        self.generic_visit(node)
+
+    visit_TryStar = visit_Try
 
     def visit_AnnAssign(self, node):
         if node.value is not None:

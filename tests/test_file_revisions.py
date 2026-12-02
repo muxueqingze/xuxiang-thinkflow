@@ -256,10 +256,11 @@ def deferred():
 def format_labels(labels=LABELS):
     return codec.dumps(labels)
 
-for label in LABELS:
+for label in ["alpha", "beta"]:
     key = label
 with open(__file__) as module_file:
     text = module_file.read()
+message = ""
 try:
     raise ValueError("example")
 except ValueError as error:
@@ -665,6 +666,52 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
             "token = 1\ndel token\nprint(token)\n"), ["token"])
         self.assertEqual(self.undefined(
             "token = 1\ndel token\ntoken = 2\nprint(token)\n"), [])
+
+    async def test_branches_that_delete_a_name_do_not_resurrect_it(self):
+        # A name deleted on every branch is unbound afterwards.
+        self.assertEqual(self.undefined(
+            "flag = True\ntoken = 1\nif flag:\n    del token\nelse:\n    del token\n"
+            "print(token)\n"), ["token"])
+        # Must analysis also reports a name unbound on just one path.
+        self.assertEqual(self.undefined(
+            "flag = True\ntoken = 1\nif flag:\n    del token\nprint(token)\n"), ["token"])
+        self.assertEqual(self.undefined(
+            "flag = True\ntoken = 1\nif flag:\n    token = 2\nprint(token)\n"), [])
+
+    async def test_for_loop_body_bindings_do_not_survive_maybe_empty_iteration(self):
+        self.assertEqual(self.undefined(
+            "for item in []:\n    last = item\nprint(last)\n"), ["last"])
+        self.assertEqual(self.undefined(
+            "for item in [1]:\n    last = item\nprint(last)\n"), [])
+        self.assertEqual(self.undefined(
+            "for item in []:\n    pass\nelse:\n    done = 1\nprint(done)\n"), [])
+        # The else clause runs on an empty iterable, so it may (re)bind the
+        # loop target itself; that binding survives the loop.
+        self.assertEqual(self.undefined(
+            "for x in []:\n    pass\nelse:\n    x = 1\nprint(x)\n"), [])
+
+    async def test_try_handler_bindings_only_survive_when_guaranteed(self):
+        self.assertEqual(self.undefined(
+            "try:\n    pass\nexcept ValueError:\n    result = 1\nprint(result)\n"),
+            ["result"])
+        self.assertEqual(self.undefined(
+            "try:\n    x = 1\n    raise ValueError\nexcept ValueError:\n    print(x)\n"), [])
+        self.assertEqual(self.undefined(
+            "try:\n    x = 1\nfinally:\n    pass\nprint(x)\n"), [])
+
+    async def test_comprehension_local_shadowing_follows_generator_order(self):
+        self.assertEqual(self.undefined(
+            "item = 99\nvalues = [item for _ in [1] for item in item]\n"), ["item"])
+        self.assertEqual(self.undefined(
+            "item = 99\nvalues = [item for item in [item]]\n"), [])
+        self.assertEqual(self.undefined(
+            "item = 99\nvalues = {item for _ in [1] for item in item}\n"), ["item"])
+
+    async def test_literal_conditional_expression_skips_dead_branch(self):
+        self.assertEqual(self.undefined("value = 1 if True else missing\n"), [])
+        self.assertEqual(self.undefined("value = missing if True else 1\n"), ["missing"])
+        self.assertEqual(self.undefined(
+            "flag = True\nvalue = 1 if flag else missing\n"), ["missing"])
 
     async def test_annotated_assignment_evaluates_value_before_annotation(self):
         for source in (
