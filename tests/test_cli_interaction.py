@@ -311,7 +311,7 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
                 base_url="https://api.tokenlab.amd.com/v1", model="DeepSeek-V4.1-Flash", profile_name="gateway",
                 provider_profiles=[ProviderProfileConfig(name="gateway")],
             ), [
-                ("/thinking xhigh", {"reasoning_effort": "xhigh"}, "xhigh"),
+                ("/thinking max", {"reasoning_effort": "max"}, "max"),
                 ("/model compatible-model", {}, "模型默认"),
                 ("/thinking none", {"reasoning_effort": "none"}, "none"),
                 ("/thinking default", {}, "模型默认"),

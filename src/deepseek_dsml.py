@@ -50,6 +50,18 @@ def dsml_opening(head: str) -> bool | None:
     return False
 
 
+def dsml_batch_tail(text: str) -> bool:
+    """Whether a relaxed DSML batch opens and closes at the channel's end."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if not (_CALLS_OPEN.search(stripped) or _INVOKE_OPEN.search(stripped)):
+        return False
+    closers = (_CALLS_CLOSE, *_INVOKE_CLOSE.values())
+    return any(match.end() == len(stripped)
+               for closer in closers for match in closer.finditer(stripped))
+
+
 def _encode_args(args):
     return json.dumps(args, ensure_ascii=False, allow_nan=False)
 

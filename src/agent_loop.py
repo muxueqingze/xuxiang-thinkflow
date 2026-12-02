@@ -31,7 +31,7 @@ from .context import ContextManager, _command_hash
 from .conversation import ConversationContext
 from .output_store import OutputStore
 from .streaming import EventType, StreamEvent
-from .deepseek_dsml import DeepSeekToolFallback
+from .deepseek_dsml import DeepSeekToolFallback, dsml_batch_tail
 from .provider import (ProviderConfig, anthropic_thinking_options, is_deepseek,
                        openai_thinking_options, output_budget_options, prompt_cache_options)
 from .prompts import build_protocol_prompt
@@ -719,6 +719,7 @@ class AgentLoop:
                 path = os.path.normcase(result.path)
                 if result.python_syntax_error:
                     self._run_python_syntax_errors[path] = result
+                    self._run_file_effects.add((path, result.revision))
                 elif result.success:
                     self._run_file_effects.add((path, result.revision))
                     self._run_python_syntax_errors.pop(path, None)
@@ -1079,8 +1080,10 @@ class AgentLoop:
                 if check_completion is None and not self._run_python_syntax_errors:
                     break
                 missing = await self._unresolved_python_syntax_errors()
-                if not missing and check_completion is not None:
-                    missing = check_completion()
+                if check_completion is not None:
+                    host_missing = check_completion()
+                    if host_missing:
+                        missing = f"{missing}\n{host_missing}" if missing else host_missing
                 if deadline is not None and time.monotonic() >= deadline:
                     self.stopped_reason = 'max_run_seconds'
                     break
@@ -1094,8 +1097,15 @@ class AgentLoop:
                     self.view.render_error(missing)
                     break
                 if not turns_left:
-                    self.stopped_reason = 'max_run_turns'
-                    break
+                    blocked = self._plan_continuation_progress is not None and any(
+                        step['status'] == 'blocked' for step in self.task_plan['steps'])
+                    if (not window_size or blocked
+                            or len(self._run_file_effects) == window_start_effects):
+                        self.stopped_reason = 'max_run_turns'
+                        break
+                    turn_limit += window_size
+                    window_start_effects = len(self._run_file_effects)
+                    turns_left = True
                 self.messages.append({'role': 'user', 'content':
                     f'[THINKFLOW CONTINUE] 任务验收仍缺：{missing}\n根据已有回执继续。'})
                 completion_retry = True
@@ -1500,9 +1510,7 @@ class AgentLoop:
                 legacy_view = SafeTextStreamFilter(allow_legacy_tags=True)
                 unexecuted_tags = not (legacy_view.feed(clean_text) + legacy_view.flush()).strip()
             reasoning_batch = (dsml is not None and not commands_this_turn
-                               and assistant_reasoning.rstrip().endswith('</｜DSML｜ calls>')
-                               and re.match(r'(?:[ \t]*\r?\n)* {0,3}<｜DSML｜ calls>\s*<｜DSML｜ invoke\s+name="',
-                                            assistant_reasoning))
+                               and dsml_batch_tail(assistant_reasoning))
             if (unparsed_dsml or reasoning_batch or
                     (is_deepseek(self.config.provider) and not (dsml and dsml.content_is_example)
                      and re.search(r'(?m)^ {0,3}</?｜+DSML｜+\s*(?:parameter|invoke|calls)\b', plain_text))):

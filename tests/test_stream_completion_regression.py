@@ -578,6 +578,46 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(requests), calls + 1)
                 self.assertEqual(agent.stopped_reason, 'completed')
 
+    async def test_completion_check_merges_python_diagnostic_with_host_missing(self):
+        host_missing = 'index.md 仍未生成'
+        agent, requests, _ = self.scripted(
+            text_reply(BROKEN_PYTHON_WRITE), text_reply('我稍后检查。'), text_reply('我稍后检查。'),
+            max_auto_continues=1)
+        await agent.run('编写订单模块并补充索引。', check_completion=lambda: host_missing)
+        self.assertEqual(len(requests), 3)
+        completion = requests[2]['messages'][-1]['content']
+        self.assertIn('[THINKFLOW CONTINUE] 任务验收仍缺：', completion)
+        self.assertIn('orders.py:2: SyntaxError', completion)
+        self.assertIn(host_missing, completion)
+
+    async def test_completion_check_failure_extends_window_after_file_progress(self):
+        write = '<tf-write id="1" path="result.txt">42</tf-write>'
+        agent, requests, _ = self.scripted(
+            Stream(choice({'content': write + '已写入 result.txt。'}, 'stop'), '[DONE]'),
+            text_reply('我稍后确认。'), max_auto_continues=8)
+        agent.config.max_run_turns = 1
+        await agent.run('写入 result.txt 并确认。', check_completion=lambda: 'result.txt 仍待核对')
+        self.assertNotEqual(agent.stopped_reason, 'max_run_turns')
+        self.assertEqual(len(requests), 2)
+        feedback = next(m['content'] for m in requests[1]['messages']
+                        if m.get('role') == 'user' and '[THINKFLOW CONTINUE]' in (m.get('content') or ''))
+        self.assertIn('result.txt 仍待核对', feedback)
+
+    async def test_relaxed_dsml_batch_in_reasoning_channel_is_a_protocol_error(self):
+        batch = ('<｜DSML｜ invoke name="tf-write">'
+                 '<｜DSML｜ parameter name="path" string="true">result.txt</｜DSML｜ parameter>'
+                 '<｜DSML｜ parameter name="content" string="true">x</｜DSML｜ parameter>'
+                 '</｜DSML｜ invoke>')
+        provider = ProviderConfig(base_url=DSML_GATEWAY, model='DeepSeek-V4.1-Flash',
+                                  enable_native_tools=False)
+        agent, requests, events = self.scripted(
+            Stream(choice({'reasoning_content': batch, 'content': 'Done.'}, 'stop'), '[DONE]'),
+            text_reply('Done.'), provider=provider, max_auto_continues=1)
+        await agent.run('Write the file, then confirm.')
+        self.assertEqual([e['kind'] for e in events if e['type'] == 'provider_protocol_error'],
+                         ['deepseek_tool_markup'])
+        self.assertFalse((Path(agent.config.cwd) / 'result.txt').exists())
+
     async def test_completion_gate_ignores_a_broken_version_replaced_outside_file_tools(self):
         class ExternalEdit(Stream):
             async def __aiter__(self):
