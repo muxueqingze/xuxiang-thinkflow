@@ -22,6 +22,7 @@ from .security import SecurityPolicy
 from .output_capture import OutputCapture
 from .output_store import OutputStore
 from .process_owner import spawn_owned, stop_owned
+from .python_validation import undefined_python_names
 from .file_observations import ReadObservation, read_file_range
 from .workspace_search import iter_entries
 from .changes import (
@@ -645,6 +646,16 @@ class Executor:
                         location, detail = path, str(error)
                     result.error = (f"{location}: {type(error).__name__}: {detail}\n"
                                     "File changes were applied, but Python compilation failed.")
+                else:
+                    undefined = undefined_python_names(after, path)
+                    if undefined:
+                        result.success = False
+                        result.python_syntax_error = True
+                        diagnostics = [f"{path}:{node.lineno}: NameError: name {node.id!r} is not defined"
+                                       for node in undefined]
+                        result.error = "\n".join(diagnostics + [
+                            "File changes were applied, but Python name validation failed.",
+                        ])
             return result
 
     @staticmethod

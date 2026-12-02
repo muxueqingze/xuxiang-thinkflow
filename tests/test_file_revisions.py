@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from textwrap import indent
 import unittest
 from unittest.mock import patch
 
@@ -98,6 +99,157 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((change["id"], change["status"]), (result.change_id, "success"))
                 repair = await self.command("edit", name, old_text="total - count", new_text="total")
                 self.assertTrue(repair.success, repair.error)
+
+    async def test_python_mutations_report_module_level_undefined_names(self):
+        original = "import json\n"
+        invalid = "музыка\n"
+        cases = (("write", {"content": original + invalid}), ("append", {"content": invalid}),
+                 ("edit", {"old_text": original, "new_text": original + invalid}))
+        for tool, args in cases:
+            with self.subTest(tool=tool):
+                name = f"{tool}.py"
+                if tool != "write":
+                    self.assertTrue((await self.command("write", name, content=original)).success)
+                result = await self.command(tool, name, **args)
+                self.assertFalse(result.success)
+                self.assertIn(f"{name}:2: NameError: name 'музыка' is not defined", result.error)
+                self.assertTrue(result.content_changed)
+                data = (self.cwd / name).read_bytes()
+                self.assertEqual(data, (original + invalid).encode())
+                self.assertEqual(result.revision, content_revision(data))
+                change = self.store.list_changes()[-1]
+                self.assertEqual((change["id"], change["status"]), (result.change_id, "success"))
+
+    async def test_python_reports_unbound_method_receivers(self):
+        source = '''class Inventory:
+    def __init__(self965) -> None:
+        self.products: dict[str, object] = {}
+
+    @classmethod
+    async def create(klass):
+        return [cls() for item in range(1)]
+
+    @staticmethod
+    def describe():
+        return self, cls
+
+    @property
+    def count(other):
+        def helper():
+            self = 1
+        return lambda: self.products
+'''
+        result = await self.command("write", "store/inventory.py", content=source)
+        self.assertFalse(result.success)
+        self.assertTrue(result.python_syntax_error)
+        self.assertTrue(result.content_changed)
+        self.assertEqual(result.revision, content_revision(source.encode()))
+        self.assertEqual(result.error.splitlines()[:-1], [
+            f"{self.cwd / 'store/inventory.py'}:{line}: NameError: name {name!r} is not defined"
+            for line, name in ((3, "self"), (7, "cls"), (11, "self"), (11, "cls"), (17, "self"))
+        ])
+
+    async def test_python_accepts_valid_method_receivers_and_ignores_nested_scopes(self):
+        source = '''class Inventory:
+    def __init__(self, /):
+        self.products = {}
+
+    @classmethod
+    async def create(cls):
+        return cls()
+
+    @staticmethod
+    def size(*, self, cls):
+        return self + cls
+
+    @staticmethod
+    def names():
+        return (self for self in (1,)), (lambda cls: cls)(1)
+
+    def deferred(other):
+        def helper():
+            return self
+        class Local:
+            value = self
+        return helper
+
+def enclosing():
+    self = 42
+    class Local:
+        def from_closure(other):
+            return self
+        def declared(other):
+            nonlocal self
+            return self
+    return Local
+'''
+        result = await self.command("write", "valid_methods.py", content=source)
+        self.assertTrue(result.success, result.error)
+
+    async def test_python_method_receiver_check_skips_possible_bindings(self):
+        bodies = (
+            "self = 1\nreturn self",
+            "for self in (1,):\n    return self",
+            "with open(__file__) as self:\n    return self.read()",
+            "try:\n    raise ValueError()\nexcept ValueError as self:\n    return self",
+            "from json import dumps as self\nreturn self({})",
+            "match (1,):\n    case (self,):\n        return self",
+            "global self\nreturn self",
+        )
+        for index, body in enumerate(bodies):
+            with self.subTest(body=body):
+                source = "class Inventory:\n    def size(other):\n" + indent(body, "        ") + "\n"
+                result = await self.command("write", f"receiver_binding_{index}.py", content=source)
+                self.assertTrue(result.success, result.error)
+
+    async def test_undefined_name_check_respects_module_bindings_and_nested_scopes(self):
+        source = '''from __future__ import annotations
+import json as codec
+from collections import Counter
+
+LABELS: LaterType = ["alpha", "beta"]
+class Inventory:
+    def __init__(self):
+        self.counts = Counter(LABELS)
+
+def deferred():
+    return not_checked_in_function
+
+def format_labels(labels=LABELS):
+    return codec.dumps(labels)
+
+for label in LABELS:
+    key = label
+with open(__file__) as module_file:
+    text = module_file.read()
+try:
+    raise ValueError("example")
+except ValueError as error:
+    message = str(error)
+match LABELS:
+    case [first, *rest]:
+        tail = (first, rest)
+counts = {label: len(label) for label in LABELS}
+matrix = [[char.upper() for char in label] for label in LABELS]
+kept = [(last := label) for label in LABELS]
+result = (Inventory(), format_labels(), counts, last, key, message, text, tail, matrix)
+'''
+        result = await self.command("write", "valid.py", content=source)
+        self.assertTrue(result.success, result.error)
+
+    async def test_undefined_name_check_skips_modules_with_dynamic_bindings(self):
+        for setup in ('from settings import *', 'exec("dynamic = 1")', 'eval("setup()")',
+                      'globals()["dynamic"] = 1', 'locals()["dynamic"] = 1',
+                      'import builtins\nbuiltins.exec("dynamic = 1")',
+                      'from builtins import exec as execute\nexecute("dynamic = 1")'):
+            with self.subTest(setup=setup):
+                result = await self.command("write", "dynamic.py", content=setup + "\ndynamic\n")
+                self.assertTrue(result.success, result.error)
+
+    async def test_deep_valid_python_does_not_fail_the_extra_ast_check(self):
+        source = "value = " + " + ".join(["1"] * 800) + "\n"
+        result = await self.command("write", "deep.py", content=source)
+        self.assertTrue(result.success, result.error)
 
     async def test_compiles_only_changed_python_source_without_running_it(self):
         invalid = "return 1\n"

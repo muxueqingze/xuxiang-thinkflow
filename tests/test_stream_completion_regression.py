@@ -168,6 +168,33 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('updated', feedback)
         self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'), 'Done.')
 
+    async def test_spaced_dsml_delimiters_execute_without_changing_payload_or_prose(self):
+        contents = '  literal  <｜DSML｜  calls > and </｜DSML｜  invoke >\n\tkeep  spaces  \n'
+        answer = 'Done.  Preserved   spaces, including `<｜DSML｜  calls >`.'
+        for bare, invoke, invoke_end, param in ((False, 'invoke   name', 'invoke', 'parameter'),
+                                                 (True, 'invoke\tname', 'invoke', 'parameter'),
+                                                 (False, '调用 名称', '调用', '参数')):
+            with self.subTest(bare=bare, invoke=invoke):
+                body = f'<｜ DSML ｜  {invoke} = "write" >'
+                for key, string, value in (('path', 'true', 'result  file.txt'),
+                                           ('content', 'true', contents), ('need_result', 'false', 'true')):
+                    body += (f'<｜DSML｜  {param} \tname = "{key}"  string = "{string}" >'
+                             f'{value}</｜DSML｜  {param} >')
+                body += f'</｜DSML｜  {invoke_end} >'
+                wire = body if bare else f'<｜DSML｜\t calls >{body}</｜ DSML ｜  calls >'
+                frames = [choice({'content': wire[index:index + 3]}) for index in range(0, len(wire), 3)]
+                provider = ProviderConfig(base_url=DSML_GATEWAY, model='DeepSeek-V4.1-Flash',
+                                          enable_native_tools=False)
+                agent, requests, events = self.scripted(Stream(*frames, '[DONE]'), text_reply(answer),
+                                                         provider=provider)
+                await agent.run('Write the example exactly, then confirm.')
+                self.assertEqual(agent.stopped_reason, 'completed')
+                self.assertEqual(len(requests), 2)
+                self.assertEqual([(r.tool, r.status) for r in agent.context.records], [('write', 'success')])
+                self.assertFalse(any(e['type'] == 'provider_protocol_error' for e in events))
+                self.assertEqual(Path(agent.config.cwd, 'result  file.txt').read_bytes(), contents.encode())
+                self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'), answer)
+
     async def test_dsml_decodes_observed_localized_tags(self):
         for native, bare in ((True, False), (False, False), (True, True)):
             with self.subTest(native=native, bare=bare):
@@ -348,10 +375,11 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dsml_indented_markdown_preserves_literal_payload_and_history(self):
         example = DSML_READS.replace('a.py', '<tf-read id="12" path="example"/>')
-        for indent in ('    ', '\t', ' \t', '\t \n    '):
+        for indent, batch in (('    ', example), ('\t', example), (' \t', example), ('\t \n    ', example),
+                              ('    ', example.replace('｜ calls>', '｜  calls >'))):
             with self.subTest(indent=indent):
-                output = indent + example
-                frames = [choice({'content': part}) for part in (indent, example[:2], example[2:])]
+                output = indent + batch
+                frames = [choice({'content': part}) for part in (indent, batch[:2], batch[2:])]
                 agent, requests, events = self.scripted(Stream(*frames, '[DONE]'))
                 agent.config.provider.model = 'deepseek-flash'
                 await agent.run('Show me the Markdown example.')
@@ -495,6 +523,46 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
                          [('write', 'failed'), ('edit', 'success')])
         self.assertEqual(agent.stopped_reason, 'completed')
         self.assertIn(b'for sku, qty in', Path(agent.config.cwd, 'store/orders.py').read_bytes())
+
+    async def test_undefined_module_name_uses_existing_feedback_and_completion_gate(self):
+        broken = '<tf-write id="1" path="store/inventory.py">import json\nмузыка\n</tf-write>'
+        repair = '<tf-edit id="2" path="store/inventory.py"><old>музыка</old><new>items = {}</new></tf-edit>已修复。'
+        diagnostic = "inventory.py:2: NameError: name 'музыка' is not defined"
+        for fixed in (False, True):
+            with self.subTest(fixed=fixed):
+                agent, requests, _ = self.scripted(text_reply(broken), text_reply('我稍后检查。'),
+                                                    text_reply(repair if fixed else '写好了。'), max_auto_continues=1)
+                await agent.run('编写库存模块。')
+                self.assertEqual(len(requests), 3)
+                feedback, completion = (request['messages'][-1]['content'] for request in requests[1:])
+                self.assertIn('[THINKFLOW ERROR', feedback)
+                self.assertIn(diagnostic, feedback)
+                self.assertIn('[THINKFLOW CONTINUE] 任务验收仍缺：', completion)
+                self.assertIn(diagnostic, completion)
+                self.assertEqual(agent.context.records[0].status, 'failed')
+                if fixed:
+                    self.assertEqual(agent.stopped_reason, 'completed')
+                    self.assertEqual(agent.context.records[1].status, 'success')
+                else:
+                    self.assertEqual(agent.stopped_reason, 'incomplete_response')
+                    self.assertIn(diagnostic, agent.last_error)
+
+    async def test_undefined_method_receiver_uses_existing_feedback_and_completion_gate(self):
+        broken = ('<tf-write id="1" path="store/inventory.py">class Inventory:\n'
+                  '    def __init__(self965) -> None:\n        self.products = {}\n</tf-write>')
+        repair = '<tf-edit id="2" path="store/inventory.py"><old>self965</old><new>self</new></tf-edit>已修复。'
+        diagnostic = "inventory.py:3: NameError: name 'self' is not defined"
+        agent, requests, _ = self.scripted(text_reply(broken), text_reply('写好了。'), text_reply(repair),
+                                          max_auto_continues=1)
+        await agent.run('编写库存模块。')
+        self.assertEqual(len(requests), 3)
+        feedback, completion = (request['messages'][-1]['content'] for request in requests[1:])
+        self.assertIn('[THINKFLOW ERROR', feedback)
+        self.assertIn(diagnostic, feedback)
+        self.assertIn('[THINKFLOW CONTINUE] 任务验收仍缺：', completion)
+        self.assertIn(diagnostic, completion)
+        self.assertEqual([record.status for record in agent.context.records], ['failed', 'success'])
+        self.assertEqual(agent.stopped_reason, 'completed')
 
     async def test_known_broken_python_respects_completion_budget_and_run_scope(self):
         for budget, calls in ((0, 2), (8, 3)):

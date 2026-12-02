@@ -409,13 +409,13 @@ class RuntimeEfficiencyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unclosed_dsml_opening_is_not_a_successful_read_batch(self):
         self.agent.config.provider.enable_native_tools = False
-        (self.root / 'checkout.py').write_text('before')
-        (self.root / 'reporting.py').write_text('report')
+        (self.root / 'checkout.py').write_text('before = True')
+        (self.root / 'reporting.py').write_text('report = True')
         malformed = ('<｜DSML｜ calls>\n<｜DSML｜ invoke name="read id="4" path="checkout.py" />\n'
                      '<read id="5" path="reporting.py" />\n<read id="6" path="public_tests.py" />')
         replies = [malformed,
                    '<tf-read id="4" path="checkout.py" /><tf-read id="5" path="reporting.py" />',
-                   '<tf-edit id="6" path="checkout.py"><old>before</old><new>after</new></tf-edit>Done.']
+                   '<tf-edit id="6" path="checkout.py"><old>before = True</old><new>after = True</new></tf-edit>Done.']
         requests = []
         def receive(request):
             requests.append(json.loads(request.content))
@@ -427,7 +427,7 @@ class RuntimeEfficiencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests), 3)
         self.assertIn('DSML', requests[1]['messages'][-1]['content'])
         self.assertEqual([(r.id, r.tool) for r in self.agent.context.records], [('4', 'read'), ('5', 'read'), ('6', 'edit')])
-        self.assertEqual((self.root / 'checkout.py').read_text(), 'after')
+        self.assertEqual((self.root / 'checkout.py').read_text(), 'after = True')
         self.assertEqual(self.agent.usage.turns[0].abort_reason, 'tool_failed')
 
     async def test_resumed_text_mode_does_not_finish_on_reasoning_only_dsml(self):
