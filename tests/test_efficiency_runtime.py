@@ -430,6 +430,30 @@ class RuntimeEfficiencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.root / 'checkout.py').read_text(), 'after')
         self.assertEqual(self.agent.usage.turns[0].abort_reason, 'tool_failed')
 
+    async def test_resumed_text_mode_does_not_finish_on_reasoning_only_dsml(self):
+        self.agent.config.provider.enable_native_tools = False
+        self.agent.messages = [{'role': 'user', 'content': 'Continue reviewing the notes.'}]
+        self.agent.load_snapshot(self.agent.to_snapshot())
+        # A field example from #13. The gateway returned the two reads as
+        # reasoning and a short final answer, with no native tool calls.
+        batch = ('<｜DSML｜ calls> '
+                 '<｜DSML｜ invoke name="read"> <｜DSML｜ parameter name="path" string="true">a.py</｜DSML｜ parameter> </｜DSML｜ invoke> '
+                 '<｜DSML｜ invoke name="read"> <｜DSML｜ parameter name="path" string="true">b.py</｜DSML｜ parameter> </｜DSML｜ invoke> '
+                 '</｜DSML｜ calls>')
+        requests = []
+        def receive(request):
+            requests.append(json.loads(request.content))
+            delta = ({'reasoning_content': batch, 'content': 'Done.'} if len(requests) == 1
+                     else {'content': '<tf-write id="7" path="report.txt">reviewed</tf-write>Report ready.'})
+            return httpx.Response(200, stream=SlowSSE([{'delta': delta, 'finish_reason': 'stop'}]))
+        await self.agent.client.aclose()
+        self.agent.client = httpx.AsyncClient(base_url='https://fixture.invalid', transport=httpx.MockTransport(receive))
+        await self.agent.run('Finish the report')
+        self.assertEqual(len(requests), 2)
+        self.assertIn('DSML', requests[1]['messages'][-1]['content'])
+        self.assertEqual((self.root / 'report.txt').read_text(), 'reviewed')
+        self.assertEqual([r.tool for r in self.agent.context.records], ['write'])
+
     async def test_optional_tools_load_once_execute_and_survive_snapshot(self):
         names = lambda: {t['function']['name'] for t in self.agent.build_request_body('')['tools']}
         self.assertNotIn('grep', names())

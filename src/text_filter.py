@@ -2,6 +2,7 @@
 
 import re
 
+from .deepseek_dsml import CALLS_OPEN, code_indented
 from .parser import command_tag_prefixes
 
 
@@ -32,6 +33,7 @@ class _MarkdownCommandStream:
         self.command_ends: list[int] = []
         self._pass_line = None
         self._fence_marker = ""
+        self._indented_dsml = False
         self._inline_width = 0
         self._backticks = 0
         self._pending_tag = ""
@@ -83,6 +85,13 @@ class _MarkdownCommandStream:
             return False
         if not start:
             return True if ended else None
+        if code_indented(text[:len(text) - len(start)]):
+            if self._indented_dsml or start.startswith(CALLS_OPEN):
+                self._indented_dsml = True
+                return False
+            if not ended and CALLS_OPEN.startswith(start):
+                return None
+        self._indented_dsml = False
         if marker not in ("`", "~"):
             return True
 
@@ -206,4 +215,7 @@ class MarkdownFenceCommandGate(_MarkdownCommandStream):
 def strip_command_blocks(text: str, *, allow_legacy_tags: bool, plugin_tools: tuple[str, ...] = ()) -> str:
     stream_filter = SafeTextStreamFilter(allow_legacy_tags, plugin_tools=plugin_tools)
     visible = stream_filter.feed(text) + stream_filter.flush()
+    head = visible.lstrip()
+    if head.startswith(CALLS_OPEN) and code_indented(visible[:len(visible) - len(head)]):
+        return visible
     return re.sub(r"\n{3,}", "\n\n", visible).strip()
