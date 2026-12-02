@@ -13,7 +13,7 @@ _RECEIVER_NAMES = {"self", "cls"}
 
 
 class _ModuleNames(ast.NodeVisitor):
-    def __init__(self, bound=(), *, check_class_bodies=False):
+    def __init__(self, bound=(), *, check_class_bodies=False, eager_annotations=True):
         self.bound = set(bound)
         self.loads: list[ast.Name] = []
         self.undefined: list[ast.Name] = []
@@ -23,6 +23,8 @@ class _ModuleNames(ast.NodeVisitor):
         self.definitions: list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
         self.check_class_bodies = check_class_bodies
         self.in_class_body = False
+        self.eager_annotations = eager_annotations
+        self.class_outer_bounds: list[set[str]] = []
 
     def visit_Name(self, node):
         if node.id in self.local_names:
@@ -65,10 +67,12 @@ class _ModuleNames(ast.NodeVisitor):
             self.in_class_body = True
             outer = self.bound
             self.bound = set(outer) | {"__module__", "__qualname__"}
+            self.class_outer_bounds.append(outer)
             try:
                 for statement in node.body:
                     self.visit(statement)
             finally:
+                self.class_outer_bounds.pop()
                 self.bound = outer
                 self.in_class_body = in_class
         if not in_class:
@@ -90,6 +94,14 @@ class _ModuleNames(ast.NodeVisitor):
                 self.visit(statement)
             return
         self.generic_visit(node)
+
+    def visit_BoolOp(self, node):
+        short_circuit = False if isinstance(node.op, ast.And) else True
+        for value in node.values:
+            if (isinstance(value, ast.Constant) and type(value.value) is bool
+                    and value.value is short_circuit):
+                break
+            self.visit(value)
 
     def visit_For(self, node):
         self.visit(node.iter)
@@ -121,6 +133,8 @@ class _ModuleNames(ast.NodeVisitor):
         self.visit(node.value)
 
     def visit_AnnAssign(self, node):
+        if self.eager_annotations and node.annotation is not None:
+            self.visit(node.annotation)
         if node.value is not None:
             self.visit(node.value)
             self.visit(node.target)
@@ -128,6 +142,10 @@ class _ModuleNames(ast.NodeVisitor):
             self.annotation_only.add(node.target.id)
         else:
             self.visit(node.target)
+
+    def visit_NamedExpr(self, node):
+        self.visit(node.value)
+        self.visit(node.target)
 
     def visit_TypeAlias(self, node):
         self.visit(node.name)
@@ -156,18 +174,24 @@ class _ModuleNames(ast.NodeVisitor):
             name.id for generator in node.generators for name in ast.walk(generator.target)
             if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
         }
-        for index, generator in enumerate(node.generators):
-            if index:
-                self.visit(generator.iter)
-            self.visit(generator.target)
-            for condition in generator.ifs:
-                self.visit(condition)
-        if isinstance(node, ast.DictComp):
-            self.visit(node.key)
-            self.visit(node.value)
-        else:
-            self.visit(node.elt)
-        self.local_names = outer_names
+        saved_bound = self.bound
+        if self.in_class_body:
+            self.bound = set(self.class_outer_bounds[-1])
+        try:
+            for index, generator in enumerate(node.generators):
+                if index:
+                    self.visit(generator.iter)
+                self.visit(generator.target)
+                for condition in generator.ifs:
+                    self.visit(condition)
+            if isinstance(node, ast.DictComp):
+                self.visit(node.key)
+                self.visit(node.value)
+            else:
+                self.visit(node.elt)
+        finally:
+            self.bound = saved_bound
+            self.local_names = outer_names
 
     visit_SetComp = visit_DictComp = visit_ListComp
 
@@ -194,6 +218,15 @@ class _BodyNames(_ModuleNames):
 
     def visit_Nonlocal(self, node):
         self.bound.update(node.names)
+
+    def visit_AnnAssign(self, node):
+        if node.value is not None:
+            self.visit(node.value)
+            self.visit(node.target)
+        elif isinstance(node.target, ast.Name):
+            self.annotation_only.add(node.target.id)
+        else:
+            self.visit(node.target)
 
     def visit_Lambda(self, node):
         self.visit(node.args)
@@ -360,7 +393,13 @@ def undefined_python_names(source: bytes, filename: str) -> list[ast.Name]:
         if isinstance(node, ast.Global):
             skip_module = True
 
-    names = _ModuleNames(set(vars(builtins)) | _MODULE_NAMES, check_class_bodies=True)
+    deferred_annotations = any(
+        isinstance(node, ast.ImportFrom) and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in ast.walk(tree))
+    names = _ModuleNames(
+        set(vars(builtins)) | _MODULE_NAMES, check_class_bodies=True,
+        eager_annotations=not deferred_annotations)
     installed = _installed_gettext_names(tree)
     if installed is None:
         return []

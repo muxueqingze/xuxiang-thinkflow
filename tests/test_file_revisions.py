@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.changes import ChangeStore, content_revision
 from src.executor import Executor
 from src.parser import Command
+from src.python_validation import undefined_python_names
 
 
 class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
@@ -37,6 +38,9 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return path
+
+    def undefined(self, source):
+        return [node.id for node in undefined_python_names(source.encode(), "case.py")]
 
     async def test_existing_file_requires_full_read_for_every_mutator(self):
         self.seed()
@@ -502,6 +506,45 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         self.assertTrue(function_missing.python_syntax_error)
         self.assertIn("annotated_function.py:3: NameError: name 'token' is not defined",
                       function_missing.error)
+
+    async def test_literal_boolean_short_circuit_skips_dead_operands(self):
+        for source in ("value = False and missing()\n", "value = True or missing()\n"):
+            with self.subTest(source=source):
+                self.assertEqual(self.undefined(source), [])
+        for source in ("value = True and missing()\n", "value = False or missing()\n"):
+            with self.subTest(source=source):
+                self.assertEqual(self.undefined(source), ["missing"])
+
+    async def test_annotation_names_are_evaluated_eagerly(self):
+        missing = (
+            "item: Missing = 1\n",
+            "item: Missing\n",
+            "class C:\n    item: Missing = 1\n",
+            "class C:\n    item: Missing\n",
+        )
+        for index, source in enumerate(missing):
+            with self.subTest(source=index):
+                self.assertEqual(self.undefined(source), ["Missing"])
+        deferred = "from __future__ import annotations\nitem: Missing = 1\n"
+        self.assertEqual(self.undefined(deferred), [])
+        local = "def f():\n    item: Missing = 1\n    return item\n"
+        self.assertEqual(self.undefined(local), [])
+        builtin = "item: int = 1\n"
+        self.assertEqual(self.undefined(builtin), [])
+
+    async def test_named_expression_evaluates_value_before_target(self):
+        unbound = "result = (counter := counter + 1)\n"
+        self.assertEqual(self.undefined(unbound), ["counter"])
+        bound = "counter = 0\nresult = (counter := counter + 1)\n"
+        self.assertEqual(self.undefined(bound), [])
+
+    async def test_class_comprehension_cannot_see_class_locals(self):
+        class_scope = "class C:\n    x = 1\n    y = [x for _ in range(1)]\n"
+        self.assertEqual(self.undefined(class_scope), ["x"])
+        iterable = "class C:\n    x = [1]\n    y = [v for v in x]\n"
+        self.assertEqual(self.undefined(iterable), [])
+        module_scope = "x = 1\ny = [x for _ in range(1)]\n"
+        self.assertEqual(self.undefined(module_scope), [])
 
     async def test_deep_valid_python_does_not_fail_the_extra_ast_check(self):
         source = "value = " + " + ".join(["1"] * 800) + "\n"
