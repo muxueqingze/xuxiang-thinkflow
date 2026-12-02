@@ -14,6 +14,74 @@ _MODULE_NAMES = {
 }
 _DYNAMIC_NAMES = {"exec", "eval", "globals", "locals", "vars", "__builtins__"}
 _RECEIVER_NAMES = {"self", "cls"}
+_DYNAMIC_PREPARE = object()
+
+
+class _ReturnCollector(ast.NodeVisitor):
+    def __init__(self):
+        self.returns: list[ast.Return] = []
+
+    def visit_Return(self, node):
+        self.returns.append(node)
+
+    # Returns inside nested scopes do not belong to __prepare__ itself.
+    def visit_FunctionDef(self, node):
+        pass
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        pass
+
+    def visit_Lambda(self, node):
+        pass
+
+
+def _prepare_injected_names(function):
+    collector = _ReturnCollector()
+    for statement in function.body:
+        collector.visit(statement)
+    if not collector.returns:
+        return _DYNAMIC_PREPARE
+    injected = set()
+    for statement in collector.returns:
+        value = statement.value
+        if not (isinstance(value, ast.Dict) and all(
+                isinstance(key, ast.Constant) and isinstance(key.value, str)
+                for key in value.keys)):
+            return _DYNAMIC_PREPARE
+        injected.update(key.value for key in value.keys)
+    return injected
+
+
+def _module_class_prepares(tree):
+    classes = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            classes.setdefault(node.name, node)
+
+    def lookup(node, seen):
+        if node.name in seen:
+            return None
+        seen = seen | {node.name}
+        for statement in node.body:
+            if (isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and statement.name == "__prepare__"):
+                return _prepare_injected_names(statement)
+        for base in node.bases:
+            if isinstance(base, ast.Name) and base.id in classes:
+                found = lookup(classes[base.id], seen)
+                if found is not None:
+                    return found
+        return None
+
+    return {name: lookup(node, set()) for name, node in classes.items()}
+
+
+def _is_irrefutable_pattern(pattern):
+    if isinstance(pattern, ast.MatchOr):
+        return any(_is_irrefutable_pattern(alt) for alt in pattern.patterns)
+    return isinstance(pattern, ast.MatchAs) and pattern.pattern is None
 
 
 class _ModuleNames(ast.NodeVisitor):
@@ -21,7 +89,7 @@ class _ModuleNames(ast.NodeVisitor):
 
     def __init__(self, bound=(), *, check_class_bodies=False, eager_annotations=True,
                  gettext_aliases=(), install_names=(), factory_names=(),
-                 translation_objects=()):
+                 translation_objects=(), class_prepares=None):
         self.bound = set(bound)
         self.loads: list[ast.Name] = []
         self.undefined: list[ast.Name] = []
@@ -37,6 +105,7 @@ class _ModuleNames(ast.NodeVisitor):
         self.install_names = set(install_names)
         self.factory_names = set(factory_names)
         self.translation_objects = set(translation_objects)
+        self.class_prepares = {} if class_prepares is None else class_prepares
 
     def visit_Name(self, node):
         if node.id in self.local_names:
@@ -89,19 +158,51 @@ class _ModuleNames(ast.NodeVisitor):
         if self.check_class_bodies:
             entering_bound = self.bound
             base = self.class_outer_bounds[-1] if in_class else entering_bound
+            injected, skip_body = self._metaclass_body_context(node)
+            class_names = {"__module__", "__qualname__"}
+            if node.type_params:
+                class_names.add("__type_params__")
             self.in_class_body = True
-            self.bound = set(base) | {"__module__", "__qualname__"} | tp_names
+            self.bound = set(base) | class_names | tp_names | injected
             self.class_outer_bounds.append(base | tp_names)
+            saved_undefined = self.undefined
+            saved_reported = self.reported
+            if skip_body:
+                self.undefined = []
+                self.reported = set(self.reported)
             try:
                 for statement in node.body:
                     self.visit(statement)
             finally:
+                self.undefined = saved_undefined
+                self.reported = saved_reported
                 self.class_outer_bounds.pop()
                 self.bound = entering_bound
                 self.in_class_body = in_class
         if not in_class:
             self.definitions.append(node)
         self.bound.add(node.name)
+
+    def _metaclass_body_context(self, node):
+        metaclass = None
+        for keyword in node.keywords:
+            if keyword.arg == "metaclass":
+                metaclass = keyword.value
+                break
+        if not isinstance(metaclass, ast.Name):
+            # No metaclass or a form that cannot be resolved statically.
+            return set(), metaclass is not None
+        if metaclass.id == "type":
+            return set(), False
+        if metaclass.id not in self.class_prepares:
+            # An imported or otherwise unknown metaclass may inject names.
+            return set(), True
+        prepare = self.class_prepares[metaclass.id]
+        if prepare is _DYNAMIC_PREPARE:
+            return set(), True
+        if prepare is None:
+            return set(), False
+        return set(prepare), False
 
     def visit_If(self, node):
         test = node.test
@@ -132,11 +233,51 @@ class _ModuleNames(ast.NodeVisitor):
 
     def visit_While(self, node):
         test = node.test
-        if isinstance(test, ast.Constant) and test.value is False:
-            for statement in node.orelse:
-                self.visit(statement)
+        if isinstance(test, ast.Constant):
+            if test.value is False:
+                for statement in node.orelse:
+                    self.visit(statement)
+            else:
+                self.generic_visit(node)
             return
-        self.generic_visit(node)
+        self.visit(test)
+        snapshot = set(self.bound)
+        for statement in node.body:
+            self.visit(statement)
+        # A non-literal test may be false on entry, so body bindings stay local.
+        self.bound = set(snapshot)
+        for statement in node.orelse:
+            self.visit(statement)
+
+    def visit_Match(self, node):
+        self.visit(node.subject)
+        snapshot = set(self.bound)
+        branches = []
+        for case in node.cases:
+            self.bound = set(snapshot)
+            self.visit(case.pattern)
+            if case.guard is not None:
+                self.visit(case.guard)
+            for statement in case.body:
+                self.visit(statement)
+            branches.append(set(self.bound))
+        if not branches:
+            self.bound = snapshot
+            return
+        if len(branches) == 1:
+            # A lone case keeps its bindings only when it always matches and
+            # has no guard; otherwise a no-match path exists and every name
+            # it binds stays local.
+            case = node.cases[0]
+            if case.guard is None and _is_irrefutable_pattern(case.pattern):
+                self.bound = branches[0]
+            else:
+                self.bound = snapshot
+            return
+        merged = set(branches[0])
+        for branch in branches[1:]:
+            merged &= branch
+        self.bound = merged
 
     def visit_BoolOp(self, node):
         short_circuit = False if isinstance(node.op, ast.And) else True
@@ -340,6 +481,10 @@ class _BodyNames(_ModuleNames):
         self.generic_visit(node)
 
     visit_TryStar = visit_Try
+
+    # Receiver analysis needs every possible binding site, so captures and
+    # body bindings in any match branch all count as bound.
+    visit_Match = ast.NodeVisitor.generic_visit
 
     def visit_AnnAssign(self, node):
         if node.value is not None:
@@ -598,7 +743,8 @@ def undefined_python_names(source: bytes, filename: str, *, python_version=None)
         builtin_names | _MODULE_NAMES, check_class_bodies=True,
         eager_annotations=eager,
         gettext_aliases=gettext_aliases, install_names=install_names,
-        factory_names=factory_names, translation_objects=translation_objects)
+        factory_names=factory_names, translation_objects=translation_objects,
+        class_prepares=_module_class_prepares(tree))
     try:
         names.visit(tree)
     except RecursionError:

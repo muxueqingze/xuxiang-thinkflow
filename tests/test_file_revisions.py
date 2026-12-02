@@ -265,6 +265,8 @@ try:
     raise ValueError("example")
 except ValueError as error:
     message = str(error)
+# A single refutable case's bindings are not guaranteed after the match, so pre-bind tail.
+tail = ()
 match LABELS:
     case [first, *rest]:
         tail = (first, rest)
@@ -584,6 +586,37 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
             "class Outer:\n    token = 1\n    class Inner:\n        copied = token\n"), ["token"])
         self.assertEqual(self.undefined("class C[T: Missing]:\n    pass\n"), [])
 
+    async def test_metaclass_prepare_injects_literal_class_locals(self):
+        self.assertEqual(self.undefined(
+            "class Meta(type):\n"
+            "    def __prepare__(name, bases):\n"
+            "        return {'injected': 1}\n"
+            "class C(metaclass=Meta):\n"
+            "    value = injected\n"), [])
+        # A dict(...) call cannot be read statically, so the class body is
+        # conservatively skipped and the undefined 'missing' is not reported.
+        self.assertEqual(self.undefined(
+            "class Meta(type):\n"
+            "    def __prepare__(name, bases):\n"
+            "        return dict(extra=1)\n"
+            "class C(metaclass=Meta):\n"
+            "    value = missing\n"), [])
+        # A module metaclass without __prepare__ still validates the body.
+        self.assertEqual(self.undefined(
+            "class Meta(type):\n"
+            "    pass\n"
+            "class C(metaclass=Meta):\n"
+            "    value = missing\n"), ["missing"])
+
+    async def test_generic_class_body_binds_dunder_type_params(self):
+        self.assertEqual(self.undefined(
+            "class Box[T]:\n    params = __type_params__\n"), [])
+        self.assertEqual(self.undefined(
+            "class Plain:\n    params = __type_params__\n"), ["__type_params__"])
+        self.assertEqual(self.undefined(
+            "class Outer[T]:\n    class Inner:\n        params = __type_params__\n"),
+            ["__type_params__"])
+
     async def test_except_handler_target_is_unbound_after_the_handler(self):
         source = "try:\n    1 / 0\nexcept ZeroDivisionError as error:\n    pass\nprint(error)\n"
         self.assertEqual(self.undefined(source), ["error"])
@@ -690,6 +723,19 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         self.assertEqual(self.undefined(
             "for x in []:\n    pass\nelse:\n    x = 1\nprint(x)\n"), [])
 
+    async def test_non_literal_while_body_bindings_do_not_leak(self):
+        self.assertEqual(self.undefined(
+            "ready = False\nwhile ready:\n    value = 1\nprint(value)\n"), ["value"])
+        self.assertEqual(self.undefined(
+            "ready = False\nwhile ready:\n    value = 1\nelse:\n    print(value)\n"),
+            ["value"])
+        # A literal True body runs at least once, so its bindings propagate.
+        self.assertEqual(self.undefined(
+            "while True:\n    value = 1\n    break\nprint(value)\n"), [])
+        # A literal False body never runs: unchanged behavior.
+        self.assertEqual(self.undefined(
+            "while False:\n    value = 1\nprint(value)\n"), ["value"])
+
     async def test_try_handler_bindings_only_survive_when_guaranteed(self):
         self.assertEqual(self.undefined(
             "try:\n    pass\nexcept ValueError:\n    result = 1\nprint(result)\n"),
@@ -735,6 +781,53 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
             [])
         self.assertEqual(self.undefined(
             "c = True\nif c:\n    x = 1\nprint(x)\n"), ["x"])
+
+    async def test_match_captures_only_survive_when_every_branch_binds_them(self):
+        # Only names captured by every branch propagate past the match.
+        self.assertEqual(self.undefined(
+            "v = {}\n"
+            "match v:\n"
+            "    case [x]:\n        pass\n"
+            "    case {'a': x, 'b': y}:\n        pass\n"
+            "print(x)\nprint(y)\n"), ["y"])
+        # Distinct captures in each branch: neither survives.
+        self.assertEqual(self.undefined(
+            "v = [1]\n"
+            "match v:\n"
+            "    case [x]:\n        pass\n"
+            "    case {'y': y}:\n        pass\n"
+            "print(x)\nprint(y)\n"), ["x", "y"])
+        # Same capture name in both branches survives.
+        self.assertEqual(self.undefined(
+            "v = [1]\n"
+            "match v:\n"
+            "    case [x]:\n        pass\n"
+            "    case {'a': x}:\n        pass\n"
+            "print(x)\n"), [])
+        # A lone refutable case may match nothing, so its capture stays local.
+        self.assertEqual(self.undefined(
+            "v = 5\n"
+            "match v:\n"
+            "    case [x]:\n        pass\n"
+            "print(x)\n"), ["x"])
+        # A lone irrefutable capture always matches, so the name survives.
+        self.assertEqual(self.undefined(
+            "v = 1\n"
+            "match v:\n"
+            "    case x:\n        pass\n"
+            "print(x)\n"), [])
+        # A wildcard case is irrefutable too, so its body bindings survive.
+        self.assertEqual(self.undefined(
+            "v = 1\n"
+            "match v:\n"
+            "    case _:\n        y = 1\n"
+            "print(y)\n"), [])
+        # A refutable case binds nothing on the no-match path, body included.
+        self.assertEqual(self.undefined(
+            "v = 1\n"
+            "match v:\n"
+            "    case [x]:\n        y = 1\n"
+            "print(y)\n"), ["y"])
 
     async def test_deleting_unbound_name_reports_undefined(self):
         self.assertEqual(self.undefined("del missing\n"), ["missing"])
