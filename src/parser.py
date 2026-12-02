@@ -207,8 +207,13 @@ class StreamingParser:
         commands: list[Command] = []
         while True:
             errors_before = len(self.errors)
+            buffer_before = len(self.buffer)
             batch = self._extract_next_ordered()
             if not batch:
+                # 空的 <｜DSML｜ calls> 包装会被 _extract_dsml_at 消费掉并返回空列表：
+                # 缓冲区已变短且无新错误，说明有进展，继续提取同批后续命令。
+                if len(self.buffer) < buffer_before and len(self.errors) == errors_before:
+                    continue
                 break
             commands.extend(batch)
             if len(self.errors) > errors_before:
@@ -699,6 +704,18 @@ class StreamingParser:
             self.errors.append(ParseError(
                 message=f"id={cmd_id} 重复", kind="duplicate_id", raw=raw[:100]))
             return None
+        if "match" in params and (tool != "edit" or params["match"] != "file"):
+            self.errors.append(ParseError(
+                message='match 仅支持 tf-edit 的 match="file"',
+                kind="invalid_match", raw=raw[:100]))
+            return None
+        if tool == "recall":
+            ref = params.get("ref")
+            if ref is None or not ref.strip():
+                self.errors.append(ParseError(
+                    message=f"<recall id={cmd_id}> 缺少 ref 属性",
+                    kind="missing_ref", raw=raw[:100]))
+                return None
         path = params.get("path")
         dest = params.get("dest") or params.get("destination")
         if tool in ("read", "write", "append", "mkdir", "touch", "copy", "edit") and not path:
@@ -735,8 +752,11 @@ class StreamingParser:
                     kind="missing_edit_sections", raw=raw[:200]))
                 return None
             command.old_text, command.new_text = _unescape_command_tags(old), _unescape_command_tags(new)
+            if params.get("match") == "file":
+                command.match = "file"
         elif tool in JSON_TOOLS or tool in self._extra_tools:
-            payload = {k: (typed or {}).get(k, v) for k, v in params.items() if k != "id"}
+            payload = {k: (typed or {}).get(k, v) for k, v in params.items()
+                       if k not in ("id", "need_result")}
             command.content = json.dumps(payload, ensure_ascii=False)
         elif tool == "recall":
             command.ref = params.get("ref")

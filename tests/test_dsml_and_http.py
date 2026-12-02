@@ -367,3 +367,52 @@ class CodexRound3RegressionTests(unittest.TestCase):
         cmds = p.feed(text)
         self.assertEqual([c.tool for c in cmds], ["bash"])
         self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors))
+
+
+class CodexRound4RegressionTests(unittest.TestCase):
+    """Codex 第四轮 review（针对 6766292）4 条意见的回归用例。
+
+    本轮修复由 DeepSeek（经 ThinkFlow）完成主体，我方补完
+    match 保留一行与本测试类并做全量验收。
+    """
+
+    def test_dsml_edit_match_file_preserved_and_validated(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="edit"> '
+                '<｜DSML｜ parameter name="path" string="true">a.py</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="match" string="true">file</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="old_text" string="true">旧全文</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="new_text" string="true">新全文</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].match, "file")
+        p2 = StreamingParser(allow_legacy_tags=False)
+        self.assertEqual(p2.feed(text.replace('>file<', '>bogus<')), [])
+        self.assertTrue(any(e.kind == "invalid_match" for e in p2.errors))
+
+    def test_empty_calls_wrapper_does_not_block_tf(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = '<｜DSML｜ calls></｜DSML｜ calls><tf-write id="5" path="a.txt">正文</tf-write>'
+        cmds = p.feed(text)
+        self.assertEqual([c.tool for c in cmds], ["write"])
+        self.assertEqual(cmds[0].content, "正文")
+
+    def test_update_plan_payload_excludes_need_result(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="update_plan"> '
+                '<｜DSML｜ parameter name="need_result" string="true">true</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="explanation" string="true">计划</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertTrue(cmds[0].need_result)
+        self.assertNotIn("need_result", json.loads(cmds[0].content))
+
+    def test_dsml_recall_missing_ref_rejected(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="recall"> '
+                '<｜DSML｜ parameter name="query" string="true">x</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        self.assertEqual(p.feed(text), [])
+        self.assertTrue(any(e.kind == "missing_ref" for e in p.errors))
