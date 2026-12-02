@@ -376,6 +376,45 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         self.assertIn("gettext_alias_missing.py:2: NameError: name '_' is not defined",
                       missing.error)
 
+    async def test_exception_handlers_release_undefined_name_check(self):
+        forms = (
+            "try:\n    optional_helper()\nexcept Exception:\n    pass\n",
+            "try:\n    optional_helper()\nexcept:\n    pass\n",
+            "try:\n    optional_helper()\nexcept BaseException:\n    pass\n",
+            "try:\n    optional_helper()\nexcept (ValueError, Exception):\n    pass\n",
+        )
+        for index, source in enumerate(forms):
+            with self.subTest(form=index):
+                result = await self.command("write", f"except_handler_{index}.py", content=source)
+                self.assertTrue(result.success, result.error)
+        narrow = await self.command(
+            "write", "except_narrow.py",
+            content="try:\n    optional_helper()\nexcept ValueError:\n    pass\n")
+        self.assertFalse(narrow.success)
+        self.assertTrue(narrow.python_syntax_error)
+        self.assertIn("except_narrow.py:2: NameError: name 'optional_helper' is not defined",
+                      narrow.error)
+
+    async def test_gettext_translator_install_binds_underscore(self):
+        forms = (
+            'import gettext\ntranslator = gettext.NullTranslations()\ntranslator.install()\n_("x")\n',
+            'import gettext\ntranslator = gettext.translation("app")\ntranslator.install()\n_("x")\n',
+            'import gettext\ntranslator = gettext.GNUTranslations(open("app.mo", "rb"))\n'
+            'translator.install()\n_("x")\n',
+        )
+        for index, source in enumerate(forms):
+            with self.subTest(form=index):
+                result = await self.command(
+                    "write", f"gettext_translator_{index}.py", content=source)
+                self.assertTrue(result.success, result.error)
+        unknown = await self.command(
+            "write", "gettext_unknown_install.py",
+            content='import gettext\nfoo = object()\nfoo.install()\n_("x")\n')
+        self.assertFalse(unknown.success)
+        self.assertTrue(unknown.python_syntax_error)
+        self.assertIn("gettext_unknown_install.py:4: NameError: name '_' is not defined",
+                      unknown.error)
+
     async def test_unreachable_literal_branches_do_not_report_undefined_names(self):
         cases = (
             "if False:\n    optional_helper()\n",

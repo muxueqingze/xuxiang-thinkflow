@@ -266,6 +266,19 @@ def _install_names(node, *, positional: bool):
     return {"_"}
 
 
+_GETTEXT_FACTORIES = {"translation", "NullTranslations", "GNUTranslations"}
+
+
+def _is_gettext_factory_call(node, gettext_aliases, factory_names):
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id in factory_names
+    return (isinstance(func, ast.Attribute) and func.attr in _GETTEXT_FACTORIES
+            and isinstance(func.value, ast.Name) and func.value.id in gettext_aliases)
+
+
 def _installed_gettext_names(tree):
     """Names gettext installs into builtins (empty when it never installs).
 
@@ -273,17 +286,34 @@ def _installed_gettext_names(tree):
     be determined statically; callers release validation in that case.
     """
     install_names = set()
+    factory_names = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "gettext":
             for alias in node.names:
                 if alias.name == "install":
                     install_names.add(alias.asname or "install")
+                elif alias.name in _GETTEXT_FACTORIES:
+                    factory_names.add(alias.asname or alias.name)
     gettext_aliases = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "gettext":
                     gettext_aliases.add(alias.asname or "gettext")
+    translation_objects = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            if not (len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
+                continue
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign):
+            if node.value is None or not isinstance(node.target, ast.Name):
+                continue
+            target, value = node.target, node.value
+        else:
+            continue
+        if _is_gettext_factory_call(value, gettext_aliases, factory_names):
+            translation_objects.add(target.id)
     installed = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -295,6 +325,8 @@ def _installed_gettext_names(tree):
             owner = func.value
             if isinstance(owner, ast.Name) and owner.id in gettext_aliases:
                 names = _install_names(node, positional=False)
+            elif isinstance(owner, ast.Name) and owner.id in translation_objects:
+                names = _install_names(node, positional=True)
             elif (isinstance(owner, ast.Call) and isinstance(owner.func, ast.Attribute)
                     and owner.func.attr == "translation"
                     and isinstance(owner.func.value, ast.Name)
@@ -319,8 +351,11 @@ def undefined_python_names(source: bytes, filename: str) -> list[ast.Name]:
                 or isinstance(node, ast.Name) and node.id in _DYNAMIC_NAMES
                 or isinstance(node, ast.Attribute) and node.attr in _DYNAMIC_NAMES):
             return []
-        if isinstance(node, ast.ExceptHandler) and node.type is not None and any(
-                isinstance(expr, ast.Name) and expr.id == "NameError" for expr in ast.walk(node.type)):
+        if isinstance(node, ast.ExceptHandler) and (
+                node.type is None or any(
+                    isinstance(expr, ast.Name)
+                    and expr.id in {"NameError", "Exception", "BaseException"}
+                    for expr in ast.walk(node.type))):
             return []
         if isinstance(node, ast.Global):
             skip_module = True
