@@ -145,5 +145,29 @@ class ConfigurationTests(unittest.TestCase):
         self.assertFalse((self.home / 'sessions').exists())
 
 
+class ThinkingKindTests(unittest.TestCase):
+    def test_gateway_deepseek_is_classified_deepseek_without_official_thinking_param(self):
+        from src.provider import ProviderConfig, openai_thinking_options, thinking_kind
+        config = ProviderConfig(base_url="https://api.tokenlab.amd.com/v1",
+                                model="DeepSeek-V4.1-Flash", thinking_mode="enabled")
+        self.assertEqual(thinking_kind(config), "deepseek")
+        options = openai_thinking_options(config)
+        self.assertNotIn("thinking", options)
+        self.assertIn("reasoning_effort", options)
+
+    def test_official_deepseek_keeps_official_thinking_param(self):
+        from src.provider import ProviderConfig, openai_thinking_options, thinking_kind
+        config = ProviderConfig(base_url="https://api.deepseek.com/v1",
+                                model="deepseek-flash", thinking_mode="enabled")
+        self.assertEqual(thinking_kind(config), "deepseek")
+        self.assertIn("thinking", openai_thinking_options(config))
+
+    def test_non_deepseek_gateway_is_classified_openai(self):
+        from src.provider import ProviderConfig, thinking_kind
+        config = ProviderConfig(base_url="https://api.tokenlab.amd.com/v1",
+                                model="gpt-6.2-sol", thinking_mode="enabled")
+        self.assertEqual(thinking_kind(config), "openai")
+
+
 if __name__ == '__main__':
     unittest.main()

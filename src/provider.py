@@ -245,7 +245,7 @@ def is_deepseek(config: ProviderConfig) -> bool:
 def thinking_kind(config: ProviderConfig) -> str:
     if config.format == "anthropic":
         return "anthropic"
-    return "deepseek" if _is_deepseek_endpoint(config) else "openai"
+    return "deepseek" if is_deepseek(config) else "openai"
 
 
 def thinking_setting(config: ProviderConfig) -> str | int:
