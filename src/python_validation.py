@@ -2,6 +2,9 @@
 
 import ast
 import builtins
+import os
+import subprocess
+import sys
 
 
 _MODULE_NAMES = {
@@ -13,7 +16,9 @@ _RECEIVER_NAMES = {"self", "cls"}
 
 
 class _ModuleNames(ast.NodeVisitor):
-    def __init__(self, bound=(), *, check_class_bodies=False, eager_annotations=True):
+    def __init__(self, bound=(), *, check_class_bodies=False, eager_annotations=True,
+                 gettext_aliases=(), install_names=(), factory_names=(),
+                 translation_objects=()):
         self.bound = set(bound)
         self.loads: list[ast.Name] = []
         self.undefined: list[ast.Name] = []
@@ -25,6 +30,10 @@ class _ModuleNames(ast.NodeVisitor):
         self.in_class_body = False
         self.eager_annotations = eager_annotations
         self.class_outer_bounds: list[set[str]] = []
+        self.gettext_aliases = set(gettext_aliases)
+        self.install_names = set(install_names)
+        self.factory_names = set(factory_names)
+        self.translation_objects = set(translation_objects)
 
     def visit_Name(self, node):
         if node.id in self.local_names:
@@ -33,6 +42,9 @@ class _ModuleNames(ast.NodeVisitor):
             self.bound.add(node.id)
         elif isinstance(node.ctx, ast.Load):
             self._record_load(node)
+        elif isinstance(node.ctx, ast.Del):
+            self.bound.discard(node.id)
+            self.reported.discard(node.id)
 
     def _record_load(self, node):
         self.loads.append(node)
@@ -48,8 +60,9 @@ class _ModuleNames(ast.NodeVisitor):
     def visit_FunctionDef(self, node):
         for decorator in node.decorator_list:
             self.visit(decorator)
-        if not node.type_params:
-            self.visit(node.args)
+        self.visit(node.args)
+        if self.eager_annotations:
+            self._visit_annotations(node.args, node.returns, node.type_params)
         self.bound.add(node.name)
         if not self.in_class_body:
             self.definitions.append(node)
@@ -64,16 +77,17 @@ class _ModuleNames(ast.NodeVisitor):
             for expr in (*node.bases, *node.keywords):
                 self.visit(expr)
         if self.check_class_bodies:
+            entering_bound = self.bound
+            base = self.class_outer_bounds[-1] if in_class else entering_bound
             self.in_class_body = True
-            outer = self.bound
-            self.bound = set(outer) | {"__module__", "__qualname__"}
-            self.class_outer_bounds.append(outer)
+            self.bound = set(base) | {"__module__", "__qualname__"}
+            self.class_outer_bounds.append(base)
             try:
                 for statement in node.body:
                     self.visit(statement)
             finally:
                 self.class_outer_bounds.pop()
-                self.bound = outer
+                self.bound = entering_bound
                 self.in_class_body = in_class
         if not in_class:
             self.definitions.append(node)
@@ -118,6 +132,29 @@ class _ModuleNames(ast.NodeVisitor):
         for default in (*node.defaults, *node.kw_defaults):
             if default is not None:
                 self.visit(default)
+
+    def _visit_annotations(self, args, returns, type_params):
+        added = {param.name for param in type_params if param.name not in self.bound}
+        self.bound |= added
+        try:
+            for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                if arg.annotation is not None:
+                    self.visit(arg.annotation)
+            for arg in (args.vararg, args.kwarg):
+                if arg is not None and arg.annotation is not None:
+                    self.visit(arg.annotation)
+            if returns is not None:
+                self.visit(returns)
+        finally:
+            self.bound -= added
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        names = _gettext_install_call_names(
+            node, self.gettext_aliases, self.install_names, self.translation_objects)
+        if names is _DYNAMIC or names is _NOT_GETTEXT_INSTALL:
+            return
+        self.bound.update(names)
 
     def visit_Assign(self, node):
         self.visit(node.value)
@@ -197,12 +234,15 @@ class _ModuleNames(ast.NodeVisitor):
 
     def visit_GeneratorExp(self, node):
         self.visit(node.generators[0].iter)
-        self.bound.update(expr.target.id for expr in ast.walk(node) if isinstance(expr, ast.NamedExpr))
 
 
 class _BodyNames(_ModuleNames):
-    def __init__(self, args=None):
-        super().__init__()
+    def __init__(self, args=None, *, eager_annotations=True, gettext_aliases=(),
+                 install_names=(), factory_names=(), translation_objects=()):
+        super().__init__(
+            eager_annotations=eager_annotations, gettext_aliases=gettext_aliases,
+            install_names=install_names, factory_names=factory_names,
+            translation_objects=translation_objects)
         if args is not None:
             self.bound.update(arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg))
         self.global_names: set[str] = set()
@@ -230,7 +270,11 @@ class _BodyNames(_ModuleNames):
 
     def visit_Lambda(self, node):
         self.visit(node.args)
-        inner = _BodyNames(node.args)
+        inner = _BodyNames(
+            node.args, eager_annotations=self.eager_annotations,
+            gettext_aliases=self.gettext_aliases, install_names=self.install_names,
+            factory_names=self.factory_names,
+            translation_objects=self.translation_objects)
         inner.visit(node.body)
         shadowed = inner.bound | self.local_names
         self.loads.extend(load for load in inner.loads if load.id not in shadowed)
@@ -257,7 +301,13 @@ def _undefined_method_names(module):
     while pending:
         node, outer_bound, in_class = pending.pop()
         is_class = isinstance(node, ast.ClassDef)
-        names = _BodyNames(None if is_class else node.args)
+        names = _BodyNames(
+            None if is_class else node.args,
+            eager_annotations=module.eager_annotations,
+            gettext_aliases=module.gettext_aliases,
+            install_names=module.install_names,
+            factory_names=module.factory_names,
+            translation_objects=module.translation_objects)
         for statement in node.body:
             names.visit(statement)
         global_bindings.update(names.bound & names.global_names & _RECEIVER_NAMES)
@@ -275,6 +325,7 @@ def _undefined_method_names(module):
 
 
 _DYNAMIC = object()
+_NOT_GETTEXT_INSTALL = object()
 
 
 def _gettext_static_names(value):
@@ -312,8 +363,26 @@ def _is_gettext_factory_call(node, gettext_aliases, factory_names):
             and isinstance(func.value, ast.Name) and func.value.id in gettext_aliases)
 
 
-def _installed_gettext_names(tree):
-    """Names gettext installs into builtins (empty when it never installs).
+def _gettext_install_call_names(node, gettext_aliases, install_names, translation_objects):
+    func = node.func
+    if isinstance(func, ast.Name) and func.id in install_names:
+        return _install_names(node, positional=False)
+    if isinstance(func, ast.Attribute) and func.attr == "install":
+        owner = func.value
+        if isinstance(owner, ast.Name) and owner.id in gettext_aliases:
+            return _install_names(node, positional=False)
+        if isinstance(owner, ast.Name) and owner.id in translation_objects:
+            return _install_names(node, positional=True)
+        if (isinstance(owner, ast.Call) and isinstance(owner.func, ast.Attribute)
+                and owner.func.attr == "translation"
+                and isinstance(owner.func.value, ast.Name)
+                and owner.func.value.id in gettext_aliases):
+            return _install_names(node, positional=True)
+    return _NOT_GETTEXT_INSTALL
+
+
+def _gettext_facts(tree):
+    """Static gettext identification facts, independent of execution order.
 
     Returns None when an install call passes a names= argument that cannot
     be determined statically; callers release validation in that case.
@@ -347,36 +416,34 @@ def _installed_gettext_names(tree):
             continue
         if _is_gettext_factory_call(value, gettext_aliases, factory_names):
             translation_objects.add(target.id)
-    installed = set()
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if isinstance(func, ast.Name) and func.id in install_names:
-            names = _install_names(node, positional=False)
-        elif isinstance(func, ast.Attribute) and func.attr == "install":
-            owner = func.value
-            if isinstance(owner, ast.Name) and owner.id in gettext_aliases:
-                names = _install_names(node, positional=False)
-            elif isinstance(owner, ast.Name) and owner.id in translation_objects:
-                names = _install_names(node, positional=True)
-            elif (isinstance(owner, ast.Call) and isinstance(owner.func, ast.Attribute)
-                    and owner.func.attr == "translation"
-                    and isinstance(owner.func.value, ast.Name)
-                    and owner.func.value.id in gettext_aliases):
-                names = _install_names(node, positional=True)
-            else:
-                continue
-        else:
-            continue
-        if names is _DYNAMIC:
+        if (isinstance(node, ast.Call)
+                and _gettext_install_call_names(
+                    node, gettext_aliases, install_names, translation_objects) is _DYNAMIC):
             return None
-        installed.update(names)
-    return installed
+    return gettext_aliases, install_names, factory_names, translation_objects
 
 
-def undefined_python_names(source: bytes, filename: str) -> list[ast.Name]:
+def _target_python_version():
+    interpreter = os.environ.get("THINKFLOW_PYTHON")
+    if interpreter and os.path.isfile(interpreter):
+        try:
+            result = subprocess.run(
+                [interpreter, "-c",
+                 "import sys; print(sys.version_info.major); print(sys.version_info.minor)"],
+                capture_output=True, text=True, timeout=10)
+            if result.returncode == 0:
+                major, minor = (int(part) for part in result.stdout.split())
+                return (major, minor)
+        except Exception:
+            pass
+    return sys.version_info[:2]
+
+
+def undefined_python_names(source: bytes, filename: str, *, python_version=None) -> list[ast.Name]:
     tree = ast.parse(source, filename)
+    if python_version is None:
+        python_version = _target_python_version()
     skip_module = False
     for node in ast.walk(tree):
         if (isinstance(node, ast.ImportFrom) and any(
@@ -397,13 +464,16 @@ def undefined_python_names(source: bytes, filename: str) -> list[ast.Name]:
         isinstance(node, ast.ImportFrom) and node.module == "__future__"
         and any(alias.name == "annotations" for alias in node.names)
         for node in ast.walk(tree))
+    eager = python_version < (3, 14) and not deferred_annotations
+    facts = _gettext_facts(tree)
+    if facts is None:
+        return []
+    gettext_aliases, install_names, factory_names, translation_objects = facts
     names = _ModuleNames(
         set(vars(builtins)) | _MODULE_NAMES, check_class_bodies=True,
-        eager_annotations=not deferred_annotations)
-    installed = _installed_gettext_names(tree)
-    if installed is None:
-        return []
-    names.bound.update(installed)
+        eager_annotations=eager,
+        gettext_aliases=gettext_aliases, install_names=install_names,
+        factory_names=factory_names, translation_objects=translation_objects)
     try:
         names.visit(tree)
     except RecursionError:

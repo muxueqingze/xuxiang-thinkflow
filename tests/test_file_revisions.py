@@ -532,6 +532,67 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         builtin = "item: int = 1\n"
         self.assertEqual(self.undefined(builtin), [])
 
+    async def test_annotation_eagerness_follows_target_python_version(self):
+        source = "item: Missing = 1\n"
+
+        def names(version=None):
+            kwargs = {} if version is None else {"python_version": version}
+            return [node.id for node in undefined_python_names(
+                source.encode(), "case.py", **kwargs)]
+
+        self.assertEqual(names((3, 14)), [])
+        self.assertEqual(names((3, 12)), ["Missing"])
+        self.assertEqual(self.undefined(
+            "from __future__ import annotations\nitem: Missing = 1\n"), [])
+
+    async def test_function_annotations_are_evaluated_when_eager(self):
+        missing = (
+            "def parse(value: Missing):\n    pass\n",
+            "def f() -> Missing:\n    pass\n",
+        )
+        for index, source in enumerate(missing):
+            with self.subTest(source=index):
+                self.assertEqual(self.undefined(source), ["Missing"])
+        self.assertEqual(self.undefined(
+            "from __future__ import annotations\ndef parse(value: Missing):\n    pass\n"), [])
+        self.assertEqual(self.undefined("def build[T](value=missing):\n    pass\n"), ["missing"])
+        for source in (
+                "def f[T](x: T):\n    pass\n",
+                "def f[T](x: T = 1):\n    pass\n",
+                "def f(x: int = 1):\n    pass\n"):
+            with self.subTest(source=source):
+                self.assertEqual(self.undefined(source), [])
+
+    async def test_nested_class_body_does_not_see_outer_class_locals(self):
+        self.assertEqual(self.undefined(
+            "class Outer:\n    token = 1\n    class Inner:\n        copied = token\n"), ["token"])
+        self.assertEqual(self.undefined(
+            "class Outer:\n    token = 1\n    class Inner:\n        copied = Outer\n"), ["Outer"])
+        self.assertEqual(self.undefined(
+            "token = 1\nclass C:\n    copied = token\n"), [])
+
+    async def test_generator_expression_defers_walrus_binding(self):
+        self.assertEqual(self.undefined(
+            "gen = (saved := 1 for _ in [1])\nprint(saved)\n"), ["saved"])
+        self.assertEqual(self.undefined(
+            "saved = 0\ngen = (saved := 1 for _ in [1])\nprint(saved)\n"), [])
+
+    async def test_gettext_install_after_use_does_not_bind_earlier_call(self):
+        source = 'import gettext\n_("x")\ngettext.install("app")\n'
+        self.assertEqual(self.undefined(source), ["_"])
+        result = await self.command("write", "gettext_order.py", content=source)
+        self.assertFalse(result.success)
+        self.assertTrue(result.python_syntax_error)
+        self.assertIn("gettext_order.py:2: NameError: name '_' is not defined", result.error)
+        self.assertEqual(self.undefined(
+            'import gettext\ngettext.install("app")\n_("x")\n'), [])
+
+    async def test_deleted_names_become_unbound_again(self):
+        self.assertEqual(self.undefined(
+            "token = 1\ndel token\nprint(token)\n"), ["token"])
+        self.assertEqual(self.undefined(
+            "token = 1\ndel token\ntoken = 2\nprint(token)\n"), [])
+
     async def test_named_expression_evaluates_value_before_target(self):
         unbound = "result = (counter := counter + 1)\n"
         self.assertEqual(self.undefined(unbound), ["counter"])
