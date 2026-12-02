@@ -19,6 +19,7 @@ class EventType(Enum):
     TOOL_USE_START = "tool_use_start"
     TOOL_USE_DELTA = "tool_use_delta"
     TOOL_USE_END = "tool_use_end"
+    UNPARSED_TOOL_MARKUP = "unparsed_tool_markup"
     MESSAGE_STOP = "message_stop"
     ERROR = "error"
 
@@ -36,6 +37,7 @@ class StreamEvent:
     error: str = ""               # 错误信息
     finish_reason: str = ""       # provider stop/finish reason
     raw: str = ""                 # 原始数据
+    literal: bool = False         # Provider markup retained for display/history only.
 
 
 class SSEStreamProcessor:

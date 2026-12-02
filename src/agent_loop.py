@@ -31,6 +31,7 @@ from .context import ContextManager, _command_hash
 from .conversation import ConversationContext
 from .output_store import OutputStore
 from .streaming import EventType, StreamEvent
+from .deepseek_dsml import DeepSeekToolFallback
 from .provider import (ProviderConfig, anthropic_thinking_options, is_deepseek,
                        openai_thinking_options, output_budget_options, prompt_cache_options)
 from .prompts import build_protocol_prompt
@@ -1215,6 +1216,7 @@ class AgentLoop:
             on_done=self.mark_text_tool_done,
         )
         parser_error_message = ""
+        unparsed_dsml = False
         assistant_text = ""
         # Position in the visible channel at a tool boundary. A preamble alone
         # cannot deliver work that the model still had to perform.
@@ -1260,15 +1262,19 @@ class AgentLoop:
                 parser_error_counts[channel] += len(errors)
                 await dispatch_parsed(commands, errors, channel)
 
-        event_stream = self._events_until_failure(response, command_queue, anthropic_content)
+        dsml = (DeepSeekToolFallback(body.get("tools", ())) if
+                self.config.provider.format == "openai" and is_deepseek(self.config.provider) else None)
+        event_stream = self._events_until_failure(response, command_queue, anthropic_content, dsml)
         try:
             async for event in event_stream:
                 if event.type == EventType.THINKING_DELTA:
                     assistant_reasoning += event.thinking_text
                     self.events.emit('reasoning_activity', chars=len(event.thinking_text))
-                    self.note_text_tool_stream(event.thinking_text)
                     if self.config.verbose:
                         self.view.render_thinking_snapshot(event.thinking_text)
+                    if event.literal:
+                        continue
+                    self.note_text_tool_stream(event.thinking_text)
                     await dispatch_channel(thinking_command_gate.feed(event.thinking_text), self.parser, "thinking")
 
                     if abort_reason not in (AbortReason.NONE, AbortReason.TOOL_USE):
@@ -1277,6 +1283,9 @@ class AgentLoop:
                 # text delta → 安全过滤后流式渲染，命令块仍由 text_parser 执行
                 elif event.type == EventType.TEXT_DELTA:
                     assistant_text += event.text
+                    if event.literal:
+                        self.view.render_text_chunk(event.text)
+                        continue
                     self.note_text_tool_stream(event.text)
                     # 喂给 text_parser 提取命令
                     await dispatch_channel(self.text_command_gate.feed(event.text), self.text_parser, "text")
@@ -1285,6 +1294,9 @@ class AgentLoop:
                     visible_text = self.text_filter.feed(event.text)
                     if visible_text:
                         self.view.render_text_chunk(visible_text)
+
+                elif event.type == EventType.UNPARSED_TOOL_MARKUP:
+                    unparsed_dsml = True
 
                 # tool_use → 收集（不立即 break，继续读完流拿参数）
                 elif event.type == EventType.TOOL_USE_START:
@@ -1428,7 +1440,7 @@ class AgentLoop:
             pass  # 不在正文打印 usage
 
         # 3. 记录 assistant 输出
-        clean_text = self.view.strip_command_blocks(assistant_text) if assistant_text else ''
+        clean_text = (assistant_text if unparsed_dsml else self.view.strip_command_blocks(assistant_text))
         unexecuted_tags = False
         if abort_reason == AbortReason.END_TURN:
             gate = MarkdownFenceCommandGate()
@@ -1440,7 +1452,22 @@ class AgentLoop:
                     and self._CMD_TAG_RE.match(clean_text)):
                 legacy_view = SafeTextStreamFilter(allow_legacy_tags=True)
                 unexecuted_tags = not (legacy_view.feed(clean_text) + legacy_view.flush()).strip()
-            if (not assistant_text.strip() and not commands_this_turn and self._final_response_effects is None
+            reasoning_batch = (dsml is not None and not commands_this_turn
+                               and assistant_reasoning.rstrip().endswith('</｜DSML｜ calls>')
+                               and re.match(r'(?:[ \t]*\r?\n)* {0,3}<｜DSML｜ calls>\s*<｜DSML｜ invoke\s+name="',
+                                            assistant_reasoning))
+            if (unparsed_dsml or reasoning_batch or
+                    (is_deepseek(self.config.provider) and not (dsml and dsml.content_is_example)
+                     and re.search(r'(?m)^ {0,3}</?｜+DSML｜+\s*(?:parameter|invoke|calls)\b', plain_text))):
+                protocol_hint = ('请使用当前提供的原生工具或tf-*继续未完成操作；'
+                                 if self._openai_provider_tools() else
+                                 '当前使用tf-*文本协议：文件操作用tf-write/tf-edit，Python代码用tf-python，shell用tf-bash；')
+                parser_error_message = ('供应商返回了未执行的 DSML 工具调用。'
+                                        + protocol_hint + '已成功的tf写入按账本保留，不要重放。')
+                self.events.emit('provider_protocol_error', kind='deepseek_tool_markup')
+                abort_reason = AbortReason.TOOL_FAILED
+                turn_usage.abort_reason = abort_reason
+            elif (not assistant_text.strip() and not commands_this_turn and self._final_response_effects is None
                     and (self.config.require_final_response or is_deepseek(self.config.provider))):
                 self.events.emit('provider_protocol_error', kind='empty_assistant_response')
                 if not self.config.require_final_response:
@@ -1448,15 +1475,6 @@ class AgentLoop:
                                             '请根据已有结果继续未完成工作，使用当前提供的工具协议。')
                     abort_reason = AbortReason.TOOL_FAILED
                     turn_usage.abort_reason = abort_reason
-            elif is_deepseek(self.config.provider) and re.search(r'(?m)^\s*</?｜+DSML｜+\s*(?:parameter|invoke|calls)\b', plain_text):
-                protocol_hint = ('请使用当前提供的原生工具或tf-*继续未完成操作；'
-                                 if self._openai_provider_tools() else
-                                 '当前使用tf-*文本协议：文件操作用tf-write/tf-edit，Python代码用tf-python，shell用tf-bash；')
-                parser_error_message = ('供应商把原生工具调用的DSML控制标记返回成了正文，该调用没有执行。'
-                                        + protocol_hint + '已成功的tf写入按账本保留，不要重放。')
-                self.events.emit('provider_protocol_error', kind='deepseek_tool_markup')
-                abort_reason = AbortReason.TOOL_FAILED
-                turn_usage.abort_reason = abort_reason
             elif re.search(r'(?m)^[ \t]*</tf-(?:' + '|'.join(TOOLS) + r')>', plain_text):
                 parser_error_message = ('响应中出现了没有对应开标签的tf-*结束标签，该残片没有执行。'
                                         '请根据已有回执继续实际未完成的修改或检查，使用完整tf-*命令；'
@@ -1765,7 +1783,7 @@ class AgentLoop:
                 self.messages.append(message)
                 return message
 
-    async def _events_until_failure(self, response, queue, content_blocks=None):
+    async def _events_until_failure(self, response, queue, content_blocks=None, dsml=None):
         """Race socket reads against execution failure, including stalled SSE."""
         stream = (self._process_stream(response) if content_blocks is None else
                   self._process_stream(response, content_blocks=content_blocks))
@@ -1783,7 +1801,11 @@ class AgentLoop:
                 except StopAsyncIteration:
                     return
                 pending = None
-                yield event
+                if dsml is None:
+                    yield event
+                else:
+                    for normalized in dsml.feed(event):
+                        yield normalized
         finally:
             for task in (pending, failed):
                 if task and not task.done():

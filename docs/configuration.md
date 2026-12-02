@@ -6,6 +6,8 @@ CLI、桌面和 `create_agent` 默认要求正文交付。模型可在同一响�
 
 ## 直接修改配置
 
+如果启用了 HTTP 代理，ThinkFlow 使用 HTTPX 的代理与证书环境设置。HTTPX 0.28.1 在 `NO_PROXY` 含 `[::1]` 时可能在启动阶段报告 `InvalidURL: Invalid port`。将该主机条目写成裸 IPv6 地址，如 `NO_PROXY=localhost,::1,fd8b::1`。这里改的是排除列表中的地址，URL 中的 IPv6 地址仍保留方括号。
+
 以下命令只操作配置，不启动模型或查询模型列表：
 
 ```bash
