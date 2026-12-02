@@ -575,3 +575,57 @@ class CodexRound7RegressionTests(unittest.TestCase):
                 '</｜DSML｜ invoke> </｜DSML｜ calls>')
         self.assertEqual(p.feed(text), [])
         self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors))
+
+
+class CodexRound8RegressionTests(unittest.TestCase):
+    """Codex 第八轮 review（针对 4a07edc）4 条 P2 的回归用例。
+
+    DS 两次尝试均未产出可用改动（首轮计划阶段格式错误中断；
+    第二轮 edit 冲突、写坏代码后中断），本轮 4 条修复与本测试类
+    由人工按任务书实现。
+    """
+
+    def test_extra_tool_parameter_only_id_auto_allocates(self):
+        p = StreamingParser(allow_legacy_tags=False, extra_tools={"project_lookup"})
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="project_lookup"> '
+                '<｜DSML｜ parameter name="id" string="true">proj-7</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].id, "800001")
+        self.assertEqual(json.loads(cmds[0].content).get("id"), "proj-7")
+        self.assertEqual(p.errors, [])
+
+    def test_extra_tool_payload_drops_envelope_id(self):
+        p = StreamingParser(allow_legacy_tags=False, extra_tools={"project_lookup"})
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="project_lookup" id="5"> '
+                '<｜DSML｜ parameter name="q" string="true">x</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].id, "5")
+        self.assertEqual(json.loads(cmds[0].content), {"q": "x"})
+
+    def test_extra_tool_match_preserved(self):
+        p = StreamingParser(allow_legacy_tags=False, extra_tools={"project_lookup"})
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="project_lookup"> '
+                '<｜DSML｜ parameter name="match" string="true">exact</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(json.loads(cmds[0].content).get("match"), "exact")
+        self.assertEqual(p.errors, [])
+
+    def test_mixed_grammars_in_one_calls_block(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> '
+                '<｜DSML｜ invoke name="read" path="/tmp/a.txt"> '
+                '<｜DSML｜ parameter name="offset" string="true">1</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> '
+                '<｜DSML｜ invoke name="write" path="/tmp/b.txt" content="hi">'
+                '</｜DSML｜ parameter> '
+                '</｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual([c.tool for c in cmds], ["read", "write"])
+        self.assertEqual(cmds[1].content, "hi")
+        self.assertFalse(any(e.kind == "dsml_invalid" for e in p.errors))

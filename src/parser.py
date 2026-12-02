@@ -626,12 +626,21 @@ class StreamingParser:
     def _parse_dsml_block(self, block: str) -> list[Command]:
         errors_at_entry = len(self.errors)
         commands: list[Command] = []
-        matches = list(_DSML_INVOKE_RE.finditer(block))
-        if not matches:
-            # 属性式变体的正文里不能含 parameter 子元素；含了说明这是标准
-            # 形式尚未闭合的片段（流式分片中途），不能提前摘走。
-            matches = [m for m in _DSML_INVOKE_ATTR_RE.finditer(block)
+        # 两种 DSML 语法按出现位置合并：第 8 轮之前只取其一，同一个
+        # calls 块里标准 invoke 与属性式 bare invoke 混用时后者会被丢弃。
+        # 属性式正则可能截到标准 invoke 的前缀（止于首个 </parameter>），
+        # 其正文含 DSML 标记，用老条件排除；起始相同优先标准形式。
+        candidates = [(m.start(), 0, m) for m in _DSML_INVOKE_RE.finditer(block)]
+        candidates += [(m.start(), 1, m) for m in _DSML_INVOKE_ATTR_RE.finditer(block)
                        if DSML_MARK not in m.group("body")]
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        matches: list = []
+        last_end = -1
+        for start, _kind, match in candidates:
+            if start < last_end:
+                continue
+            matches.append(match)
+            last_end = match.end()
         if not matches and ("<｜DSML｜" in block and "invoke" in block):
             self.errors.append(ParseError(
                 message="DSML calls 块中未解析出任何可执行的 invoke",
@@ -678,7 +687,8 @@ class StreamingParser:
                     kind="dsml_invalid", raw=block[:200]))
                 break
             cmd = self._build_dsml_command(tool, params, block, typed,
-                                           envelope_id=envelope_id)
+                                           envelope_id=envelope_id,
+                                           param_names={m.group("name") for m in param_matches})
             if cmd is not None:
                 commands.append(cmd)
             if len(self.errors) > errors_before:
@@ -719,15 +729,20 @@ class StreamingParser:
 
     def _build_dsml_command(self, tool: str, params: dict, raw: str,
                             typed: Optional[dict] = None,
-                            envelope_id: Optional[str] = None) -> Optional[Command]:
+                            envelope_id: Optional[str] = None,
+                            param_names: "frozenset | set | None" = None) -> Optional[Command]:
         if tool not in TOOLS and tool not in self._extra_tools:
             self.errors.append(ParseError(
                 message=f"DSML 调用了未知工具: {tool}", kind="dsml_invalid", raw=raw[:200]))
             return None
         # 回执 id 优先取 invoke 标签属性上的信封 id；参数元素里的
         # id 可能是工具 schema 自带参数（注册表/自定义工具），不能
-        # 一律按回执 id 消费或校验。无信封 id 时沿用参数 id。
-        raw_id = envelope_id if envelope_id is not None else params.get("id")
+        # 一律按回执 id 消费或校验。无信封 id 时：内置工具沿用参数 id，
+        # 注册表工具则自动分配回执 id、参数 id 留在负载里（第 8 轮）。
+        if envelope_id is None and tool in self._extra_tools:
+            raw_id = None
+        else:
+            raw_id = envelope_id if envelope_id is not None else params.get("id")
         if raw_id is not None and raw_id.strip():
             cmd_id = raw_id.strip()
             if not cmd_id.isascii() or not cmd_id.isdecimal() or len(cmd_id) > 32:
@@ -744,7 +759,10 @@ class StreamingParser:
             self.errors.append(ParseError(
                 message=f"id={cmd_id} 重复", kind="duplicate_id", raw=raw[:100]))
             return None
-        if "match" in params and (tool != "edit" or params["match"] != "file"):
+        # match="file" 只约束内置 edit 协议；注册表工具的 match 是其
+        # schema 自带参数（如 match="exact"），不得被全局守卫拦截（第 8 轮）。
+        if (tool not in self._extra_tools and "match" in params
+                and (tool != "edit" or params["match"] != "file")):
             self.errors.append(ParseError(
                 message='match 仅支持 tf-edit 的 match="file"',
                 kind="invalid_match", raw=raw[:100]))
@@ -802,8 +820,14 @@ class StreamingParser:
         elif tool in JSON_TOOLS or tool in self._extra_tools:
             # DSML 信封的 id 属性只标识调用，不进入工具参数。内置 JSON 工具的
             # schema 不接受多余键（update_plan 的 validate_plan 会拒绝），维持
-            # 剔除；注册表/自定义工具可能自带 id 参数，需原样保留以忠实执行。
-            envelope_keys = ("id", "need_result") if tool in JSON_TOOLS else ("need_result",)
+            # 剔除；注册表/自定义工具可能自带 id 参数，需原样保留以忠实执行，
+            # 只剔除来自信封而非参数元素的 id（第 8 轮）。
+            if tool in JSON_TOOLS:
+                envelope_keys = ("id", "need_result")
+            elif envelope_id is not None and "id" not in (param_names or ()):
+                envelope_keys = ("id", "need_result")
+            else:
+                envelope_keys = ("need_result",)
             payload = {k: (typed or {}).get(k, v) for k, v in params.items()
                        if k not in envelope_keys}
             command.content = json.dumps(payload, ensure_ascii=False)
