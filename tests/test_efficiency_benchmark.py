@@ -221,7 +221,7 @@ class EfficiencyBenchmarkTests(unittest.TestCase):
         for source in (ROOT, baseline):
             with self.subTest(source=str(source)), tempfile.TemporaryDirectory() as directory:
                 destination = Path(directory)
-                env = {**os.environ, 'BENCH_SOURCE': str(source), 'BENCH_URL': 'http://127.0.0.1:1/v1',
+                env = {**os.environ, 'BENCH_SOURCE': str(source), 'BENCH_URL': 'https://api.deepseek.com/v1',
                        'BENCH_API_KEY': 'local-only', 'BENCH_RECORD': str(destination / 'harness.json'),
                        'THINKFLOW_HOME': str(destination / 'thinkflow'), 'PYTHONDONTWRITEBYTECODE': '1'}
                 result = subprocess.run([sys.executable, '-B', str(ROOT / 'bench/efficiency_20261011/thinkflow_worker.py'), '--preflight'],

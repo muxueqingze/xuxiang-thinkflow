@@ -79,7 +79,7 @@ async def probe(config):
     path = config.get('api_path') or (suffix if urlsplit(base).path.endswith('/v1') else '/v1' + suffix)
     body = {'model': model, 'max_tokens': 64, 'stream': False,
             'messages': [{'role': 'user', 'content': 'Reply with OK only.'}]}
-    if not anthropic and (urlsplit(base).hostname == 'api.deepseek.com' or model.startswith('deepseek-')):
+    if not anthropic and urlsplit(base).hostname == 'api.deepseek.com':
         body['thinking'] = {'type': 'disabled'}
     started = time.monotonic()
     payload = await _request(config, 'POST', path, body)

@@ -27,7 +27,7 @@ function syncRuntimeFields() {
 }
 function updateThinkingSettings() {
   const form = $('settings-form'), anthropic = form.elements.provider.value === 'anthropic';
-  const deepseek = form.elements.model.value.startsWith('deepseek-') || /^https?:\/\/api\.deepseek\.com(?:[/:]|$)/i.test(form.elements.base_url.value);
+  const deepseek = form.elements.model.value.toLowerCase().includes('deepseek') || /^https?:\/\/api\.deepseek\.com(?:[/:]|$)/i.test(form.elements.base_url.value);
   $('thinking-settings-fields').hidden = anthropic; $('thinking-budget-field').hidden = !anthropic;
   $('thinking-mode-label').textContent = deepseek ? '思考模式' : '推理方式';
   form.elements.thinking_mode.options[0].textContent = deepseek ? '关闭' : '跟随模型默认';
