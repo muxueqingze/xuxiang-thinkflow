@@ -272,6 +272,8 @@ match LABELS:
         tail = (first, rest)
 counts = {label: len(label) for label in LABELS}
 matrix = [[char.upper() for char in label] for label in LABELS]
+# A name iterable is not statically non-empty, so pre-bind the walrus target.
+last = ""
 kept = [(last := label) for label in LABELS]
 result = (Inventory(), format_labels(), counts, last, key, message, text, tail, matrix)
 '''
@@ -624,6 +626,14 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         self.assertEqual(self.undefined(
             "try:\n    1 / 0\nexcept ZeroDivisionError as error:\n    print(error)\n"), [])
 
+    async def test_except_handler_type_resolves_before_target_binding(self):
+        # The type expression resolves before the as-target binds, so a shared
+        # undefined name is still reported.
+        self.assertEqual(self.undefined(
+            "try:\n    pass\nexcept missing as missing:\n    pass\n"), ["missing"])
+        self.assertEqual(self.undefined(
+            "try:\n    pass\nexcept ValueError as err:\n    print(err)\n"), [])
+
     async def test_for_loop_target_is_unbound_when_iteration_may_not_happen(self):
         self.assertEqual(self.undefined(
             "for item in []:\n    pass\nprint(item)\n"), ["item"])
@@ -752,6 +762,18 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
             "item = 99\nvalues = [item for item in [item]]\n"), [])
         self.assertEqual(self.undefined(
             "item = 99\nvalues = {item for _ in [1] for item in item}\n"), ["item"])
+
+    async def test_comprehension_walrus_binding_survives_only_when_element_runs(self):
+        # A walrus target escapes only when every generator runs at least once
+        # and no filter can drop the element.
+        self.assertEqual(self.undefined(
+            "[(saved := 1) for _ in []]\nprint(saved)\n"), ["saved"])
+        self.assertEqual(self.undefined(
+            "[(saved := 1) for _ in [1]]\nprint(saved)\n"), [])
+        self.assertEqual(self.undefined(
+            "[(saved := 1) for _ in [1] if False]\nprint(saved)\n"), ["saved"])
+        self.assertEqual(self.undefined(
+            "[(saved := 1) for _ in [1] for _ in []]\nprint(saved)\n"), ["saved"])
 
     async def test_literal_conditional_expression_skips_dead_branch(self):
         self.assertEqual(self.undefined("value = 1 if True else missing\n"), [])

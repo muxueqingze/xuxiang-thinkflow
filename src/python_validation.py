@@ -387,9 +387,14 @@ class _ModuleNames(ast.NodeVisitor):
         self.visit(node.name)
 
     def visit_ExceptHandler(self, node):
+        # CPython resolves the exception type before binding the target, so an
+        # undefined type name is reported even when the target shares its name.
+        if node.type is not None:
+            self.visit(node.type)
         if node.name:
             self.bound.add(node.name)
-        self.generic_visit(node)
+        for statement in node.body:
+            self.visit(statement)
         if node.name and not (
                 self._keep_handler_receiver_targets and node.name in _RECEIVER_NAMES):
             self.bound.discard(node.name)
@@ -410,7 +415,7 @@ class _ModuleNames(ast.NodeVisitor):
         self.visit(node.generators[0].iter)
         in_class = self.in_class_body
         outer_names = self.local_names
-        saved_bound = self.bound
+        saved_bound = set(self.bound)
         target_names = {
             name.id for generator in node.generators for name in ast.walk(generator.target)
             if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)}
@@ -420,7 +425,9 @@ class _ModuleNames(ast.NodeVisitor):
         else:
             removed = target_names & self.bound
         self.bound -= target_names
+        inner_bound = set(self.bound)
         self.local_names = set(outer_names)
+        survived = set()
         try:
             for index, generator in enumerate(node.generators):
                 if index:
@@ -437,10 +444,15 @@ class _ModuleNames(ast.NodeVisitor):
                 self.visit(node.value)
             else:
                 self.visit(node.elt)
+            # Walrus targets bound inside the comprehension live in the
+            # enclosing scope, so they survive only when the element is reached.
+            if _comprehension_reaches_element(node):
+                survived = self.bound - inner_bound - target_names
         finally:
             self.bound = saved_bound
             if not in_class:
                 self.bound |= removed
+                self.bound |= survived
             self.local_names = outer_names
 
     visit_SetComp = visit_DictComp = visit_ListComp
@@ -526,6 +538,14 @@ def _statically_non_empty(value):
         # A None key marks a ** unpacking, which may contribute nothing.
         return bool(value.keys) and all(key is not None for key in value.keys)
     return False
+
+
+def _comprehension_reaches_element(node):
+    # The element runs only when every generator iterates at least once and no
+    # filter can drop it; otherwise bindings made there stay local.
+    return all(
+        _statically_non_empty(generator.iter) and not generator.ifs
+        for generator in node.generators)
 
 
 def _receiver_names(method):
