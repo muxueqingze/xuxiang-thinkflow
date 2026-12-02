@@ -525,3 +525,53 @@ class CodexRound6RegressionTests(unittest.TestCase):
                     '</｜DSML｜ invoke> </｜DSML｜ calls>')
             self.assertEqual(p.feed(text), [], bad)
             self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors), bad)
+
+
+class CodexRound7RegressionTests(unittest.TestCase):
+    """Codex 第七轮 review（针对 1ef1829）3 条 P2 的回归用例。
+
+    第 1、2 条由 DeepSeek（经 ThinkFlow）完成并经审核保留；
+    第 3 条与本测试类由人工补完。
+    """
+
+    def test_extra_tool_payload_keeps_schema_id(self):
+        p = StreamingParser(allow_legacy_tags=False, extra_tools={"project_lookup"})
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="project_lookup" id="5"> '
+                '<｜DSML｜ parameter name="id" string="true">proj-7</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="q" string="true">x</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].id, "5")
+        payload = json.loads(cmds[0].content)
+        self.assertEqual(payload.get("id"), "proj-7")
+        self.assertEqual(payload.get("q"), "x")
+
+    def test_builtin_json_tool_payload_still_drops_id(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="update_plan"> '
+                '<｜DSML｜ parameter name="id" string="true">77</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="explanation" string="true">计划</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        cmds = p.feed(text)
+        self.assertEqual(len(cmds), 1)
+        self.assertNotIn("id", json.loads(cmds[0].content))
+
+    def test_deeply_nested_typed_json_rejected_without_crash(self):
+        nested = "[" * 200 + "]" * 200
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="update_plan"> '
+                '<｜DSML｜ parameter name="explanation" string="true">计划</｜DSML｜ parameter> '
+                f'<｜DSML｜ parameter name="steps" string="false">{nested}</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        self.assertEqual(p.feed(text), [])
+        self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors))
+
+    def test_extra_tools_cleared(self):
+        p = StreamingParser(allow_legacy_tags=False, extra_tools={"read_skill"})
+        p.set_extra_tools(set())
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="read_skill"> '
+                '<｜DSML｜ parameter name="name" string="true">thinkflow</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        self.assertEqual(p.feed(text), [])
+        self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors))

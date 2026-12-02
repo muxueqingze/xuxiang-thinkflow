@@ -144,13 +144,15 @@ def _reject_json_constant(value: str):
     raise ValueError(f"非标准 JSON 常量: {value}")
 
 
-def _all_finite(value) -> bool:
+def _all_finite(value, depth: int = 0) -> bool:
+    if depth > 100:
+        return False
     if isinstance(value, float):
         return value == value and value not in (float("inf"), float("-inf"))
     if isinstance(value, dict):
-        return all(_all_finite(v) for v in value.values())
+        return all(_all_finite(v, depth + 1) for v in value.values())
     if isinstance(value, (list, tuple)):
-        return all(_all_finite(v) for v in value)
+        return all(_all_finite(v, depth + 1) for v in value)
     return True
 
 
@@ -642,6 +644,7 @@ class StreamingParser:
                 tool = tool[3:]
             params = {m.group(1): m.group("value")
                       for m in _DSML_ATTR_RE.finditer(match.group("attrs") or "")}
+            envelope_id = params.get("id")
             typed: dict = {}
             param_matches = list(_DSML_PARAM_RE.finditer(match.group("body")))
             invalid_param = False
@@ -654,7 +657,7 @@ class StreamingParser:
                         if not _all_finite(decoded):
                             raise ValueError("non-finite number")
                         typed[m.group("name")] = decoded
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, RecursionError):
                         self.errors.append(ParseError(
                             message=f"DSML 参数 {m.group('name')} 声明 string=\"false\" 但正文不是合法 JSON",
                             kind="dsml_invalid", raw=m.group("value")[:200]))
@@ -674,7 +677,8 @@ class StreamingParser:
                     message="DSML invoke 缺少 name 属性，无法确定工具",
                     kind="dsml_invalid", raw=block[:200]))
                 break
-            cmd = self._build_dsml_command(tool, params, block, typed)
+            cmd = self._build_dsml_command(tool, params, block, typed,
+                                           envelope_id=envelope_id)
             if cmd is not None:
                 commands.append(cmd)
             if len(self.errors) > errors_before:
@@ -714,12 +718,16 @@ class StreamingParser:
                 return candidate
 
     def _build_dsml_command(self, tool: str, params: dict, raw: str,
-                            typed: Optional[dict] = None) -> Optional[Command]:
+                            typed: Optional[dict] = None,
+                            envelope_id: Optional[str] = None) -> Optional[Command]:
         if tool not in TOOLS and tool not in self._extra_tools:
             self.errors.append(ParseError(
                 message=f"DSML 调用了未知工具: {tool}", kind="dsml_invalid", raw=raw[:200]))
             return None
-        raw_id = params.get("id")
+        # 回执 id 优先取 invoke 标签属性上的信封 id；参数元素里的
+        # id 可能是工具 schema 自带参数（注册表/自定义工具），不能
+        # 一律按回执 id 消费或校验。无信封 id 时沿用参数 id。
+        raw_id = envelope_id if envelope_id is not None else params.get("id")
         if raw_id is not None and raw_id.strip():
             cmd_id = raw_id.strip()
             if not cmd_id.isascii() or not cmd_id.isdecimal() or len(cmd_id) > 32:
@@ -792,8 +800,12 @@ class StreamingParser:
             if params.get("match") == "file":
                 command.match = "file"
         elif tool in JSON_TOOLS or tool in self._extra_tools:
+            # DSML 信封的 id 属性只标识调用，不进入工具参数。内置 JSON 工具的
+            # schema 不接受多余键（update_plan 的 validate_plan 会拒绝），维持
+            # 剔除；注册表/自定义工具可能自带 id 参数，需原样保留以忠实执行。
+            envelope_keys = ("id", "need_result") if tool in JSON_TOOLS else ("need_result",)
             payload = {k: (typed or {}).get(k, v) for k, v in params.items()
-                       if k not in ("id", "need_result")}
+                       if k not in envelope_keys}
             command.content = json.dumps(payload, ensure_ascii=False)
         elif tool == "recall":
             command.ref = params.get("ref")

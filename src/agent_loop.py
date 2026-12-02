@@ -943,9 +943,20 @@ class AgentLoop:
             return "/chat/completions"
         return "/v1/chat/completions"
 
+    def _sync_dsml_extra_tools(self, names) -> frozenset:
+        """把本次启用的原生工具名同步给 DSML 文本路径，所有返回路径共用。"""
+        extra = frozenset(names) - frozenset(TOOLS)
+        self._extra_text_tools = extra
+        for parser in (getattr(self, "parser", None), getattr(self, "text_parser", None)):
+            if parser is not None:
+                parser.set_extra_tools(extra)
+        return extra
+
     def _enabled_native_tool_names(self) -> set[str]:
         p = self.config.provider
         if not p.enable_native_tools:
+            # 禁用原生工具也必须刷新，否则切换 profile 后解析器仍接受上一档的工具名。
+            self._sync_dsml_extra_tools(())
             return set()
 
         allow = {name for name in p.native_tools if name}
@@ -953,11 +964,7 @@ class AgentLoop:
         registered = {schema["name"] for schema in self.tool_registry.schemas()}
         if allow:
             names = (allow - deny) & registered
-            extra = frozenset(names) - frozenset(TOOLS)
-            self._extra_text_tools = extra
-            for parser in (getattr(self, "parser", None), getattr(self, "text_parser", None)):
-                if parser is not None:
-                    parser.set_extra_tools(extra)
+            self._sync_dsml_extra_tools(names)
             return names
         names = set(CORE_NATIVE_TOOLS)
         names.update(self.additional_native_tools)
@@ -967,11 +974,7 @@ class AgentLoop:
         names -= deny
         # DSML 可接受工具集跟随实际启用集刷新：load_tools 追加的
         # 工具在下一轮即可用 DSML 形式返回，不再被解析器误拒。
-        extra = frozenset(names) - frozenset(TOOLS)
-        self._extra_text_tools = extra
-        for parser in (getattr(self, "parser", None), getattr(self, "text_parser", None)):
-            if parser is not None:
-                parser.set_extra_tools(extra)
+        self._sync_dsml_extra_tools(names)
         return names
 
     def _openai_provider_tools(self) -> list[dict]:
