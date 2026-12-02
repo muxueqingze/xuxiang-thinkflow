@@ -571,6 +571,79 @@ result = (Inventory(), format_labels(), counts, last, key, message, text, tail, 
         self.assertEqual(self.undefined(
             "token = 1\nclass C:\n    copied = token\n"), [])
 
+    async def test_generic_class_type_params_are_available_to_bases_and_body(self):
+        self.assertEqual(self.undefined("class Box[T]:\n    item = T\n"), [])
+        self.assertEqual(self.undefined("class C[T](list[T]):\n    pass\n"), [])
+        self.assertEqual(self.undefined("class C[T](Missing):\n    pass\n"), ["Missing"])
+        self.assertEqual(self.undefined(
+            "class Outer[T]:\n    class Inner:\n        item = T\n"), [])
+        self.assertEqual(self.undefined(
+            "class Outer:\n    class Inner[T]:\n        item = T\n"), [])
+        self.assertEqual(self.undefined(
+            "class Outer:\n    token = 1\n    class Inner:\n        copied = token\n"), ["token"])
+        self.assertEqual(self.undefined("class C[T: Missing]:\n    pass\n"), [])
+
+    async def test_except_handler_target_is_unbound_after_the_handler(self):
+        source = "try:\n    1 / 0\nexcept ZeroDivisionError as error:\n    pass\nprint(error)\n"
+        self.assertEqual(self.undefined(source), ["error"])
+        self.assertEqual(self.undefined("error = 1\n" + source), ["error"])
+        self.assertEqual(self.undefined(
+            "try:\n    1 / 0\nexcept ZeroDivisionError as error:\n    print(error)\n"), [])
+
+    async def test_for_loop_target_is_unbound_when_iteration_may_not_happen(self):
+        self.assertEqual(self.undefined(
+            "for item in []:\n    pass\nprint(item)\n"), ["item"])
+        self.assertEqual(self.undefined(
+            "item = 1\nfor item in []:\n    pass\nprint(item)\n"), [])
+        self.assertEqual(self.undefined(
+            "for item in [1]:\n    pass\nprint(item)\n"), [])
+        self.assertEqual(self.undefined(
+            "for item in items:\n    pass\nprint(item)\n"), ["items", "item"])
+        self.assertEqual(self.undefined(
+            "items = [1]\nfor item in items:\n    print(item)\n"), [])
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX shebang stub")
+    async def test_name_check_uses_target_interpreter_builtins(self):
+        interpreter = self.root / "stub_python_314"
+        interpreter.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if len(sys.argv) > 2 and sys.argv[1] == '-c':\n"
+            "    code = sys.argv[2]\n"
+            "    if 'version_info' in code:\n"
+            "        print(3)\n"
+            "        print(14)\n"
+            "        sys.exit(0)\n"
+            "    if 'builtins' in code:\n"
+            "        import builtins, json\n"
+            "        print(json.dumps(sorted(set(vars(builtins)) | {'PythonFinalizationError'})))\n"
+            "        sys.exit(0)\n"
+            "    exec(code)\n"
+            "    sys.exit(0)\n"
+            "source = sys.stdin.buffer.read()\n"
+            "compile(source, sys.argv[1], 'exec', dont_inherit=True)\n"
+        )
+        interpreter.chmod(0o755)
+        with patch.dict(os.environ, {"THINKFLOW_PYTHON": str(interpreter)}):
+            allowed = await self.command(
+                "write", "target_builtin.py", content="print(PythonFinalizationError)\n")
+            missing = await self.command(
+                "write", "target_missing.py", content="print(TotallyMissingName)\n")
+        self.assertTrue(allowed.success, allowed.error)
+        self.assertFalse(missing.success)
+        self.assertTrue(missing.python_syntax_error)
+        self.assertIn("NameError: name 'TotallyMissingName' is not defined", missing.error)
+
+    async def test_name_check_target_builtins_follow_explicit_version(self):
+        source = "print(PythonFinalizationError)\n"
+        with patch.dict(os.environ, {"THINKFLOW_PYTHON": ""}):
+            newer = [node.id for node in undefined_python_names(
+                source.encode(), "case.py", python_version=(3, 14))]
+            current = [node.id for node in undefined_python_names(
+                source.encode(), "case.py", python_version=(3, 12))]
+        self.assertEqual(newer, [])
+        self.assertEqual(current, ["PythonFinalizationError"])
+
     async def test_generator_expression_defers_walrus_binding(self):
         self.assertEqual(self.undefined(
             "gen = (saved := 1 for _ in [1])\nprint(saved)\n"), ["saved"])

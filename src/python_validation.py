@@ -2,6 +2,7 @@
 
 import ast
 import builtins
+import json
 import os
 import subprocess
 import sys
@@ -16,6 +17,8 @@ _RECEIVER_NAMES = {"self", "cls"}
 
 
 class _ModuleNames(ast.NodeVisitor):
+    _keep_handler_receiver_targets = False
+
     def __init__(self, bound=(), *, check_class_bodies=False, eager_annotations=True,
                  gettext_aliases=(), install_names=(), factory_names=(),
                  translation_objects=()):
@@ -73,15 +76,20 @@ class _ModuleNames(ast.NodeVisitor):
         in_class = self.in_class_body
         for expr in node.decorator_list:
             self.visit(expr)
-        if not node.type_params:
+        tp_names = {param.name for param in node.type_params}
+        added = tp_names - self.bound
+        self.bound |= added
+        try:
             for expr in (*node.bases, *node.keywords):
                 self.visit(expr)
+        finally:
+            self.bound -= added
         if self.check_class_bodies:
             entering_bound = self.bound
             base = self.class_outer_bounds[-1] if in_class else entering_bound
             self.in_class_body = True
-            self.bound = set(base) | {"__module__", "__qualname__"}
-            self.class_outer_bounds.append(base)
+            self.bound = set(base) | {"__module__", "__qualname__"} | tp_names
+            self.class_outer_bounds.append(base | tp_names)
             try:
                 for statement in node.body:
                     self.visit(statement)
@@ -118,10 +126,15 @@ class _ModuleNames(ast.NodeVisitor):
             self.visit(value)
 
     def visit_For(self, node):
+        target_names = {name.id for name in ast.walk(node.target)
+                        if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)}
         self.visit(node.iter)
+        pre_bound = target_names & self.bound
         self.visit(node.target)
         for statement in (*node.body, *node.orelse):
             self.visit(statement)
+        if not _statically_non_empty(node.iter):
+            self.bound -= target_names - pre_bound
 
     visit_AsyncFor = visit_For
 
@@ -191,6 +204,9 @@ class _ModuleNames(ast.NodeVisitor):
         if node.name:
             self.bound.add(node.name)
         self.generic_visit(node)
+        if node.name and not (
+                self._keep_handler_receiver_targets and node.name in _RECEIVER_NAMES):
+            self.bound.discard(node.name)
 
     def visit_MatchAs(self, node):
         if node.name:
@@ -237,6 +253,9 @@ class _ModuleNames(ast.NodeVisitor):
 
 
 class _BodyNames(_ModuleNames):
+    # Receiver analysis treats any binding site, including a handler target, as possible.
+    _keep_handler_receiver_targets = True
+
     def __init__(self, args=None, *, eager_annotations=True, gettext_aliases=(),
                  install_names=(), factory_names=(), translation_objects=()):
         super().__init__(
@@ -288,6 +307,17 @@ def _first_unbound_loads(loads, bound):
         if node.id not in seen:
             yield node
             seen.add(node.id)
+
+
+def _statically_non_empty(value):
+    if isinstance(value, ast.Constant):
+        return isinstance(value.value, (str, bytes)) and len(value.value) > 0
+    if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+        return bool(value.elts)
+    if isinstance(value, ast.Dict):
+        # A None key marks a ** unpacking, which may contribute nothing.
+        return bool(value.keys) and all(key is not None for key in value.keys)
+    return False
 
 
 def _receiver_names(method):
@@ -424,9 +454,16 @@ def _gettext_facts(tree):
     return gettext_aliases, install_names, factory_names, translation_objects
 
 
-def _target_python_version():
+def _target_interpreter():
     interpreter = os.environ.get("THINKFLOW_PYTHON")
     if interpreter and os.path.isfile(interpreter):
+        return interpreter
+    return None
+
+
+def _target_python_version():
+    interpreter = _target_interpreter()
+    if interpreter:
         try:
             result = subprocess.run(
                 [interpreter, "-c",
@@ -440,8 +477,25 @@ def _target_python_version():
     return sys.version_info[:2]
 
 
+def _target_builtin_names():
+    interpreter = _target_interpreter()
+    if interpreter is None:
+        return None
+    try:
+        result = subprocess.run(
+            [interpreter, "-c",
+             "import builtins, json; print(json.dumps(sorted(vars(builtins))))"],
+            capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            return set(json.loads(result.stdout))
+    except Exception:
+        pass
+    return None
+
+
 def undefined_python_names(source: bytes, filename: str, *, python_version=None) -> list[ast.Name]:
     tree = ast.parse(source, filename)
+    explicit_version = python_version
     if python_version is None:
         python_version = _target_python_version()
     skip_module = False
@@ -469,8 +523,16 @@ def undefined_python_names(source: bytes, filename: str, *, python_version=None)
     if facts is None:
         return []
     gettext_aliases, install_names, factory_names, translation_objects = facts
+    builtin_names = _target_builtin_names()
+    if builtin_names is None:
+        configured = os.environ.get("THINKFLOW_PYTHON")
+        if configured and python_version != sys.version_info[:2]:
+            return []
+        if explicit_version is not None and explicit_version != sys.version_info[:2] and not configured:
+            return []
+        builtin_names = set(vars(builtins))
     names = _ModuleNames(
-        set(vars(builtins)) | _MODULE_NAMES, check_class_bodies=True,
+        builtin_names | _MODULE_NAMES, check_class_bodies=True,
         eager_annotations=eager,
         gettext_aliases=gettext_aliases, install_names=install_names,
         factory_names=factory_names, translation_objects=translation_objects)
