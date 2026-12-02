@@ -416,3 +416,52 @@ class CodexRound4RegressionTests(unittest.TestCase):
                 '</｜DSML｜ invoke> </｜DSML｜ calls>')
         self.assertEqual(p.feed(text), [])
         self.assertTrue(any(e.kind == "missing_ref" for e in p.errors))
+
+
+class CodexRound5RegressionTests(unittest.TestCase):
+    """Codex 第五轮 review（针对 4fdf05e）3 条意见的回归用例。
+
+    本轮主体修复由 DeepSeek（经 ThinkFlow）完成；审核中发现其
+    continue 会跳过批次停批检查、且测试类写坏，分别在此修正
+    并补齐本测试类。
+    """
+
+    def test_bare_invoke_close_split_char_by_char(self):
+        from src.text_filter import SafeTextStreamFilter
+        f = SafeTextStreamFilter(allow_legacy_tags=False)
+        sample = ('前 <｜DSML｜ invoke name="bash"> <｜DSML｜ parameter name="cmd" '
+                  'string="true">ls</｜DSML｜ parameter> </｜DSML｜ invoke> 后')
+        out = ""
+        for i in range(len(sample)):
+            out += f.feed(sample[i:i + 1])
+        out += f.flush()
+        self.assertNotIn("DSML", out)
+        self.assertIn("前", out)
+        self.assertIn("后", out)
+        self.assertIn("bash", f.command_ends)
+
+    def test_dsml_recall_empty_query_rejected(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="recall"> '
+                '<｜DSML｜ parameter name="ref" string="true">receipt:1</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="query" string="true"></｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        self.assertEqual(p.feed(text), [])
+        self.assertTrue(any(e.kind == "invalid_query" for e in p.errors))
+        p2 = StreamingParser(allow_legacy_tags=False)
+        ok = ('<｜DSML｜ calls> <｜DSML｜ invoke name="recall"> '
+              '<｜DSML｜ parameter name="ref" string="true">receipt:1</｜DSML｜ parameter> '
+              '</｜DSML｜ invoke> </｜DSML｜ calls>')
+        self.assertEqual(len(p2.feed(ok)), 1)
+
+    def test_dsml_typed_param_invalid_json_rejected(self):
+        p = StreamingParser(allow_legacy_tags=False)
+        text = ('<｜DSML｜ calls> <｜DSML｜ invoke name="update_plan"> '
+                '<｜DSML｜ parameter name="explanation" string="true">计划</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="steps" string="false">not-json</｜DSML｜ parameter> '
+                '</｜DSML｜ invoke> '
+                '<｜DSML｜ invoke name="bash"> <｜DSML｜ parameter name="id" string="true">9</｜DSML｜ parameter> '
+                '<｜DSML｜ parameter name="cmd" string="true">ls</｜DSML｜ parameter> </｜DSML｜ invoke> '
+                '</｜DSML｜ calls>')
+        self.assertEqual(p.feed(text), [])
+        self.assertTrue(any(e.kind == "dsml_invalid" for e in p.errors))

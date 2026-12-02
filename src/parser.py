@@ -630,13 +630,23 @@ class StreamingParser:
                       for m in _DSML_ATTR_RE.finditer(match.group("attrs") or "")}
             typed: dict = {}
             param_matches = list(_DSML_PARAM_RE.finditer(match.group("body")))
+            invalid_param = False
             for m in param_matches:
                 params[m.group("name")] = m.group("value")
                 if m.group("strflag") == "false":
                     try:
                         typed[m.group("name")] = json.loads(m.group("value"))
                     except (ValueError, TypeError):
-                        pass
+                        self.errors.append(ParseError(
+                            message=f"DSML 参数 {m.group('name')} 声明 string=\"false\" 但正文不是合法 JSON",
+                            kind="dsml_invalid", raw=m.group("value")[:200]))
+                        invalid_param = True
+                        break
+            if invalid_param:
+                # 参数解码失败：不构建这条 invoke，并停下本批后续
+                # 提取（与下方首错停批同一语义，不能用 continue
+                # 跳过检查、让下一条越过错误被构建）。
+                break
             if not param_matches:
                 # 属性式变体把参数直接写在 invoke 标签的 > 之后、正文位置。
                 params.update({m.group(1): m.group("value")
@@ -715,6 +725,11 @@ class StreamingParser:
                 self.errors.append(ParseError(
                     message=f"<recall id={cmd_id}> 缺少 ref 属性",
                     kind="missing_ref", raw=raw[:100]))
+                return None
+            if params.get("query") == "":
+                self.errors.append(ParseError(
+                    message=f"<recall id={cmd_id}> query 不能为空",
+                    kind="invalid_query", raw=raw[:100]))
                 return None
         path = params.get("path")
         dest = params.get("dest") or params.get("destination")

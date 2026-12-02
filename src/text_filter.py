@@ -11,7 +11,7 @@ _DSML_CLOSE_RES = {
     "calls": re.compile(r"</｜DSML｜\s*calls\s*>"),
     "invoke": re.compile(r"</｜DSML｜\s*invoke\s*>"),
 }
-_DSML_TAIL_KEEP = len("</｜DSML｜ calls>") - 1
+_DSML_TAIL_KEEP = len("</｜DSML｜ invoke>") - 1
 
 
 class _MarkdownCommandStream:
