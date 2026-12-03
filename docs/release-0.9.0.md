@@ -49,4 +49,4 @@ npm 包提供 `thinkflow` 和 `xuxiang` 两个 CLI 命令，不安装 Electron�
 - [前一轮执行与消息改动](reviews/pro-implementation-20261111.md)
 - [桌面安装、数据位置和构建](desktop.md)
 
-本轮发布验证使用隔离目录和本地 SSE 服务；既有用户桌面实例与登录保持。完整长任务与 Pi 的新对照另按[效率接力](efficiency-handoff.md)推进。
+本轮发布验证使用隔离目录和本地 SSE 服务；既有用户桌面实例与登录保持。完整长任务与 Pi 的新对照另按[效率接力](archive/handoffs/efficiency-handoff.md)推进。

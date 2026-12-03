@@ -22,7 +22,7 @@ repair_routes-thinkflow-r2因父进程GBK stdout不能编码U+FFFD而被run.py�
 
 - 已补齐原P2诊断缺口：12种固定错误类别、thinking/text通道及feed/flush阶段；7个运行时分支发出parser_error。只有flush确认的位置带parser_buffer范围，默认0及无法确认的位置不记录。
 - 监视器对parser_error单独白名单投影，只保留上述元数据及原有数值序号/轮次/计数；不保存message、raw、提示词、模型正文、命令、路径或秘密。既有恢复反馈、工具执行、成功回执与length续写保持。
-- 原项目离线验收：19项parser、82项core、208项unittest（原199+新增9）和13项桌面Node测试全过。新增合成测试覆盖双通道feed/flush、MESSAGE_STOP尾段、length清理、恶意字段不落盘及运行时到监视器链路；实际文件与已测副本字节一致。结果见[校验记录](evidence/parser-diagnostics-20261002/results.json)，复验python tests/run_all.py与npm --prefix desktop test。
+- 原项目离线验收：19项parser、82项core、208项unittest（原199+新增9）和13项桌面Node测试全过。新增合成测试覆盖双通道feed/flush、MESSAGE_STOP尾段、length清理、恶意字段不落盘及运行时到监视器链路；实际文件与已测副本字节一致。结果见[校验记录](../../evidence/parser-diagnostics-20261002/results.json)，复验python tests/run_all.py与npm --prefix desktop test。
 - 仅源码本地保存；未调用模型API、重跑付费基准、改写旧实验数据、重打桌面包或推送/发布。本项增加诊断能力，不证明原成本案例的具体根因或性能提升。
 
 ## 判断与下一步
@@ -33,6 +33,6 @@ repair_routes-thinkflow-r2因父进程GBK stdout不能编码U+FFFD而被run.py�
 
 ## 2026-11-07旧跨项目审查归位
 
-10/25的TF-01（可选delivery授权/取消）、TF-02（失败验收被纯文本完成覆盖）、TF-03（同帧后续解析错误吞掉合法命令）仍为未关闭项；原报告及完整8个小文件归[20261025-pending](reviews/20261025-pending/report.md)。本次只保全待办和复现输入，不恢复暂停研发、不执行探针、不声明修复。复现时显式使用项目temp下的新隔离目录，不能写回已列入本轮退役work。
+10/25的TF-01（可选delivery授权/取消）、TF-02（失败验收被纯文本完成覆盖）、TF-03（同帧后续解析错误吞掉合法命令）仍为未关闭项；原报告及完整8个小文件归[20261025-pending](../../reviews/20261025-pending/report.md)。本次只保全待办和复现输入，不恢复暂停研发、不执行探针、不声明修复。复现时显式使用项目temp下的新隔离目录，不能写回已列入本轮退役work。
 
-2026-11-09已按主人要求恢复效率开发，TF-03修复并定向复核；TF-01/TF-02保持原待办。最新源码、Go/Pi对照和所有探索见[本轮报告](efficiency-results-20261109.md)，当前状态统一见[效率接力](efficiency-handoff.md)。
+2026-11-09已按主人要求恢复效率开发，TF-03修复并定向复核；TF-01/TF-02保持原待办。最新源码、Go/Pi对照和所有探索见[本轮报告](../../efficiency-results-20261109.md)，当前状态统一见[效率接力](efficiency-handoff.md)。

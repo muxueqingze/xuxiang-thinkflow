@@ -179,6 +179,6 @@ await agent.run("生成只含一行 ready 的 release.txt，使用 LF 换行。"
 
 2026-11-11固定核对Pi提交`682c7b93`：借鉴[设置分层](https://github.com/earendil-works/pi/blob/682c7b93ce3e0a52b579c2b65b4c06bb392e7180/packages/coding-agent/src/core/settings-manager.ts#L65)与[显式SDK装配](https://github.com/earendil-works/pi/blob/682c7b93ce3e0a52b579c2b65b4c06bb392e7180/packages/coding-agent/src/core/sdk.ts#L48)。Pi的资源集合及扩展热重载另有生命周期规则，本轮复用ThinkFlow现有工具入口。
 
-完整本地parser/core及291项unittest通过，桌面15项测试通过；实际Electron验证编辑、错误保留、保存、重启及恢复默认。独立验收复核配置层级、运行中/空闲配置切换、实际请求预算和完整工具批次，并修复预算压缩后的账本起点偏移。[独立报告](reviews/configuration-20261111.md)。另从独立临时wheel实际导入公开SDK、注册并执行自定义工具、运行包内配置CLI，均通过；wheel与构建副本当轮清理，[包验证记录](evidence/configuration-package-20261111.json)。本轮未调用付费模型，不更新历史Pi对照比例；完整长任务策略对照沿[接力](efficiency-handoff.md)继续。
+完整本地parser/core及291项unittest通过，桌面15项测试通过；实际Electron验证编辑、错误保留、保存、重启及恢复默认。独立验收复核配置层级、运行中/空闲配置切换、实际请求预算和完整工具批次，并修复预算压缩后的账本起点偏移。[独立报告](reviews/configuration-20261111.md)。另从独立临时wheel实际导入公开SDK、注册并执行自定义工具、运行包内配置CLI，均通过；wheel与构建副本当轮清理，[包验证记录](evidence/configuration-package-20261111.json)。本轮未调用付费模型，不更新历史Pi对照比例；完整长任务策略对照沿[接力](archive/handoffs/efficiency-handoff.md)继续。
 
 随后按 Pro 报告接通持久化、工具真实分发、跨协议投影和准确请求计量，验证见[本轮记录](reviews/pro-implementation-20261111.md)。

@@ -1,4 +1,4 @@
-> ThinkFlow 0.10.3 verifies each changed package, reports when a task needs user input, and preserves inline tool examples in streaming output. See the [release notes](docs/release-0.10.3.md).
+> ThinkFlow 0.11.0 adds opt-in local tools and skills across CLI, Desktop, and the Python SDK. It also improves DeepSeek gateway tool calls and Anthropic session replay. See the [release notes](docs/release-0.11.0.md).
 
 # Xuxiang ThinkFlow
 
@@ -6,7 +6,7 @@ Language: [中文](README.md) | [English](README.en.md)
 
 [![CI](https://github.com/muxueqingze/xuxiang-thinkflow/actions/workflows/ci.yml/badge.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.10.3-blue.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/releases)
+[![Version](https://img.shields.io/badge/version-0.11.0-blue.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/releases)
 
 > Predictable tool calls do not have to interrupt model reasoning.
 
@@ -20,7 +20,7 @@ In the 2026-11-10 Go DS Flash comparison (three tasks, two repetitions), both ha
 
 The 2026-11-10 source defaults to the streaming protocol. Independent reads and checks are declared together and returned in one feedback batch. `tf-python` runs multiline code through stdin, using the existing execution and cancellation path. `--native-tools` or the desktop setting enables native compatibility and extensions; explicit configuration is preserved. See the [current comparison](docs/efficiency-results-20261110.md) and [diagnosis](docs/efficiency-direction-20261109.md).
 
-In a November 19, 2026 comparison on `main`, ThinkFlow and Pi 1.0.1 passed all 49 stage checks across two three-release maintenance tasks. With the same DS Flash model, ThinkFlow used 23 requests and 199,166 tokens. Pi used 42 requests and 493,422 tokens. ThinkFlow used 49.3% fewer total tokens on the freight project and 70.1% fewer on the plugin resolver. [Stage results, costs and failed trials](docs/research/long-workflows-20261119.md)
+In a November 19, 2026 comparison on `main`, ThinkFlow and Pi 1.0.1 passed all 49 stage checks across two three-release maintenance tasks. With the same DS Flash model, ThinkFlow used 23 requests and 199,166 tokens. Pi used 42 requests and 493,422 tokens. ThinkFlow used 49.3% fewer total tokens on the freight project and 70.1% fewer on the plugin resolver. [Stage results, costs and failed trials](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/research/long-workflows-20261119.md)
 
 ## Core Idea
 
@@ -56,15 +56,15 @@ Tool output is also retained with its session. Long process output keeps a bound
 
 Current source also exposes layered user/project configuration, setting origins, `thinkflow config show|get|set|unset|path`, and invocation-only `--set` overrides. Desktop settings include an advanced runtime editor. Public `create_agent` and `load_configuration` APIs share the core without importing the CLI. Optional input and recent-history token budgets use the prepared request and local compaction. See [configuration and embedding](docs/configuration.md).
 
-The 2026-11-11 review follow-up unifies exact read projection across text and both native protocols, converts history at send time when switching providers, and retains other independent reads after one fails. CLI/SDK sessions persist execution receipts during a run; configured commands retain full output, frozen attachment input is available through `request:N:input`, and usage separates actual HTTP attempts from logical turns. A fixed trace sends 5,710 fewer JSON characters in one request with the same request count. See [implementation and validation](docs/reviews/pro-implementation-20261111.md). These updates are included in the 0.9 series.
+The 2026-11-11 review follow-up unifies exact read projection across text and both native protocols, converts history at send time when switching providers, and retains other independent reads after one fails. CLI/SDK sessions persist execution receipts during a run; configured commands retain full output, frozen attachment input is available through `request:N:input`, and usage separates actual HTTP attempts from logical turns. A fixed trace sends 5,710 fewer JSON characters in one request with the same request count. See [implementation and validation](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/reviews/pro-implementation-20261111.md). These updates are included in the 0.9 series.
 
 ## Installation
 
-`main` is the active development and release branch. See [unreleased changes](docs/unreleased.md), [contributing](CONTRIBUTING.en.md), [repository management](docs/repository-management.md), or [report a vulnerability privately](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new).
+`main` is the active development and release branch. See [unreleased changes](docs/unreleased.md), [contributing](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/CONTRIBUTING.en.md), [repository management](docs/repository-management.md), or [report a vulnerability privately](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new).
 
-Windows desktop: download the [installer](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.10.3/ThinkFlow-0.10.3-Windows-x64-Setup.exe), install for your user and open ThinkFlow from the Start menu. It includes Electron/Python and needs no administrator access, Node.js or Python installation. The [portable ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.10.3/ThinkFlow-0.10.3-Windows-x64.zip) runs after extracting the complete folder.
+Windows desktop: download the [installer](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.0/ThinkFlow-0.11.0-Windows-x64-Setup.exe), install for your user and open ThinkFlow from the Start menu. It includes Electron/Python and needs no administrator access, Node.js or Python installation. The [portable ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.0/ThinkFlow-0.11.0-Windows-x64.zip) runs after extracting the complete folder.
 
-**0.10.3** is now the default npm version. npm installs the CLI only:
+**0.11.0** is now the default npm version. npm installs the CLI only:
 
 ```bash
 npm install -g xuxiang-agent
@@ -72,7 +72,7 @@ thinkflow --help
 xuxiang --help
 ```
 
-For an exact version, use `npm install -g xuxiang-agent@0.10.3`. Both `latest` and `next` point to 0.10.3; no channel suffix is required for the default install. See the [release notes](docs/release-0.10.3.md) for installation, upgrades and included changes.
+For an exact version, use `npm install -g xuxiang-agent@0.11.0`. Both `latest` and `next` point to 0.11.0; no channel suffix is required for the default install. See the [release notes](docs/release-0.11.0.md) for installation, upgrades and included changes.
 
 CLI requirements:
 
@@ -213,11 +213,11 @@ The concise engineering default is retained. An [optional guidance example](docs
 
 See the [2026-11-10 streaming/batch comparison](docs/efficiency-results-20261110.md) for the measured streaming implementation. The [2026-11-09 native-mode results](docs/efficiency-results-20261109.md) and the older six-task report below remain separate historical comparisons.
 
-The 2026-09-29 [production configuration benchmark](bench/harness_benchmark_20260929/reports-production/README.md) omits client output budgets and disables automatic history compaction and experiment run/request/continuation limits. ThinkFlow (91e4911), Pi 0.87.1 and OpenCode 1.18.33 used official DeepSeek Flash high on the same six tasks twice. Each completed 12/12 valid samples. Total tokens were 3,845,627, 1,397,532 and 1,732,556; mean times were 105.38, 54.62 and 59.90 seconds. **That earlier ThinkFlow version had no overall efficiency advantage on those six tasks.** Claude Code was not used.
+The 2026-09-29 [production configuration benchmark](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/bench/harness_benchmark_20260929/reports-production/README.md) omits client output budgets and disables automatic history compaction and experiment run/request/continuation limits. ThinkFlow (91e4911), Pi 0.87.1 and OpenCode 1.18.33 used official DeepSeek Flash high on the same six tasks twice. Each completed 12/12 valid samples. Total tokens were 3,845,627, 1,397,532 and 1,732,556; mean times were 105.38, 54.62 and 59.90 seconds. **That earlier ThinkFlow version had no overall efficiency advantage on those six tasks.** Claude Code was not used.
 
 One of the original 36 attempts was interrupted by a Windows observer logging error. Its record and 47,031 tokens remain preserved; one separate recovery used identical frozen conditions. All 37 actual attempts consumed 397 requests and 7,022,746 tokens. This is not a claim that all first attempts completed normally. Every request omitted output budget fields, 17 responses exceeded the previous 8K setting, and no length stops occurred. Saved test execution evidence was reviewed for all valid samples; it does not prove sufficient coverage.
 
-ThinkFlow retained 25 file operations overlapping their streams. Protocol recovery, repeated test revisions and low-value probes still added substantial input retransmission costs; see the [case audit](docs/reviews/production-cost-cases.md). The [previous restricted rerun](bench/harness_benchmark_20260929/reports-rerun/README.md), [original round](bench/harness_benchmark_20260929/reports/summary.md) and [historical audit](docs/benchmark-history-diagnosis.md) remain unchanged. This suite is not a regression test of the old frontend/novel workloads. The existing 0.8 portable binary has not been rebuilt with these later source patches.
+ThinkFlow retained 25 file operations overlapping their streams. Protocol recovery, repeated test revisions and low-value probes still added substantial input retransmission costs; see the [case audit](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/reviews/production-cost-cases.md). The [previous restricted rerun](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/bench/harness_benchmark_20260929/reports-rerun/README.md), [original round](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/bench/harness_benchmark_20260929/reports/summary.md) and [historical audit](docs/benchmark-history-diagnosis.md) remain unchanged. This suite is not a regression test of the old frontend/novel workloads. The existing 0.8 portable binary has not been rebuilt with these later source patches.
 
 Historical benchmark materials remain available; their results must not be mixed with the new suite:
 
@@ -283,6 +283,6 @@ Use [GitHub Issues](https://github.com/muxueqingze/xuxiang-thinkflow/issues) for
 
 ## Current desktop source
 
-The development source supports opt-in local plugin directories across CLI, Desktop and the Python SDK. A package can provide command tools and skills. The default plugin list is empty. [Plugin manifest and working example](docs/plugins.md)
+ThinkFlow 0.11.0 supports opt-in local plugin directories across CLI, Desktop and the Python SDK. A package can provide command tools and skills. The default plugin list is empty. [Plugin manifest and working example](docs/plugins.md)
 
-The desktop now exposes model, permission, and reasoning controls beside the composer, with context details on demand, full-screen searchable settings, real tool and skill catalogs, inline Git patches, multiple file tabs, and workspace-scoped PowerShell terminals. Panels resize without losing state. The default CLI and full-screen TUI share verbatim input queues and await cancellation and snapshot saving on exit. Reasoning controls map to DeepSeek effort, explicit OpenAI-compatible effort, or Anthropic token budgets. [Desktop guide](docs/desktop.md) · [Reference study](docs/research/zcode-interaction-20261111.md) · [Current interaction milestone](docs/interaction-handoff.md). Published npm and older portable builds are separate from these source changes.
+The desktop now exposes model, permission, and reasoning controls beside the composer, with context details on demand, full-screen searchable settings, real tool and skill catalogs, inline Git patches, multiple file tabs, and workspace-scoped PowerShell terminals. Panels resize without losing state. The default CLI and full-screen TUI share verbatim input queues and await cancellation and snapshot saving on exit. Reasoning controls map to DeepSeek effort, explicit OpenAI-compatible effort, or Anthropic token budgets. [Desktop guide](docs/desktop.md) · [Reference study](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/research/zcode-interaction-20261111.md) · [Interaction milestone archive](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/archive/handoffs/interaction-handoff.md). The CLI is distributed on npm. The Windows installer and portable ZIP are available from GitHub Releases.

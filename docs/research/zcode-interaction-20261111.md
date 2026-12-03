@@ -1,6 +1,6 @@
 # ZCode 桌面交互参考
 
-2026-11-11 从官方源码核对 v3.18.0，固定提交 [b95ebaffeab6](https://github.com/zai-org/ZCode/commit/b95ebaffeab641907b38652f45c1502bd762972d)。时序和状态来自源码。下文按研究阶段保留当时的差距；最终落地状态见[交互接力](../interaction-handoff.md)。
+2026-11-11 从官方源码核对 v3.18.0，固定提交 [b95ebaffeab6](https://github.com/zai-org/ZCode/commit/b95ebaffeab641907b38652f45c1502bd762972d)。时序和状态来自源码。下文按研究阶段保留当时的差距；最终落地状态见[交互接力](../archive/handoffs/interaction-handoff.md)。
 
 已完成的对应改动：全屏设置与字段搜索、实际工具/技能目录、请求协议对应的思考控件、输入区轻菜单与原位授权、Git 多文件行内展开、新旧行号、多文件标签及独立阅读位置、持续终端与面板尺寸/动效。独立检查及失败项复核见[验收记录](../reviews/interaction-qa-20261111.md)。
 

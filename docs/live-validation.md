@@ -30,4 +30,4 @@
 
 `python -B scripts/live_deepseek_eval.py --run`为有限headless场景；`node desktop/tests/electron-live.cjs --live [--packaged]`运行真实桌面，普通测试与CI不会调用它们。凭据从当前进程环境或本机当前用户DPAPI位置读取，不写入源码、报告或命令行参数。公开证据只选择统计与截图，不复制私有profile、模型消息快照或设置文件。
 
-最终独立包结果与离线验证见[v0.8接力](v0.8-handoff.md)和`docs/evidence/v0.8-desktop/`。长时负载、多操作系统、完整成本对照及未签名包的商用分发仍是独立工作；本轮按用户要求不安排Pro终审。
+最终独立包结果与离线验证见[v0.8接力](archive/handoffs/v0.8-handoff.md)和`docs/evidence/v0.8-desktop/`。长时负载、多操作系统、完整成本对照及未签名包的商用分发仍是独立工作；本轮按用户要求不安排Pro终审。

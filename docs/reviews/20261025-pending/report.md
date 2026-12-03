@@ -44,7 +44,7 @@
 ## 不计新增缺陷的观察与已知问题
 
 - 原生工具设置的行为已经实测：即使 schema 只公布 read、隐藏 write、或完全关闭原生注册，供应商返回 native write 仍会执行。见 `probes-v2.json` 前三组。**本报告不把它算成确定权限漏洞：** CLI [src/cli.py:1709](<D:/the things of mine/项目库/agent/thinkflow/src/cli.py:1709>) 明确将这些参数定义为“不注册 / 只暴露 / 隐藏”，不是 SecurityPolicy 授权开关；原有 read-only/bash/批准策略仍独立生效。若以后要将这些设置提升为执行白名单，须先确认契约，不能借审查擅改。
-- [docs/efficiency-handoff-20261011.md](<D:/the things of mine/项目库/agent/thinkflow/docs/efficiency-handoff-20261011.md>) 已列明 3 个未修复问题：长 write 的 8K 预裁剪导致去重不生效、恢复快照中未反馈 verify 输出经 4K 注入截断、failed tf-bash 反馈截断/重复 stderr。本轮确认了代码路径，未重复运行完整旧复现，也未将其计为新增发现。
+- [docs/efficiency-handoff-20261011.md](../../archive/handoffs/efficiency-handoff-20261011.md) 已列明 3 个未修复问题：长 write 的 8K 预裁剪导致去重不生效、恢复快照中未反馈 verify 输出经 4K 注入截断、failed tf-bash 反馈截断/重复 stderr。本轮确认了代码路径，未重复运行完整旧复现，也未将其计为新增发现。
 - SHA 检查与 os.replace 之间的跨进程竞争窗口、有限去重窗口、Windows 后台进程管道残留不是本轮新发现；设计文档已有边界声明。未将已声明边界包装成新增 bug。
 
 ## 现场、验证与适用范围
