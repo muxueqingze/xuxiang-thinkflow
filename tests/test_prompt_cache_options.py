@@ -222,6 +222,8 @@ class DerivedPromptCacheKeyTests(unittest.TestCase):
     def test_official_endpoint_derives_a_stable_key(self):
         first = self.options()
         self.assertEqual(first, self.options())
+        self.assertEqual(first, self.options(base_url='https://API.OPENAI.COM/v1'))
+        self.assertEqual(first, self.options(base_url='https://api.openai.com/v1/'))
         self.assertTrue(first['prompt_cache_key'].startswith('thinkflow-'))
         self.assertNotEqual(first, self.options(model='other-model'))
 
@@ -232,6 +234,8 @@ class DerivedPromptCacheKeyTests(unittest.TestCase):
     def test_third_party_endpoint_gets_nothing(self):
         self.assertEqual(self.options(base_url='https://relay.example/v1'), {})
         self.assertEqual(self.options(base_url='https://offline.invalid'), {})
+        self.assertEqual(self.options(base_url='https://api.openai.com.evil.example/v1'), {})
+        self.assertEqual(self.options(base_url='https://myopenai.azure.com/v1'), {})
 
     def test_explicit_key_wins_and_explicit_clear_stays_off(self):
         self.assertEqual(self.options(prompt_cache_key='mine'), {'prompt_cache_key': 'mine'})

@@ -59,8 +59,15 @@ def _is_official_openai_endpoint(base_url: str) -> bool:
 def _derived_prompt_cache_key(config) -> str:
     """Stable per-endpoint-and-model routing key, derived when the user has
     not configured one. Stable across sessions so repeated runs keep landing
-    on the same cache shard for the same conversation prefix."""
-    material = f"{(config.base_url or '').rstrip('/')}\n{config.model or ''}"
+    on the same cache shard for the same conversation prefix. The endpoint is
+    normalized the same way host matching is (case, trailing slash), so
+    spelling variants of one endpoint share a key instead of fragmenting."""
+    parts = urlsplit(config.base_url or '')
+    origin = f"{parts.scheme.lower()}://{(parts.hostname or '').lower()}"
+    if parts.port:
+        origin += f":{parts.port}"
+    origin += parts.path.rstrip('/')
+    material = f"{origin}\n{config.model or ''}"
     return 'thinkflow-' + hashlib.sha256(material.encode('utf-8')).hexdigest()[:24]
 
 
