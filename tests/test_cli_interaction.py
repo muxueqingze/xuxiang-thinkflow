@@ -299,16 +299,20 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
     async def test_thinking_choices_reach_provider_requests(self):
         cases = [
             (ProviderConfig(
-                base_url="http://fixture.test", model="deepseek-flash", profile_name="gateway",
+                base_url="https://api.deepseek.com", model="deepseek-flash",
+            ), [
+                ("/thinking low", {"thinking": {"type": "enabled"}, "reasoning_effort": "low"}, "low"),
+                ("/thinking high", {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}, "high"),
+                ("/thinking max", {"thinking": {"type": "enabled"}, "reasoning_effort": "max"}, "max"),
+                ("/thinking off", {"thinking": {"type": "disabled"}}, "关闭"),
+                ("/thinking high", {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}, "high"),
+            ]),
+            (ProviderConfig(
+                base_url="https://api.tokenlab.amd.com/v1", model="DeepSeek-V4.1-Flash", profile_name="gateway",
                 provider_profiles=[ProviderProfileConfig(name="gateway")],
             ), [
-                ("/thinking low", {"reasoning_effort": "low"}, "low"),
-                ("/thinking high", {"reasoning_effort": "high"}, "high"),
                 ("/thinking max", {"reasoning_effort": "max"}, "max"),
-                ("/thinking off", {"reasoning_effort": "none"}, "关闭"),
-                ("/thinking high", {"reasoning_effort": "high"}, "high"),
                 ("/model compatible-model", {}, "模型默认"),
-                ("/thinking xhigh", {"reasoning_effort": "xhigh"}, "xhigh"),
                 ("/thinking none", {"reasoning_effort": "none"}, "none"),
                 ("/thinking default", {}, "模型默认"),
             ]),

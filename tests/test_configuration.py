@@ -195,6 +195,15 @@ class ThinkingKindTests(unittest.TestCase):
         self.assertEqual(options["reasoning_effort"], "high")
         self.assertIn("thinking", options)
 
+    def test_persisted_enabled_none_matches_off_in_status_and_request(self):
+        for endpoint, options in [('api.deepseek.com', {'thinking': {'type': 'disabled'}}),
+                                  ('gateway.test', {'reasoning_effort': 'none'})]:
+            with self.subTest(endpoint=endpoint):
+                config = ProviderConfig(base_url='https://' + endpoint, model='DeepSeek-V4.1-Flash',
+                                        thinking_mode='enabled', reasoning_effort='none')
+                self.assertEqual(thinking_setting(config), 'off')
+                self.assertEqual(openai_thinking_options(config), options)
+
 
 if __name__ == '__main__':
     unittest.main()

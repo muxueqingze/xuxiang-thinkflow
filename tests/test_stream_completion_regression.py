@@ -25,6 +25,8 @@ DSML_READS = ('<｜DSML｜ calls> '
               '<｜DSML｜ invoke name="read"> <｜DSML｜ parameter name="path" string="true">a.py</｜DSML｜ parameter> </｜DSML｜ invoke> '
               '<｜DSML｜ invoke name="read"> <｜DSML｜ parameter name="path" string="true">b.py</｜DSML｜ parameter> </｜DSML｜ invoke> '
               '</｜DSML｜ calls>')
+DSML_SPACED_PWD = ('<｜DSML｜\t calls ><｜ DSML ｜  invoke   name = "pwd" >'
+                   '</｜DSML｜  invoke ></｜ DSML ｜  calls >')
 
 
 class Stream(httpx.AsyncByteStream):
@@ -78,7 +80,7 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tool.closed and answer.closed)
 
     async def test_dsml_batch_uses_native_receipts_and_literal_parameter_values(self):
-        contents = '  Example: <tf-read id="12" path="unused"/> & <\\/tf-card>\n'
+        contents = '  Example: <tf-read id="12" path="unused"/> & <\\/tf-card> </｜DSML｜  parameter >\n'
         source = ('  \n<｜DSML｜ calls><｜DSML｜ invoke name="write">'
                   '<｜DSML｜ parameter name="path" string="true">result.txt</｜DSML｜ parameter>'
                   f'<｜DSML｜ parameter name="content" string="true">{contents}</｜DSML｜ parameter>'
@@ -92,7 +94,7 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
         agent.config.provider.model = 'deepseek-flash'
         agent.config.provider.native_tools = ['write', 'read']
         await agent.run('Write the protocol example then read it back.')
-        self.assertEqual((Path(agent.config.cwd) / 'result.txt').read_text(), contents)
+        self.assertEqual((Path(agent.config.cwd) / 'result.txt').read_bytes(), contents.encode())
         self.assertEqual([(r.tool, r.status, r.flow) for r in agent.context.records],
                          [('write', 'success', 'blocking'), ('read', 'success', 'blocking'), ('read', 'success', 'blocking')])
         messages = requests[-1]['messages']
@@ -103,6 +105,38 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
                           for c in m.get('tool_calls', []) if c['function']['name'] == 'read'], [1, 1])
         self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'), 'Done.')
 
+    async def test_dsml_spaced_tags_preserve_argument_bytes_and_native_receipt(self):
+        contents = '  示例 <tf-read id="99" path="example"/>\t </｜DSML｜ parameter>\r\n'
+        source = ('<｜DSML｜\t calls ><｜ DSML ｜  invoke   name = "write" >'
+                  '<｜DSML｜  parameter \tname = "path"  string = "true" >result  file.txt</｜DSML｜  parameter >'
+                  f'<｜DSML｜  parameter \tname = "content"  string = "true" >{contents}</｜DSML｜  parameter >'
+                  '</｜DSML｜  invoke ></｜ DSML ｜  calls >')
+        agent, requests, events = self.scripted(
+            Stream(*(choice({'content': char}) for char in source), '[DONE]'),
+            Stream(choice({'content': 'Done.'}, 'stop')))
+        agent.config.provider.model = 'DeepSeek-V4.1-Flash'
+        agent.config.provider.native_tools = ['write']
+        await agent.run('Write the example exactly.')
+        self.assertEqual(Path(agent.config.cwd, 'result  file.txt').read_bytes(), contents.encode())
+        self.assertEqual([(r.tool, r.status) for r in agent.context.records], [('write', 'success')])
+        messages = requests[1]['messages']
+        call, = [c for m in messages for c in m.get('tool_calls', [])]
+        self.assertEqual(json.loads(call['function']['arguments'])['content'], contents)
+        self.assertEqual([m['tool_call_id'] for m in messages if m['role'] == 'tool'], [call['id']])
+        self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'), 'Done.')
+
+    async def test_dsml_spaced_reasoning_batch_reports_unexecuted_tools(self):
+        agent, requests, events = self.scripted(
+            Stream(choice({'reasoning_content': DSML_SPACED_PWD, 'content': 'Done.'}, 'stop')),
+            Stream(choice({'content': 'Corrected.'}, 'stop')))
+        agent.config.provider.model = 'deepseek-flash'
+        agent.config.provider.native_tools = ['pwd']
+        await agent.run('Show the working directory.')
+        self.assertEqual(agent.context.records, [])
+        self.assertIn('DSML', requests[1]['messages'][-1]['content'])
+        self.assertEqual([e['kind'] for e in events if e['type'] == 'provider_protocol_error'],
+                         ['deepseek_tool_markup'])
+
     async def test_dsml_rejects_the_whole_invalid_or_undeclared_batch(self):
         literal = '<tf-read id="99" path="embedded-example"/>'
         first, _, second = DSML_READS.rpartition('name="read"')
@@ -111,6 +145,8 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
             (DSML_READS.replace('b.py</｜DSML｜ parameter>', 'b.py</｜DSML｜ invoke>'), True),
             (DSML_READS.replace('string="true">b.py', 'string="false">not-json'), True),
             (DSML_READS.replace('b.py', literal), False),
+            (DSML_SPACED_PWD, True),
+            (DSML_SPACED_PWD, False),
         ):
             with self.subTest(wire=wire, enabled=enable):
                 agent, requests, events = self.scripted(
@@ -144,10 +180,11 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dsml_indented_markdown_preserves_literal_payload_and_history(self):
         example = DSML_READS.replace('a.py', '<tf-read id="12" path="example"/>')
-        for indent in ('    ', '\t', ' \t', '\t \n    '):
-            with self.subTest(indent=indent):
-                output = indent + example
-                frames = [choice({'content': part}) for part in (indent, example[:2], example[2:])]
+        for indent, batch in (('    ', example), ('\t', example), (' \t', example), ('\t \n    ', example),
+                              ('    ', example.replace('｜ calls>', '｜  calls >'))):
+            with self.subTest(indent=indent, batch=batch):
+                output = indent + batch
+                frames = [choice({'content': part}) for part in (indent, batch[:2], batch[2:])]
                 agent, requests, events = self.scripted(Stream(*frames, '[DONE]'))
                 agent.config.provider.model = 'deepseek-flash'
                 await agent.run('Show me the Markdown example.')
@@ -166,15 +203,25 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
     async def test_dsml_native_precedence_and_ordinary_examples(self):
         text = '<｜DSML｜ calls><｜DSML｜ invoke name="pwd"></｜DSML｜ invoke></｜DSML｜ calls>'
         real = {'tool_calls': [{'index': 0, 'id': 'provider-1', 'function': {'name': 'pwd', 'arguments': '{}'}}]}
-        for frames in ([choice({'content': text}), choice(real, 'tool_calls')],
-                       [choice(real), choice({'content': text}, 'tool_calls')]):
-            agent, _, _ = self.scripted(Stream(*frames), Stream(choice({'content': 'Done.'}, 'stop')))
+        suffix = '\nThe closing tag is </｜ DSML ｜  calls >. <tf-read id="99" path="example"/>  '
+        mixed = {'content': DSML_SPACED_PWD + suffix}
+        broken = DSML_SPACED_PWD.replace('invoke   name', 'invoke broken') + suffix
+        for frames, visible in (([choice(mixed), choice(real, 'tool_calls')], suffix),
+                                ([choice(real), choice(mixed, 'tool_calls')], suffix),
+                                ([choice(real), choice({'content': broken}, 'tool_calls')], broken)):
+            agent, requests, events = self.scripted(Stream(*frames), Stream(choice({'content': 'Done.'}, 'stop')))
             agent.config.provider.model = 'deepseek-flash'
             agent.config.provider.native_tools = ['pwd']
             await agent.run('Show the working directory.')
             self.assertEqual([(r.id, r.tool) for r in agent.context.records], [('provider-1', 'pwd')])
+            self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'), visible + 'Done.')
+            assistant, = [m for m in requests[1]['messages'] if m.get('tool_calls')]
+            self.assertEqual(assistant['content'], visible)
         for model, output in [('fixture', text), ('deepseek-flash', '```xml\n' + text + '\n```'),
-                              ('deepseek-flash', 'The opening marker is <｜DSML｜ calls>.')]:
+                              ('deepseek-flash', 'Examples include ' + DSML_SPACED_PWD),
+                              ('deepseek-flash', 'The opening marker is <｜DSML｜ calls>.'),
+                              ('DeepSeek-V4.1-Flash', '<｜DSML｜ calls> starts the envelope.'),
+                              ('vendor/DeepSeek-V4.1-Flash', 'Wire format:\n<｜DSML｜ calls> starts the envelope.\nDone.')]:
             agent, requests, events = self.scripted(Stream(choice({'content': output}, 'stop')))
             agent.config.provider.model = model
             await agent.run('Explain the wire format.')
