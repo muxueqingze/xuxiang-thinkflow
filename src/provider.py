@@ -234,8 +234,13 @@ def create_provider(config: ProviderConfig):
         raise ValueError(f"未知 format: {config.format}")
 
 
+def _is_deepseek_endpoint(config: ProviderConfig) -> bool:
+    return urlsplit(config.base_url).hostname == 'api.deepseek.com'
+
+
 def is_deepseek(config: ProviderConfig) -> bool:
-    return urlsplit(config.base_url).hostname == 'api.deepseek.com' or config.model.startswith('deepseek-')
+    model = config.model.rsplit('/', 1)[-1].lower()
+    return _is_deepseek_endpoint(config) or model == 'deepseek' or model.startswith('deepseek-')
 
 
 def thinking_kind(config: ProviderConfig) -> str:
@@ -254,8 +259,8 @@ def thinking_setting(config: ProviderConfig) -> str | int:
             return "off"
         if config.thinking_mode != "enabled":
             return config.thinking_mode
-        effort = config.reasoning_effort
-        return DEEPSEEK_EFFORT_ALIASES.get(effort, effort)
+        effort = DEEPSEEK_EFFORT_ALIASES.get(config.reasoning_effort, config.reasoning_effort)
+        return "off" if effort == "none" else effort
     return config.reasoning_effort if config.thinking_mode == "enabled" else "default"
 
 
@@ -286,11 +291,18 @@ def anthropic_thinking_options(config: ProviderConfig) -> dict:
 
 
 def openai_thinking_options(config: ProviderConfig) -> dict:
-    enabled = config.thinking_mode == "enabled"
-    if is_deepseek(config):
-        options = {"thinking": {"type": config.thinking_mode}}
+    mode = config.thinking_mode
+    effort = config.reasoning_effort
+    if mode == "enabled" and is_deepseek(config):
+        effort = DEEPSEEK_EFFORT_ALIASES.get(effort, effort)
+        if effort == "none":
+            mode = "disabled"
+    if _is_deepseek_endpoint(config):
+        options = {"thinking": {"type": mode}}
     else:
         options = {}
-    if enabled:
-        options["reasoning_effort"] = config.reasoning_effort
+    if mode == "enabled":
+        options["reasoning_effort"] = effort
+    elif mode == "disabled" and is_deepseek(config) and not _is_deepseek_endpoint(config):
+        options["reasoning_effort"] = "none"
     return options

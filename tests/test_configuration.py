@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.configuration import (Configuration, load_configuration, merge_settings,
                                read_config, redact_config, write_config)
+from src.provider import (ProviderConfig, openai_thinking_options, thinking_kind,
+                          thinking_setting)
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -143,6 +145,64 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(read_config(self.project / '.thinkflow/config.json'), {'compaction': {'enabled': False}})
         self.assertFalse((self.home / 'sessions').exists())
+
+
+class ThinkingKindTests(unittest.TestCase):
+    def test_gateway_deepseek_is_classified_deepseek_without_official_thinking_param(self):
+        config = ProviderConfig(base_url="https://api.tokenlab.amd.com/v1",
+                                model="DeepSeek-V4.1-Flash", thinking_mode="enabled")
+        self.assertEqual(thinking_kind(config), "deepseek")
+        options = openai_thinking_options(config)
+        self.assertNotIn("thinking", options)
+        self.assertIn("reasoning_effort", options)
+
+    def test_official_deepseek_keeps_official_thinking_param(self):
+        config = ProviderConfig(base_url="https://api.deepseek.com/v1",
+                                model="deepseek-flash", thinking_mode="enabled")
+        self.assertEqual(thinking_kind(config), "deepseek")
+        self.assertIn("thinking", openai_thinking_options(config))
+
+    def test_non_deepseek_gateway_stays_openai(self):
+        config = ProviderConfig(base_url="https://api.tokenlab.amd.com/v1", thinking_mode="enabled")
+        for model in ('gpt-6.2-sol', 'notdeepseekish', 'deepseek-ai/other-model'):
+            config.model = model
+            self.assertEqual(thinking_kind(config), "openai", model)
+        config.model = 'vendor/DeepSeek-V4.1-Flash'
+        self.assertEqual(thinking_kind(config), "deepseek")
+
+    def test_gateway_deepseek_disabled_sends_explicit_none(self):
+        config = ProviderConfig(base_url="https://api.tokenlab.amd.com/v1",
+                                model="DeepSeek-V4.1-Flash", thinking_mode="disabled")
+        self.assertEqual(openai_thinking_options(config), {"reasoning_effort": "none"})
+
+    def test_official_deepseek_disabled_uses_official_thinking_param(self):
+        config = ProviderConfig(base_url="https://api.deepseek.com/v1",
+                                model="deepseek-flash", thinking_mode="disabled")
+        self.assertEqual(openai_thinking_options(config), {"thinking": {"type": "disabled"}})
+
+    def test_gateway_deepseek_maps_persisted_alias_effort(self):
+        config = ProviderConfig(base_url="https://api.tokenlab.amd.com/v1",
+                                model="DeepSeek-V4.1-Flash", thinking_mode="enabled",
+                                reasoning_effort="xhigh")
+        self.assertEqual(openai_thinking_options(config), {"reasoning_effort": "high"})
+        self.assertEqual(thinking_setting(config), "high")
+
+    def test_official_deepseek_maps_persisted_alias_effort(self):
+        config = ProviderConfig(base_url="https://api.deepseek.com/v1",
+                                model="deepseek-flash", thinking_mode="enabled",
+                                reasoning_effort="medium")
+        options = openai_thinking_options(config)
+        self.assertEqual(options["reasoning_effort"], "high")
+        self.assertIn("thinking", options)
+
+    def test_persisted_enabled_none_matches_off_in_status_and_request(self):
+        for endpoint, options in [('api.deepseek.com', {'thinking': {'type': 'disabled'}}),
+                                  ('gateway.test', {'reasoning_effort': 'none'})]:
+            with self.subTest(endpoint=endpoint):
+                config = ProviderConfig(base_url='https://' + endpoint, model='DeepSeek-V4.1-Flash',
+                                        thinking_mode='enabled', reasoning_effort='none')
+                self.assertEqual(thinking_setting(config), 'off')
+                self.assertEqual(openai_thinking_options(config), options)
 
 
 if __name__ == '__main__':

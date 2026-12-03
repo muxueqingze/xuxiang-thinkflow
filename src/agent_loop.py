@@ -31,7 +31,7 @@ from .context import ContextManager, _command_hash
 from .conversation import ConversationContext
 from .output_store import OutputStore
 from .streaming import EventType, StreamEvent
-from .deepseek_dsml import DeepSeekToolFallback
+from .deepseek_dsml import DeepSeekToolFallback, has_unexecuted_markup, is_reasoning_calls_batch
 from .provider import (ProviderConfig, anthropic_thinking_options, is_deepseek,
                        openai_thinking_options, output_budget_options, prompt_cache_options)
 from .prompts import build_protocol_prompt
@@ -1476,7 +1476,7 @@ class AgentLoop:
             pass  # 不在正文打印 usage
 
         # 3. 记录 assistant 输出
-        clean_text = (assistant_text if unparsed_dsml else self.view.strip_command_blocks(assistant_text))
+        clean_text = (assistant_text if dsml and dsml.content.matched else self.view.strip_command_blocks(assistant_text))
         unexecuted_tags = False
         if abort_reason == AbortReason.END_TURN:
             gate = MarkdownFenceCommandGate()
@@ -1488,13 +1488,10 @@ class AgentLoop:
                     and self._CMD_TAG_RE.match(clean_text)):
                 legacy_view = SafeTextStreamFilter(allow_legacy_tags=True)
                 unexecuted_tags = not (legacy_view.feed(clean_text) + legacy_view.flush()).strip()
-            reasoning_batch = (dsml is not None and not commands_this_turn
-                               and assistant_reasoning.rstrip().endswith('</｜DSML｜ calls>')
-                               and re.match(r'(?:[ \t]*\r?\n)* {0,3}<｜DSML｜ calls>\s*<｜DSML｜ invoke\s+name="',
-                                            assistant_reasoning))
+            reasoning_batch = dsml is not None and not commands_this_turn and is_reasoning_calls_batch(assistant_reasoning)
             if (unparsed_dsml or reasoning_batch or
                     (is_deepseek(self.config.provider) and not (dsml and dsml.content_is_example)
-                     and re.search(r'(?m)^ {0,3}</?｜+DSML｜+\s*(?:parameter|invoke|calls)\b', plain_text))):
+                     and has_unexecuted_markup(plain_text))):
                 protocol_hint = ('请使用当前提供的原生工具或tf-*继续未完成操作；'
                                  if self._openai_provider_tools() else
                                  '当前使用tf-*文本协议：文件操作用tf-write/tf-edit，Python代码用tf-python，shell用tf-bash；')

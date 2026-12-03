@@ -7,13 +7,20 @@ from dataclasses import replace
 from .streaming import EventType, StreamEvent
 
 
-CALLS_OPEN = "<｜DSML｜ calls>"
-CALLS_CLOSE = "</｜DSML｜ calls>"
-_INVOKE = re.compile(r'\s*<｜DSML｜ invoke name="([^"<>]+)">')
-_PARAMETER = re.compile(r'\s*<｜DSML｜ parameter name="([^"<>]+)" string="(true|false)">')
-_END_PARAMETER = "</｜DSML｜ parameter>"
-_END_INVOKE = re.compile(r"\s*</｜DSML｜ invoke>")
-_END_CALLS = re.compile(r"\s*</｜DSML｜ calls>\s*\Z")
+_MARKER = r"｜[ \t]*DSML[ \t]*｜[ \t]*"
+_CALLS_OPEN = re.compile("<" + _MARKER + r"calls[ \t]*>")
+_CALLS_CLOSE = re.compile("</" + _MARKER + r"calls[ \t]*>")
+_INVOKE_START = r'\s*<' + _MARKER + r'invoke[ \t]+name[ \t]*=[ \t]*"'
+_INVOKE = re.compile(_INVOKE_START + r'([^"<>]+)"[ \t]*>')
+_PARAMETER = re.compile(
+    r'\s*<(' + _MARKER + r'parameter)[ \t]+name[ \t]*=[ \t]*"([^"<>]+)"'
+    r'[ \t]+string[ \t]*=[ \t]*"(true|false)"([ \t]*>)'
+)
+_END_INVOKE = re.compile(r"\s*</" + _MARKER + r"invoke[ \t]*>")
+_END_CALLS = re.compile(r"\s*" + _CALLS_CLOSE.pattern)
+_REASONING_START = re.compile(r"(?:[ \t]*\r?\n)* {0,3}" + _CALLS_OPEN.pattern + _INVOKE_START)
+_REASONING_END = re.compile(_CALLS_CLOSE.pattern + r"\s*\Z")
+_MARKUP_LINE = re.compile(r"(?m)^ {0,3}</?｜+[ \t]*DSML[ \t]*｜+[ \t]*(?:parameter|invoke|calls)\b([^\r\n]*)")
 
 
 def code_indented(leading_whitespace):
@@ -21,9 +28,33 @@ def code_indented(leading_whitespace):
     return "\t" in indent or len(indent) >= 4
 
 
+def calls_opening(head):
+    """Classify the first token, returning None while a streamed tag is partial."""
+    if _CALLS_OPEN.match(head):
+        return True
+    if not head or (head.startswith("<") and ">" not in head
+                    and "<｜DSML｜calls>".startswith(head.replace(" ", "").replace("\t", ""))):
+        return None
+    return False
+
+
+def is_reasoning_calls_batch(text):
+    return bool(_REASONING_START.match(text) and _REASONING_END.search(text))
+
+
+def has_unexecuted_markup(text):
+    """A control line or a sequence of tags needs recovery; a tag introducing prose does not."""
+    for marker in _MARKUP_LINE.finditer(text):
+        _, end, tail = marker[1].partition(">")
+        rest = tail.lstrip()
+        if not end or not rest or rest.startswith("<") or "</｜" in rest:
+            return True
+    return False
+
+
 def _decode_calls(text, schemas):
-    """Decode all invocations before exposing any call to the native executor."""
-    pos = len(CALLS_OPEN)
+    """Return the complete declared batch and the untouched text after its envelope."""
+    pos = _CALLS_OPEN.match(text).end()
     batch = []
     while invoke := _INVOKE.match(text, pos):
         name = invoke[1]
@@ -32,8 +63,10 @@ def _decode_calls(text, schemas):
         pos = invoke.end()
         args = {}
         while param := _PARAMETER.match(text, pos):
-            key, string = param.groups()
-            end = text.find(_END_PARAMETER, param.end())
+            tag, key, string, tag_end = param.groups()
+            # Use this parameter's delimiter spelling so other spellings stay literal in its value.
+            closing = "</" + tag + tag_end
+            end = text.find(closing, param.end())
             if end < 0 or key in args:
                 return None
             value = text[param.end():end]
@@ -45,7 +78,7 @@ def _decode_calls(text, schemas):
                 if isinstance(value, str):
                     return None
             args[key] = value
-            pos = end + len(_END_PARAMETER)
+            pos = end + len(closing)
         close = _END_INVOKE.match(text, pos)
         if not close or not set(schemas[name].get("required", ())).issubset(args):
             return None
@@ -55,7 +88,8 @@ def _decode_calls(text, schemas):
             return None
         batch.append((name, arguments))
         pos = close.end()
-    return batch if batch and _END_CALLS.match(text, pos) else None
+    close = _END_CALLS.match(text, pos)
+    return (batch, text[close.end():]) if batch and close else None
 
 
 class _Opening:
@@ -72,10 +106,11 @@ class _Opening:
         text = self.pending + piece
         head = text.lstrip()
         self.pending = ""
-        if head.startswith(CALLS_OPEN):
+        opening = calls_opening(head)
+        if opening:
             self.example = code_indented(text[:len(text) - len(head)])
             self.matched = not self.example
-        elif CALLS_OPEN.startswith(head):
+        elif opening is None:
             self.pending = text
             return ""
         else:
@@ -121,20 +156,20 @@ class DeepSeekToolFallback:
                 yield StreamEvent(EventType.TEXT_DELTA, text=self.content.pending)
             if self.content.matched:
                 text = "".join(self.parts)
-                if not self.native:
-                    calls = (_decode_calls(text.lstrip(), self.schemas)
-                             if event.finish_reason in ("stop", "tool_calls") else None)
-                    if calls is None:
-                        yield StreamEvent(EventType.TEXT_DELTA, text=text, literal=True)
-                        yield StreamEvent(EventType.UNPARSED_TOOL_MARKUP)
-                    else:
-                        for index, (name, arguments) in enumerate(calls):
-                            yield StreamEvent(EventType.TOOL_USE_START, tool_index=index, tool_name=name)
-                            yield StreamEvent(EventType.TOOL_USE_DELTA, tool_index=index, tool_input=arguments)
-                else:
-                    _, close, suffix = text.rpartition(CALLS_CLOSE)
-                    if close and suffix.strip():
+                envelope = (_decode_calls(text.lstrip(), self.schemas)
+                            if self.native or event.finish_reason in ("stop", "tool_calls") else None)
+                calls, suffix = envelope if envelope else (None, text)
+                if self.native:
+                    if suffix:
                         yield StreamEvent(EventType.TEXT_DELTA, text=suffix, literal=True)
+                elif calls is None or suffix.strip():
+                    yield StreamEvent(EventType.TEXT_DELTA, text=text, literal=True)
+                    if calls or has_unexecuted_markup(text):
+                        yield StreamEvent(EventType.UNPARSED_TOOL_MARKUP)
+                else:
+                    for index, (name, arguments) in enumerate(calls):
+                        yield StreamEvent(EventType.TOOL_USE_START, tool_index=index, tool_name=name)
+                        yield StreamEvent(EventType.TOOL_USE_DELTA, tool_index=index, tool_input=arguments)
             yield event
         else:
             if event.type in (EventType.TOOL_USE_START, EventType.TOOL_USE_DELTA):
