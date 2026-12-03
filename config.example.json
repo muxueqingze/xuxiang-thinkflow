@@ -5,11 +5,23 @@
     "api_key": "",
     "model": "",
     "active_provider": "",
-    "providers": {},
+    "providers": {
+        "openai": {
+            "provider": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "",
+            "model": "",
+            "thinking_mode": "enabled",
+            "reasoning_effort": "medium"
+        }
+    },
     "system_prompt": "",
     "use_builtin_system_prompt": true,
     "disable_system_prompt": false,
     "thinking_budget": 0,
+    "thinking_mode": "disabled",
+    "reasoning_effort": "high",
+    "prompt_cache_key": null,
     "max_tokens": null,
     "stream_options_include_usage": false,
     "enable_native_tools": false,

@@ -204,3 +204,67 @@ class PromptCacheOptionsTests(unittest.IsolatedAsyncioTestCase):
             for config in ({field: value}, {'providers': {'inactive': {field: value}}}):
                 with self.subTest(config=config), self.assertRaisesRegex(ValueError, field):
                     build_agent_config(config, system_prompt='', cwd=self.root)
+
+
+class DerivedPromptCacheKeyTests(unittest.TestCase):
+    """The derived key fires only for unconfigured official OpenAI endpoints."""
+
+    def options(self, **overrides):
+        from types import SimpleNamespace
+        from src.provider import prompt_cache_options
+        config = SimpleNamespace(prompt_cache_key=None,
+                                 base_url='https://api.openai.com/v1',
+                                 model='gpt-fixture', anthropic_prompt_cache=False)
+        for field, value in overrides.items():
+            setattr(config, field, value)
+        return prompt_cache_options(config, 'openai')
+
+    def test_official_endpoint_derives_a_stable_key(self):
+        first = self.options()
+        self.assertEqual(first, self.options())
+        self.assertTrue(first['prompt_cache_key'].startswith('thinkflow-'))
+        self.assertNotEqual(first, self.options(model='other-model'))
+
+    def test_azure_openai_endpoint_derives_a_key(self):
+        derived = self.options(base_url='https://fixture.openai.azure.com/openai/v1')
+        self.assertIn('prompt_cache_key', derived)
+
+    def test_third_party_endpoint_gets_nothing(self):
+        self.assertEqual(self.options(base_url='https://relay.example/v1'), {})
+        self.assertEqual(self.options(base_url='https://offline.invalid'), {})
+
+    def test_explicit_key_wins_and_explicit_clear_stays_off(self):
+        self.assertEqual(self.options(prompt_cache_key='mine'), {'prompt_cache_key': 'mine'})
+        self.assertEqual(self.options(prompt_cache_key=''), {})
+        self.assertEqual(self.options(prompt_cache_key='  '), {})
+
+class DerivedPromptCacheKeyWireTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = self.enterContext(TemporaryDirectory())
+        self.requests = []
+
+        def capture(request):
+            self.requests.append(json.loads(request.content))
+            return httpx.Response(200)
+
+        client = partial(httpx.AsyncClient, transport=httpx.MockTransport(capture))
+        self.enterContext(patch.object(httpx, 'AsyncClient', client))
+
+    async def send(self, config):
+        agent = create_agent({'model': 'gpt-fixture', 'max_tokens': 4096,
+                              'enable_native_tools': True, 'native_tools': ['read'], **config},
+                             'stable instructions', self.root, event_sink=lambda _: None)
+        self.addAsyncCleanup(agent.close)
+        agent.messages = [{'role': 'user', 'content': 'hello'}]
+        body = agent.build_request_body(agent.build_system_prompt())
+        response = await agent._send_stream_request(agent.get_request_path(), body)
+        await response.aclose()
+        return self.requests[-1]
+
+    async def test_derived_key_reaches_the_wire(self):
+        body = await self.send({'base_url': 'https://api.openai.com/v1'})
+        self.assertTrue(body['prompt_cache_key'].startswith('thinkflow-'))
+
+    async def test_explicit_clear_keeps_official_endpoint_off(self):
+        body = await self.send({'base_url': 'https://api.openai.com/v1', 'prompt_cache_key': ''})
+        self.assertNotIn('prompt_cache_key', body)

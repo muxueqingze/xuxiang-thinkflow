@@ -5,6 +5,7 @@ P0 支持 Anthropic 和 OpenAI 兼容格式。
 """
 
 from dataclasses import dataclass, field
+import hashlib
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -47,9 +48,33 @@ def validate_prompt_cache_settings(config) -> None:
         raise ValueError('anthropic_prompt_cache must be boolean')
 
 
+def _is_official_openai_endpoint(base_url: str) -> bool:
+    """True only for OpenAI-operated hosts, where prompt_cache_key is a
+    first-party field. Third-party OpenAI-compatible gateways stay untouched:
+    they may reject fields they do not know."""
+    host = (urlsplit(base_url or '').hostname or '').lower()
+    return host == 'api.openai.com' or host.endswith('.openai.azure.com')
+
+
+def _derived_prompt_cache_key(config) -> str:
+    """Stable per-endpoint-and-model routing key, derived when the user has
+    not configured one. Stable across sessions so repeated runs keep landing
+    on the same cache shard for the same conversation prefix."""
+    material = f"{(config.base_url or '').rstrip('/')}\n{config.model or ''}"
+    return 'thinkflow-' + hashlib.sha256(material.encode('utf-8')).hexdigest()[:24]
+
+
 def prompt_cache_options(config, provider_format: str) -> dict:
-    if provider_format == 'openai' and config.prompt_cache_key and config.prompt_cache_key.strip():
-        return {'prompt_cache_key': config.prompt_cache_key}
+    if provider_format == 'openai':
+        key = config.prompt_cache_key
+        if key and key.strip():
+            return {'prompt_cache_key': key}
+        # None means "never configured": on OpenAI's own endpoint, supply the
+        # derived key so GPT workloads get cache routing without opt-in
+        # archaeology. An explicit empty string is a deliberate clear and
+        # keeps the field off the wire, as does any non-official endpoint.
+        if key is None and _is_official_openai_endpoint(config.base_url):
+            return {'prompt_cache_key': _derived_prompt_cache_key(config)}
     if provider_format == 'anthropic' and config.anthropic_prompt_cache is True:
         return {'cache_control': {'type': 'ephemeral'}}
     return {}
