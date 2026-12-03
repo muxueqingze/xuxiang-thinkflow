@@ -234,8 +234,13 @@ def create_provider(config: ProviderConfig):
         raise ValueError(f"未知 format: {config.format}")
 
 
+def _is_deepseek_endpoint(config: ProviderConfig) -> bool:
+    return urlsplit(config.base_url).hostname == 'api.deepseek.com'
+
+
 def is_deepseek(config: ProviderConfig) -> bool:
-    return urlsplit(config.base_url).hostname == 'api.deepseek.com' or config.model.startswith('deepseek-')
+    model = config.model.rsplit('/', 1)[-1].lower()
+    return _is_deepseek_endpoint(config) or model == 'deepseek' or model.startswith('deepseek-')
 
 
 def thinking_kind(config: ProviderConfig) -> str:
@@ -287,10 +292,15 @@ def anthropic_thinking_options(config: ProviderConfig) -> dict:
 
 def openai_thinking_options(config: ProviderConfig) -> dict:
     enabled = config.thinking_mode == "enabled"
-    if is_deepseek(config):
+    if _is_deepseek_endpoint(config):
         options = {"thinking": {"type": config.thinking_mode}}
     else:
         options = {}
     if enabled:
-        options["reasoning_effort"] = config.reasoning_effort
+        effort = config.reasoning_effort
+        if is_deepseek(config):
+            effort = DEEPSEEK_EFFORT_ALIASES.get(effort, effort)
+        options["reasoning_effort"] = effort
+    elif config.thinking_mode == "disabled" and is_deepseek(config) and not _is_deepseek_endpoint(config):
+        options["reasoning_effort"] = "none"
     return options

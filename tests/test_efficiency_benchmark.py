@@ -229,7 +229,7 @@ class EfficiencyBenchmarkTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 values = json.loads(result.stdout)
                 self.assertEqual(values['output_limits'], {})
-                self.assertEqual(values['thinking'], {'type': 'enabled'})
+                self.assertEqual(values['thinking'], {'type': 'enabled'} if source == baseline else None)
                 self.assertEqual(values['effort'], 'high')
                 self.assertIsNone(values['max_run_turns'])
                 self.assertIsNone(values['max_run_seconds'])

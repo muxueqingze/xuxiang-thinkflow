@@ -115,7 +115,8 @@ async function verify() {
   await page.waitForFunction(() => document.getElementById('connection-label').textContent === '本地后端已连接');
 
   await control('settings-side').click();
-  await field('model').fill('deepseek-flash');
+  const gatewayModel = 'DeepSeek-V4.1-Flash';
+  await field('model').fill(gatewayModel);
   await field('base_url').fill(`http://127.0.0.1:${server.address().port}`);
   await field('api_key').fill('local-fixture');
   await control('settings-nav-advanced').click();
@@ -133,13 +134,13 @@ async function verify() {
   assert.equal(await page.locator('[data-thinking-choice=off]').getAttribute('aria-pressed'), 'true');
   await selectThinking('low', 'deepseek', '低');
   assert.equal(requests.length, 0);
-  await turn('DeepSeek low', { path: '/v1/chat/completions', model: 'deepseek-flash',
-    options: { thinking: { type: 'enabled' }, reasoning_effort: 'low' } });
+  await turn('DeepSeek low', { path: '/v1/chat/completions', model: gatewayModel,
+    options: { reasoning_effort: 'low' } });
   await showThinkingChoices(deepseek);
   await selectThinking('off', 'deepseek', '关闭');
   assert.equal(requests.length, 1);
-  await turn('DeepSeek off', { path: '/v1/chat/completions', model: 'deepseek-flash',
-    options: { thinking: { type: 'disabled' } } });
+  await turn('DeepSeek off', { path: '/v1/chat/completions', model: gatewayModel,
+    options: { reasoning_effort: 'none' } });
 
   await control('settings-top').click();
   await control('model-picker-search').fill('fixture-compatible');
