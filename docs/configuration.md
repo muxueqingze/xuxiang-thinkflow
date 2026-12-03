@@ -80,7 +80,7 @@ CLI 可在命名配置中为不同端点设置缓存。单端点可直接在配�
 }
 ```
 
-- **OpenAI 兼容接口**用 `prompt_cache_key` 帮助路由共用提示前缀的请求。填一个稳定的分组名即可。第三方端点上省略、设为 `null` 或留空都不会带该字段；端点为 OpenAI 官方域名（`api.openai.com`、`*.openai.azure.com`）且未配置时，会按端点与模型自动派生一个稳定的 key，要明确关闭就设为空串。[OpenAI 提示缓存](https://developers.openai.com/api/docs/guides/prompt-caching)
+- **OpenAI 兼容接口**用 `prompt_cache_key` 帮助路由共用提示前缀的请求。填一个稳定的分组名即可。第三方端点上省略、设为 `null` 或留空都不会带该字段；端点为 OpenAI 官方域名（`api.openai.com`、地区域名如 `eu.api.openai.com`，Azure 仅限较新的 `/openai/v1` 形态）且未配置时，会按端点与模型自动派生一个稳定的 key，要明确关闭就设为空串（注意：`null` 不再是关闭信号，它同样会派生）。[OpenAI 提示缓存](https://developers.openai.com/api/docs/guides/prompt-caching)
 - **Anthropic Messages** 将 `anthropic_prompt_cache` 设为 `true` 后，请求顶层会带上 `"cache_control": {"type": "ephemeral"}`。服务端在最后一个可缓存块设置断点，默认有效期为 5 分钟。[Anthropic 自动缓存](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 
 临时关闭：OpenAI 侧把 `prompt_cache_key` 设为空串，Anthropic 侧可用 `--set anthropic_prompt_cache=false`。通过 `/model` 切换命名配置时，本次运行的覆盖继续生效。用 `/status` 查看供应商实际报告的缓存命中量和统计范围。

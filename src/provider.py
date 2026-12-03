@@ -51,9 +51,17 @@ def validate_prompt_cache_settings(config) -> None:
 def _is_official_openai_endpoint(base_url: str) -> bool:
     """True only for OpenAI-operated hosts, where prompt_cache_key is a
     first-party field. Third-party OpenAI-compatible gateways stay untouched:
-    they may reject fields they do not know."""
-    host = (urlsplit(base_url or '').hostname or '').lower()
-    return host == 'api.openai.com' or host.endswith('.openai.azure.com')
+    they may reject fields they do not know. Regional data-residency hosts
+    (eu.api.openai.com) count; for Azure only the newer unified /openai/v1
+    shape carries the field, versioned Chat Completions deployments
+    (api-version=...) reject it as an unknown argument."""
+    parts = urlsplit(base_url or '')
+    host = (parts.hostname or '').lower()
+    if host == 'api.openai.com' or host.endswith('.api.openai.com'):
+        return True
+    if host.endswith('.openai.azure.com'):
+        return '/openai/v1' in parts.path.lower()
+    return False
 
 
 def _derived_prompt_cache_key(config) -> str:
@@ -66,7 +74,12 @@ def _derived_prompt_cache_key(config) -> str:
     origin = f"{parts.scheme.lower()}://{(parts.hostname or '').lower()}"
     if parts.port:
         origin += f":{parts.port}"
-    origin += parts.path.rstrip('/')
+    # Canonicalize equivalent API roots: api.openai.com and api.openai.com/v1
+    # both reach /v1/chat/completions, so they must hash to the same key.
+    path = parts.path.rstrip('/')
+    if path.endswith('/v1'):
+        path = path[:-3]
+    origin += path
     material = f"{origin}\n{config.model or ''}"
     return 'thinkflow-' + hashlib.sha256(material.encode('utf-8')).hexdigest()[:24]
 

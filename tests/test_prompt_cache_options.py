@@ -231,6 +231,18 @@ class DerivedPromptCacheKeyTests(unittest.TestCase):
         derived = self.options(base_url='https://fixture.openai.azure.com/openai/v1')
         self.assertIn('prompt_cache_key', derived)
 
+    def test_regional_openai_host_derives_its_own_key(self):
+        derived = self.options(base_url='https://eu.api.openai.com/v1')
+        self.assertTrue(derived['prompt_cache_key'].startswith('thinkflow-'))
+        self.assertNotEqual(derived, self.options())
+
+    def test_api_root_and_versioned_path_share_a_key(self):
+        self.assertEqual(self.options(base_url='https://api.openai.com'), self.options())
+
+    def test_versioned_azure_deployment_gets_nothing(self):
+        self.assertEqual(
+            self.options(base_url='https://fixture.openai.azure.com/openai/deployments/gpt-4o'), {})
+
     def test_third_party_endpoint_gets_nothing(self):
         self.assertEqual(self.options(base_url='https://relay.example/v1'), {})
         self.assertEqual(self.options(base_url='https://offline.invalid'), {})
@@ -241,6 +253,9 @@ class DerivedPromptCacheKeyTests(unittest.TestCase):
         self.assertEqual(self.options(prompt_cache_key='mine'), {'prompt_cache_key': 'mine'})
         self.assertEqual(self.options(prompt_cache_key=''), {})
         self.assertEqual(self.options(prompt_cache_key='  '), {})
+        # Explicit null is no longer a clear signal on official endpoints:
+        # it derives, and only the empty string switches the field off.
+        self.assertEqual(self.options(prompt_cache_key=None), self.options())
 
 class DerivedPromptCacheKeyWireTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
