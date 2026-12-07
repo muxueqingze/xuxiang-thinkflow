@@ -165,7 +165,7 @@ class _MarkdownCommandStream:
             match = self._start_re.search(text)
             if self._dsml_guard:
                 # Report the source boundary for the provider's literal event stream.
-                markup = re.search(r"</?｜+[ \t]*DSML[ \t]*｜+", text)
+                markup = re.search(r"<｜+[ \t]*DSML[ \t]*｜+[ \t]*invoke(?=[\s/>])", text)
                 if markup and (match is None or markup.start() < match.start()):
                     self.literal_start = end_offset - len(text) + markup.start()
                     break

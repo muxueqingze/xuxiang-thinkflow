@@ -1484,7 +1484,7 @@ class AgentLoop:
         if dsml and dsml.content_literal_start is not None:
             literal_start = dsml.content_literal_start
             prefix_filter = SafeTextStreamFilter(self.config.allow_legacy_tool_tags, plugin_tools=self.plugin_tool_names)
-            clean_text = (prefix_filter.feed(assistant_text[:literal_start]) + prefix_filter.flush()
+            clean_text = (prefix_filter.feed(assistant_text[:literal_start]) + prefix_filter.flush(literal=True)
                           + assistant_text[literal_start:])
         unexecuted_tags = False
         if abort_reason == AbortReason.END_TURN:

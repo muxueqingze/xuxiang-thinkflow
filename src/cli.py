@@ -1536,6 +1536,7 @@ def main():
     # 命令行覆盖
     if args.api_key:
         config["api_key"] = args.api_key
+        config.setdefault("_provider_defaults", {})["api_key"] = invocation_overrides.get("api_key", args.api_key)
     if args.base_url:
         config["base_url"] = args.base_url
     if args.api_path:

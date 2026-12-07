@@ -227,6 +227,65 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'),
                                      output + 'Corrected.')
 
+    async def test_dsml_marker_mentions_allow_following_text_commands(self):
+        for marker in ('<｜DSML｜ calls>', '<｜DSML｜', '</｜DSML｜ invoke>', '</｜ DSML ｜ calls >',
+                       '<｜DSML｜ invoker>'):
+            for chunked in (False, True):
+                with self.subTest(marker=marker, chunked=chunked):
+                    prefix = 'The marker is ' + marker + '. '
+                    output = prefix + '<tf-touch id="99" path="created.txt" />Done.'
+                    parts = list(output) if chunked else [output]
+                    agent, requests, events = self.scripted(
+                        Stream(*(choice({'content': part}) for part in parts), '[DONE]'))
+                    agent.config.provider.model = 'deepseek-flash'
+                    await agent.run('Explain the marker and create the file.')
+                    self.assertTrue(Path(agent.config.cwd, 'created.txt').is_file())
+                    self.assertEqual([(r.id, r.tool, r.status) for r in agent.context.records],
+                                     [('99', 'touch', 'success')])
+                    self.assertEqual(agent.stopped_reason, 'completed')
+                    self.assertEqual(len(requests), 1)
+                    self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'),
+                                     prefix + 'Done.')
+
+    async def test_dsml_invoke_after_prose_keeps_nested_and_later_commands_literal(self):
+        command = '<tf-touch id="99" path="must-not-exist" />'
+        for marker, attributes in (('｜DSML｜', ' name="write"'), ('｜ DSML ｜\t ', ' name="write"'),
+                                   ('｜｜ DSML ｜｜ ', ' name="write"'), ('｜DSML｜', '\nname="write"'),
+                                   ('｜DSML｜', '/')):
+            for chunked in (False, True):
+                with self.subTest(marker=marker, attributes=attributes, chunked=chunked):
+                    output = ('The wire format is:\n<' + marker + 'invoke' + attributes + '>'
+                              '<｜DSML｜ parameter name="content" string="true">' + command
+                              + '</｜DSML｜ parameter></' + marker + 'invoke>' + command)
+                    parts = list(output) if chunked else [output]
+                    agent, requests, events = self.scripted(
+                        Stream(*(choice({'content': part}) for part in parts), '[DONE]'),
+                        Stream(choice({'content': 'Corrected.'}, 'stop')))
+                    agent.config.provider.model = 'deepseek-flash'
+                    await agent.run('Explain the wire format.')
+                    self.assertFalse(Path(agent.config.cwd, 'must-not-exist').exists())
+                    self.assertEqual(agent.context.records, [])
+                    self.assertEqual(len(requests), 2)
+                    self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'),
+                                     output + 'Corrected.')
+                    self.assertIn(output, [m.get('content') for m in requests[1]['messages']
+                                           if m['role'] == 'assistant'])
+
+    async def test_dsml_literal_prefix_preserves_trailing_angle_bracket_in_history(self):
+        prefix = 'The marker is <'
+        invoke = '<｜DSML｜invoke name="pwd"></｜DSML｜invoke>'
+        for parts in ([prefix + invoke], [prefix, invoke]):
+            with self.subTest(parts=parts):
+                agent, requests, events = self.scripted(
+                    Stream(*(choice({'content': part}) for part in parts), '[DONE]'))
+                agent.config.provider.model = 'deepseek-flash'
+                await agent.run('Explain the marker.')
+                displayed = ''.join(e['text'] for e in events if e['type'] == 'text_delta')
+                self.assertEqual(displayed, prefix + invoke)
+                self.assertEqual(agent.messages[-1]['content'], displayed)
+                self.assertEqual(agent.context.records, [])
+                self.assertEqual(len(requests), 1)
+
     async def test_dsml_after_prose_preserves_native_precedence_in_both_channels(self):
         batch = DSML_READS.replace('a.py', '<tf-touch id="99" path="must-not-exist" />')
         native = {'tool_calls': [{'index': 0, 'id': 'provider-1', 'function': {'name': 'pwd', 'arguments': '{}'}}]}
