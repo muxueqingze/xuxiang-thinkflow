@@ -1,6 +1,7 @@
 """Public runtime assembly: shared by CLI, desktop and embedded hosts."""
 from copy import deepcopy
 from dataclasses import asdict
+import os
 from .agent_loop import AgentConfig, AgentLoop
 from .compaction import CompactionConfig
 from .configuration import validate_runtime_settings
@@ -71,6 +72,7 @@ def _config_list(value) -> list[str]:
 
 def build_provider_profiles(config: dict) -> list[ProviderProfileConfig]:
     providers = _as_config_dict(config.get("providers"))
+    global_api_key = config.get("_provider_defaults", config).get("api_key", "")
     active = str(config.get("active_provider", "") or "")
     profiles: list[ProviderProfileConfig] = []
 
@@ -97,15 +99,20 @@ def build_provider_profiles(config: dict) -> list[ProviderProfileConfig]:
                     "disabled_native_tools",
                     "model_discovery",
                 ):
+                    # Raw profile clears beat globals; resolved flat values include invocation overrides.
+                    if (key in ("native_tools", "disabled_native_tools") and profile.get(key) == []
+                            and config.get("_active_provider_merged") != active):
+                        continue
                     value = config.get(key)
-                    if key in ("max_tokens", "native_tools", "disabled_native_tools", "prompt_cache_key",
-                               "anthropic_prompt_cache") and key in config or value not in ("", None, [], {}):
+                    if (key in config and key in ("max_tokens", "native_tools", "disabled_native_tools",
+                                                 "prompt_cache_key", "anthropic_prompt_cache")
+                            or value not in ("", None, [], {})):
                         effective[key] = value
                 models = _config_list(config.get("_resolved_models") or config.get("models") or profile.get("models"))
                 source = str(config.get("_resolved_model_source", "") or "configured")
             else:
-                if not effective.get("api_key") and config.get("api_key"):
-                    effective["api_key"] = config.get("api_key")
+                if not effective.get("api_key") and global_api_key:
+                    effective["api_key"] = global_api_key
                 models = _config_list(profile.get("models"))
                 source = "configured"
 
@@ -168,7 +175,7 @@ def build_provider_profiles(config: dict) -> list[ProviderProfileConfig]:
 
 def build_agent_config(config: dict, system_prompt: str | None = None, cwd: str = None) -> AgentConfig:
     validate_runtime_settings(config)
-    effective_cwd = cwd or config.get("cwd", ".")
+    effective_cwd = os.path.abspath(os.path.expanduser(cwd or config.get("cwd", ".")))
     if system_prompt is None:
         system_prompt = resolve_system_prompt(config, cwd=effective_cwd)
     provider_config = ProviderConfig(

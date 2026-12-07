@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import threading
@@ -93,6 +94,66 @@ class ProcessContracts(unittest.IsolatedAsyncioTestCase):
 
     async def test_successful_parent_closes_owned_child_with_redirected_pipes(self):
         await self.run_orphan("closed")
+
+    async def run_detached_pipe_child(self, cancel):
+        source = ("import os,pathlib,subprocess,sys,time\n"
+                  "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'], start_new_session=True)\n"
+                  "print('captured stdout', flush=True)\n"
+                  "print('captured stderr', file=sys.stderr, flush=True)\n"
+                  "pathlib.Path('pids.pending').write_text(str(os.getpid())+' '+str(child.pid))\n"
+                  "os.replace('pids.pending', 'pids.txt')\n"
+                  "time.sleep(60)\n")
+        task = asyncio.create_task(self.executor._run_process(
+            [sys.executable, "-c", source], shell=False, tool="fixture", timeout=10 if cancel else .4))
+        try:
+            await self.wait_for(lambda: (self.root / "pids.txt").exists())
+            parent, child_pid = map(int, (self.root / "pids.txt").read_text().split())
+            os.kill(parent, 0)
+            if cancel:
+                task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=4)
+            self.assertIn(task, done, "inherited pipes blocked process cleanup")
+            if cancel:
+                with self.assertRaises(ExecutionCancelled) as raised:
+                    await task
+                result = raised.exception.result
+                self.assertEqual(result.status_str, "cancelled")
+            else:
+                result = task.result()
+                self.assertTrue(result.timed_out)
+                self.assertEqual(result.status_str, "unknown")
+                self.assertIn("后台输出管道未关闭", result.error)
+            self.assertFalse(result.success)
+            self.assertEqual(result.stdout, "captured stdout\n")
+            self.assertEqual(result.stderr, "captured stderr\n")
+            for stream in ("stdout", "stderr"):
+                self.assertEqual(self.executor.outputs.path_for(result.output_refs[stream]).read_text(),
+                                 getattr(result, stream))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(parent, 0)
+            os.kill(child_pid, 0)
+            self.assertFalse([pending for pending in asyncio.all_tasks() if pending is not asyncio.current_task()])
+        finally:
+            # This fixture deliberately escapes ownership; release its pipes even
+            # when the regression fails so the executor can finish its cleanup.
+            marker = self.root / "pids.txt"
+            if marker.exists():
+                for pid in map(int, marker.read_text().split()):
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if not task.done() and not marker.exists():
+                task.cancel()
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 4)
+
+    @unittest.skipIf(os.name == "nt", "POSIX detached sessions escape process-group ownership")
+    async def test_timeout_settles_detached_child_inherited_pipes(self):
+        await self.run_detached_pipe_child(cancel=False)
+
+    @unittest.skipIf(os.name == "nt", "POSIX detached sessions escape process-group ownership")
+    async def test_cancel_settles_detached_child_inherited_pipes(self):
+        await self.run_detached_pipe_child(cancel=True)
 
     async def test_noninteractive_child_has_no_access_to_host_input(self):
         with patch("src.executor.spawn_owned", wraps=spawn_owned) as start:

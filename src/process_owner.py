@@ -171,4 +171,10 @@ async def stop_owned(proc):
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    await proc.wait()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=1.0)
+    except asyncio.TimeoutError:
+        # An escaped descendant can hold the pipes open after the root exits.
+        # Let the executor's bounded output settlement close those local pipes.
+        if proc.returncode is None:
+            raise

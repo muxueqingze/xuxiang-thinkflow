@@ -200,6 +200,65 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
         await agent.run('Show the current working directory.')
         self.assertEqual([(r.tool, r.status) for r in agent.context.records], [('pwd', 'success')])
 
+    async def test_dsml_after_prose_cannot_execute_nested_text_commands(self):
+        command = '<tf-touch id="99" path="must-not-exist" />'
+        batch = ('<｜DSML｜ calls><｜DSML｜ invoke name="write">'
+                 '<｜DSML｜ parameter name="content" string="true">' + command
+                 + '</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>')
+        prefix = 'I will explain the wire format.\n'
+        for malformed in (False, True):
+            output = prefix + (batch.replace('invoke name=', 'invoke broken=') if malformed else batch)
+            cuts = [None, len(prefix), len(prefix) + 1, len(prefix) + 4,
+                    len(prefix) + len('<｜DSML｜'), output.index(command), 'characters']
+            for cut in cuts:
+                with self.subTest(malformed=malformed, cut=cut):
+                    parts = ([output] if cut is None else list(output) if cut == 'characters'
+                             else [output[:cut], output[cut:]])
+                    agent, requests, events = self.scripted(
+                        Stream(*(choice({'content': part}) for part in parts), '[DONE]'),
+                        Stream(choice({'content': 'Corrected.'}, 'stop')))
+                    agent.config.provider.model = 'deepseek-flash'
+                    await agent.run('Explain the wire format.')
+                    self.assertFalse(Path(agent.config.cwd, 'must-not-exist').exists())
+                    self.assertEqual(agent.context.records, [])
+                    self.assertEqual(len(requests), 2)
+                    self.assertIn(output, [m.get('content') for m in requests[1]['messages']
+                                           if m['role'] == 'assistant'])
+                    self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'),
+                                     output + 'Corrected.')
+
+    async def test_dsml_after_prose_preserves_native_precedence_in_both_channels(self):
+        batch = DSML_READS.replace('a.py', '<tf-touch id="99" path="must-not-exist" />')
+        native = {'tool_calls': [{'index': 0, 'id': 'provider-1', 'function': {'name': 'pwd', 'arguments': '{}'}}]}
+        for channel in ('content', 'reasoning_content'):
+            with self.subTest(channel=channel):
+                agent, requests, _ = self.scripted(
+                    Stream(choice({channel: 'The tool wire format is:\n'}),
+                           *(choice({channel: char}) for char in batch), choice(native, 'tool_calls')),
+                    Stream(choice({'content': 'Done.'}, 'stop')))
+                agent.config.provider.model = 'deepseek-flash'
+                agent.config.provider.native_tools = ['pwd']
+                await agent.run('Show the working directory.')
+                self.assertFalse(Path(agent.config.cwd, 'must-not-exist').exists())
+                self.assertEqual([(r.id, r.tool) for r in agent.context.records], [('provider-1', 'pwd')])
+                self.assertEqual(len(requests), 2)
+
+    async def test_dsml_guard_preserves_prose_commands_and_markdown_examples(self):
+        sample = DSML_SPACED_PWD.replace('pwd', 'write')
+        payload = 'Prose before tools.\n<tf-write id="1" path="example.txt">' + sample + '</tf-write>\n'
+        examples = '```xml\n' + sample + '\n```\nInline `' + sample + '`.\n'
+        output = payload + examples + '<tf-touch id="2" path="done.txt" />Done.'
+        agent, requests, events = self.scripted(
+            Stream(*(choice({'content': char}) for char in output), '[DONE]'))
+        agent.config.provider.model = 'deepseek-flash'
+        await agent.run('Write and explain the wire example.')
+        self.assertEqual(Path(agent.config.cwd, 'example.txt').read_text(), sample)
+        self.assertTrue(Path(agent.config.cwd, 'done.txt').exists())
+        self.assertEqual([(r.id, r.tool) for r in agent.context.records], [('1', 'write'), ('2', 'touch')])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'),
+                         'Prose before tools.\n\n' + examples + 'Done.')
+
     async def test_dsml_native_precedence_and_ordinary_examples(self):
         text = '<｜DSML｜ calls><｜DSML｜ invoke name="pwd"></｜DSML｜ invoke></｜DSML｜ calls>'
         real = {'tool_calls': [{'index': 0, 'id': 'provider-1', 'function': {'name': 'pwd', 'arguments': '{}'}}]}

@@ -145,7 +145,7 @@ class ExternalInterfaces:
         url = "https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote(query)
 
         try:
-            text = await self._get_text(url, max_chars=200000, web=web)
+            text, _ = await self._get_text(url, max_chars=200000, web=web)
         except Exception as exc:
             return ToolResult.failure(f"web_search 失败: {exc}")
 
@@ -174,12 +174,12 @@ class ExternalInterfaces:
         max_chars = _bounded_int(tool_input.get("max_chars"), 1000, 50000, web.max_chars)
 
         try:
-            raw = await self._get_text(url, max_chars=max_chars, web=web)
+            raw, truncated = await self._get_text(url, max_chars=max_chars, web=web)
         except Exception as exc:
             return ToolResult.failure(f"fetch_url 失败: {exc}")
 
         text = _html_to_text(raw)
-        if len(text) > max_chars:
+        if truncated or len(text) > max_chars:
             text = text[:max_chars] + "\n\n[THINKFLOW TRUNCATED] 内容已截断。"
         return f"url: {url}\n\n{text}"
 
@@ -239,7 +239,7 @@ class ExternalInterfaces:
             result.content = f"{tool.name} ok"
         return result
 
-    async def _get_text(self, url: str, *, max_chars: int, web: WebInterfaceConfig) -> str:
+    async def _get_text(self, url: str, *, max_chars: int, web: WebInterfaceConfig) -> tuple[str, bool]:
         from . import __version__
 
         async with httpx.AsyncClient(
@@ -250,15 +250,23 @@ class ExternalInterfaces:
             current_url = url
             for _ in range(6):
                 _validate_url(current_url, web)
-                response = await client.get(current_url)
-                if response.is_redirect:
-                    location = response.headers.get("location")
-                    if not location:
-                        raise ValueError("redirect 缺少 Location")
-                    current_url = urllib.parse.urljoin(str(response.url), location)
-                    continue
-                response.raise_for_status()
-                return response.text[:max_chars]
+                async with client.stream("GET", current_url) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise ValueError("redirect 缺少 Location")
+                        current_url = urllib.parse.urljoin(str(response.url), location)
+                        continue
+                    response.raise_for_status()
+                    # Allow bounded HTML overhead before converting to visible text.
+                    remaining = max_chars * 4
+                    chunks = []
+                    async for chunk in response.aiter_text(chunk_size=4096):
+                        chunks.append(chunk[:remaining])
+                        if len(chunk) > remaining:
+                            return "".join(chunks), True
+                        remaining -= len(chunk)
+                    return "".join(chunks), False
             raise ValueError("redirect 次数过多")
 
     async def _run_image_command(self, image: ImageGenerationConfig, payload: dict[str, Any]) -> str | ExecutionResult:
@@ -425,8 +433,9 @@ def _valid_tool_name(name: str) -> bool:
 
 
 def _is_relative_to(path: str, root: str) -> bool:
+    root = os.path.realpath(root)
     try:
-        common = os.path.commonpath([os.path.abspath(path), os.path.abspath(root)])
+        common = os.path.commonpath([os.path.realpath(path), root])
     except ValueError:
         return False
-    return common == os.path.abspath(root)
+    return common == root

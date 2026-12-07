@@ -1298,7 +1298,8 @@ class AgentLoop:
                 parser_error_counts[channel] += len(errors)
                 await dispatch_parsed(commands, errors, channel)
 
-        dsml = (DeepSeekToolFallback(body.get("tools", ())) if
+        dsml = (DeepSeekToolFallback(body.get("tools", ()), allow_legacy_tags=self.config.allow_legacy_tool_tags,
+                                     plugin_tools=self.plugin_tool_names) if
                 self.config.provider.format == "openai" and is_deepseek(self.config.provider) else None)
         event_stream = self._events_until_failure(response, command_queue, anthropic_content, dsml)
         try:
@@ -1320,6 +1321,9 @@ class AgentLoop:
                 elif event.type == EventType.TEXT_DELTA:
                     assistant_text += event.text
                     if event.literal:
+                        visible_text = self.text_filter.flush(literal=True)
+                        if visible_text:
+                            self.view.render_text_chunk(visible_text)
                         self.view.render_text_chunk(event.text)
                         continue
                     self.note_text_tool_stream(event.text)
@@ -1477,6 +1481,11 @@ class AgentLoop:
 
         # 3. 记录 assistant 输出
         clean_text = (assistant_text if dsml and dsml.content.matched else self.view.strip_command_blocks(assistant_text))
+        if dsml and dsml.content_literal_start is not None:
+            literal_start = dsml.content_literal_start
+            prefix_filter = SafeTextStreamFilter(self.config.allow_legacy_tool_tags, plugin_tools=self.plugin_tool_names)
+            clean_text = (prefix_filter.feed(assistant_text[:literal_start]) + prefix_filter.flush()
+                          + assistant_text[literal_start:])
         unexecuted_tags = False
         if abort_reason == AbortReason.END_TURN:
             gate = MarkdownFenceCommandGate()
@@ -2550,6 +2559,8 @@ class AgentLoop:
 
     def load_snapshot(self, data: dict):
         """恢复会话状态。"""
+        self.parser.reset()
+        self.text_parser.reset()
         self.executor.restore_read_baselines(data.get('read_baselines', {}))
         self.session_id = data.get('session_id', self.session_id)
         self.client.headers.update(self._build_headers())

@@ -7,8 +7,9 @@ from .parser import command_tag_prefixes
 
 
 class _MarkdownCommandStream:
-    def __init__(self, allow_legacy_tags: bool, *, visible: bool, plugin_tools: tuple[str, ...]):
+    def __init__(self, allow_legacy_tags: bool, *, visible: bool, plugin_tools: tuple[str, ...], dsml_guard=False):
         self._visible = visible
+        self._dsml_guard = dsml_guard
         self._tag_prefixes = command_tag_prefixes(allow_legacy_tags, plugin_tools)
         self._start_re = re.compile(
             r"<(?P<name>" + "|".join(re.escape(prefix[1:]) for prefix in self._tag_prefixes) + r")(?=\s|/?>)"
@@ -28,6 +29,7 @@ class _MarkdownCommandStream:
         return self._feed_line_piece("", ended=True)
 
     def reset(self):
+        self.literal_start = None
         self._line_prefix = ""
         self.source_end = 0
         self.command_ends: list[int] = []
@@ -148,6 +150,8 @@ class _MarkdownCommandStream:
         text = self._pending_tag + text
         self._pending_tag = ""
         while text:
+            if self.literal_start is not None:
+                break
             if self._active_close:
                 text = self._close_tail + text
                 end = text.find(self._active_close)
@@ -159,9 +163,17 @@ class _MarkdownCommandStream:
                 self._active_close = self._close_tail = ""
                 continue
             match = self._start_re.search(text)
+            if self._dsml_guard:
+                # Report the source boundary for the provider's literal event stream.
+                markup = re.search(r"</?｜+[ \t]*DSML[ \t]*｜+", text)
+                if markup and (match is None or markup.start() < match.start()):
+                    self.literal_start = end_offset - len(text) + markup.start()
+                    break
             if match is None:
                 tail = text[text.rfind("<"):] if "<" in text else ""
-                if tail and any(prefix.startswith(tail) for prefix in self._tag_prefixes):
+                if tail and (any(prefix.startswith(tail) for prefix in self._tag_prefixes)
+                             or (self._dsml_guard and (tail == "</" or tail.startswith(("<｜", "</｜")))
+                                 and ">" not in tail)):
                     self._pending_tag = tail
                 if self._visible:
                     visible.append(text[:-len(self._pending_tag)] if self._pending_tag else text)
@@ -200,8 +212,10 @@ class SafeTextStreamFilter(_MarkdownCommandStream):
     def __init__(self, allow_legacy_tags: bool = True, *, plugin_tools: tuple[str, ...] = ()):
         super().__init__(allow_legacy_tags, visible=True, plugin_tools=plugin_tools)
 
-    def flush(self) -> str:
+    def flush(self, *, literal=False) -> str:
         visible = super().flush()
+        if literal:
+            visible += self._pending_tag
         self._pending_tag = self._active_close = self._close_tail = ""
         return visible
 
@@ -209,8 +223,8 @@ class SafeTextStreamFilter(_MarkdownCommandStream):
 class MarkdownFenceCommandGate(_MarkdownCommandStream):
     """Exclude top-level fences and same-line inline code from live commands."""
 
-    def __init__(self, allow_legacy_tags: bool = False, *, plugin_tools: tuple[str, ...] = ()):
-        super().__init__(allow_legacy_tags, visible=False, plugin_tools=plugin_tools)
+    def __init__(self, allow_legacy_tags: bool = False, *, plugin_tools: tuple[str, ...] = (), dsml_guard=False):
+        super().__init__(allow_legacy_tags, visible=False, plugin_tools=plugin_tools, dsml_guard=dsml_guard)
 
 
 def strip_command_blocks(text: str, *, allow_legacy_tags: bool, plugin_tools: tuple[str, ...] = ()) -> str:

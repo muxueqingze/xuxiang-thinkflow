@@ -99,6 +99,11 @@ def apply_env_defaults(config: dict) -> dict:
                 if value := os.environ.get(name):
                     result[key] = value
                     break
+    if '_provider_defaults' in result and not result['_provider_defaults'].get('api_key'):
+        for name in ENV_DEFAULTS['api_key']:
+            if value := os.environ.get(name):
+                result['_provider_defaults']['api_key'] = value
+                break
     return result
 
 

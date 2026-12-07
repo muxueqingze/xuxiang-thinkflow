@@ -113,6 +113,8 @@ def choose_model(models: list[str], preferred: list[str] | None = None) -> str:
 def merge_active_provider(config: dict, active_provider: str | None = None) -> dict:
     """Merge a named provider profile into the legacy flat config shape."""
     merged = dict(config)
+    if "api_key" in config and "_provider_defaults" not in config:
+        merged["_provider_defaults"] = {"api_key": config["api_key"]}
     providers = _as_dict(config.get("providers"))
     selected = config.get("active_provider") if active_provider is None else active_provider
     if not providers or not selected:
@@ -120,6 +122,12 @@ def merge_active_provider(config: dict, active_provider: str | None = None) -> d
     profile = _as_dict(providers.get(str(selected)))
     if not profile:
         return merged
+
+    # Preserve the actual global key before the selected profile is flattened.
+    # Re-selecting a keyless profile must not reuse the previous profile's key.
+    defaults = merged.setdefault("_provider_defaults", {})
+    if "_provider_defaults" in config and "api_key" in merged:
+        merged["api_key"] = defaults.get("api_key", "")
 
     for key in (
         "provider",
@@ -143,9 +151,12 @@ def merge_active_provider(config: dict, active_provider: str | None = None) -> d
     ):
         if key in profile:
             value = profile[key]
-            if key in ("max_tokens", "prompt_cache_key", "anthropic_prompt_cache") or value not in ("", None, [], {}) or not merged.get(key):
+            if (key in ("max_tokens", "prompt_cache_key", "anthropic_prompt_cache")
+                    or key in ("native_tools", "disabled_native_tools") and value == []
+                    or value not in ("", None, [], {}) or not merged.get(key)):
                 merged[key] = value
     merged["active_provider"] = str(selected)
+    merged["_active_provider_merged"] = str(selected)
     return merged
 
 

@@ -121,34 +121,63 @@ class _Opening:
 class DeepSeekToolFallback:
     """Convert only a whole, completed content channel; real tool_calls win."""
 
-    def __init__(self, tools):
+    def __init__(self, tools, *, allow_legacy_tags=False, plugin_tools=()):
+        # text_filter imports the opening helpers above; construct guards only at runtime.
+        from .text_filter import MarkdownFenceCommandGate
+
         self.schemas = {t["function"]["name"]: t["function"]["parameters"] for t in tools}
         self.content = _Opening()
         self.reasoning = _Opening()
         self.parts = []
         self.native = False
+        self.guards = {name: MarkdownFenceCommandGate(allow_legacy_tags, plugin_tools=plugin_tools, dsml_guard=True)
+                       for name in ("text", "thinking_text")}
+        self.positions = {name: 0 for name in self.guards}
 
     @property
     def content_is_example(self):
         return self.content.example
 
+    @property
+    def content_literal_start(self):
+        return self.guards["text"].literal_start
+
+    def _ordinary(self, event, field):
+        """Keep later DSML literal without intercepting Markdown or tf-* payloads."""
+        text = getattr(event, field)
+        guard = self.guards[field]
+        guard.feed(text)
+        start = guard.literal_start
+        if start is None:
+            yield event
+        else:
+            split = max(0, start - self.positions[field])
+            if split:
+                yield replace(event, **{field: text[:split]})
+            if text[split:]:
+                yield replace(event, **{field: text[split:]}, literal=True)
+        self.positions[field] += len(text)
+
     def feed(self, event):
         if event.type == EventType.THINKING_DELTA:
             if self.reasoning.matched is False:
-                yield event
+                yield from self._ordinary(event, "thinking_text")
                 return
             piece = self.reasoning.feed(event.thinking_text)
             if piece:
-                yield replace(event, thinking_text=piece, literal=bool(self.reasoning.matched))
+                if self.reasoning.matched:
+                    yield replace(event, thinking_text=piece, literal=True)
+                else:
+                    yield from self._ordinary(replace(event, thinking_text=piece), "thinking_text")
         elif event.type == EventType.TEXT_DELTA:
             if self.content.matched is False:
-                yield event
+                yield from self._ordinary(event, "text")
                 return
             piece = self.content.feed(event.text)
             if self.content.matched:
                 self.parts.append(piece)
             elif piece:
-                yield replace(event, text=piece)
+                yield from self._ordinary(replace(event, text=piece), "text")
         elif event.type == EventType.MESSAGE_STOP:
             if self.reasoning.pending:
                 yield StreamEvent(EventType.THINKING_DELTA, thinking_text=self.reasoning.pending)
