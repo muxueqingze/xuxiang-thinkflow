@@ -171,4 +171,7 @@ async def stop_owned(proc):
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    await proc.wait()
+    # asyncio's wait() may include pipe EOF. The executor settles its pipe
+    # readers separately once the root's exit has been observed.
+    while proc.returncode is None:
+        await asyncio.sleep(.01)

@@ -110,42 +110,55 @@ def choose_model(models: list[str], preferred: list[str] | None = None) -> str:
     return models[0]
 
 
-def merge_active_provider(config: dict, active_provider: str | None = None) -> dict:
-    """Merge a named provider profile into the legacy flat config shape."""
+PROFILE_FIELDS = (
+    "provider", "base_url", "api_path", "api_key", "model", "thinking_budget", "thinking_mode",
+    "reasoning_effort", "max_tokens", "stream_options_include_usage", "prompt_cache_key",
+    "anthropic_prompt_cache", "enable_native_tools", "native_tools", "disabled_native_tools",
+    "models", "model_preference", "model_discovery",
+)
+
+
+def provider_defaults(config: dict) -> dict:
+    return {key: config[key] for key in PROFILE_FIELDS if key in config}
+
+
+def merge_provider_layer(config: dict, active_provider: str | None = None) -> dict:
+    """Apply one profile within a single configuration layer."""
     merged = dict(config)
     providers = _as_dict(config.get("providers"))
     selected = config.get("active_provider") if active_provider is None else active_provider
-    if not providers or not selected:
+    if not selected or str(selected) not in providers:
         return merged
-    profile = _as_dict(providers.get(str(selected)))
-    if not profile:
-        return merged
-
-    for key in (
-        "provider",
-        "base_url",
-        "api_path",
-        "api_key",
-        "model",
-        "thinking_budget",
-        "thinking_mode",
-        "reasoning_effort",
-        "max_tokens",
-        "stream_options_include_usage",
-        "prompt_cache_key",
-        "anthropic_prompt_cache",
-        "enable_native_tools",
-        "native_tools",
-        "disabled_native_tools",
-        "models",
-        "model_preference",
-        "model_discovery",
-    ):
+    profile = _as_dict(providers[str(selected)])
+    for key in PROFILE_FIELDS:
         if key in profile:
             value = profile[key]
-            if key in ("max_tokens", "prompt_cache_key", "anthropic_prompt_cache") or value not in ("", None, [], {}) or not merged.get(key):
+            clear_tools = key in ("native_tools", "disabled_native_tools") and value == []
+            if (clear_tools or key in ("max_tokens", "prompt_cache_key", "anthropic_prompt_cache")
+                    or value not in ("", None, [], {}) or not merged.get(key)):
                 merged[key] = value
     merged["active_provider"] = str(selected)
+    return merged
+
+
+def merge_active_provider(config: dict, active_provider: str | None = None) -> dict:
+    """Flatten a named profile, preserving global defaults for other selections."""
+    selected = config.get("active_provider") if active_provider is None else active_provider
+    if not selected or str(selected) not in _as_dict(config.get("providers")):
+        return dict(config)
+    base = dict(config)
+    defaults = config.get("_provider_defaults")
+    if defaults is None:
+        defaults = provider_defaults(config)
+    else:
+        # With the same selection the flat fields also include invocation overrides.
+        if selected == defaults.get("active_provider"):
+            return base
+        for key in PROFILE_FIELDS:
+            base.pop(key, None)
+        base.update(defaults)
+    merged = merge_provider_layer(base, selected)
+    merged["_provider_defaults"] = {**defaults, "active_provider": selected}
     return merged
 
 
@@ -156,10 +169,14 @@ def provider_catalog(config: dict, provider_name: str | None = None) -> ModelCat
         profile = _as_dict(providers[selected])
         effective = dict(profile)
         if str(selected) == str(config.get("active_provider", "")):
-            for key in ("base_url", "api_key", "models", "model_discovery"):
+            config = merge_active_provider(config)
+            for key in ("base_url", "models", "model_discovery"):
                 value = config.get(key)
                 if value not in ("", None, [], {}):
                     effective[key] = value
+            effective["api_key"] = config.get("api_key")
+        elif not effective.get("api_key"):
+            effective["api_key"] = config.get("_provider_defaults", config).get("api_key")
         base_url = str(effective.get("base_url", ""))
         models = _as_list(effective.get("models"))
         catalog = ModelCatalog(selected, base_url, models, source="configured")

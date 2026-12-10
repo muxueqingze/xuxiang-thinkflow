@@ -9,14 +9,14 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.changes import ChangeStore
 from src.executor import Executor, ExecutionCancelled, ExecutionResult
 from src.interfaces import ExternalInterfaces, InterfaceConfig, CustomToolConfig, ImageGenerationConfig
 from src.parser import Command
-from src.process_owner import spawn_owned
+from src.process_owner import spawn_owned, stop_owned
 from src.security import SecurityPolicy
 
 
@@ -93,6 +93,19 @@ class ProcessContracts(unittest.IsolatedAsyncioTestCase):
 
     async def test_successful_parent_closes_owned_child_with_redirected_pipes(self):
         await self.run_orphan("closed")
+
+    async def test_stop_owned_observes_root_exit_separately_from_pipe_eof(self):
+        proc = Mock(returncode=None)
+        job = proc._thinkflow_job
+        job.terminate = AsyncMock()
+        proc.wait = AsyncMock(side_effect=AssertionError("pipe settlement belongs to the executor"))
+        asyncio.get_running_loop().call_soon(setattr, proc, "returncode", 0)
+        with patch("src.process_owner.os") as platform:
+            platform.name = "nt"
+            await asyncio.wait_for(stop_owned(proc), timeout=1)
+        self.assertEqual(proc.returncode, 0)
+        job.terminate.assert_awaited_once()
+        job.close.assert_called_once()
 
     async def test_noninteractive_child_has_no_access_to_host_input(self):
         with patch("src.executor.spawn_owned", wraps=spawn_owned) as start:

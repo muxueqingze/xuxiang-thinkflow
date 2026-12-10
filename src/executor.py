@@ -662,7 +662,7 @@ class Executor:
             command = [os.path.join(runtime, "python.exe"), "-X", "utf8",
                        os.path.join(runtime, "thinkflow_stdin.py")]
         else:
-            command = ["python", "-X", "utf8", "-"]
+            command = [sys.executable, "-X", "utf8", "-"]
         if ref is None:
             return await self._run_process(command, shell=False, tool="python", stdin=code)
         if self.request_text is None:

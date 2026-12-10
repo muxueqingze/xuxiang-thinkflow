@@ -39,7 +39,7 @@ from .task_plan import PLAN_SCHEMA, validate_plan
 from .security import SecurityPolicy
 from .compaction import CompactionConfig, CompactionStats, compact_messages, estimate_message_chars
 from .context_budget import estimate_message_tokens, estimate_request_tokens
-from .text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter
+from .text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter, strip_command_blocks
 from .interfaces import ExternalInterfaces, InterfaceConfig
 from .skills import SkillConfig, SkillManager
 from .plugins import load_plugins
@@ -1252,11 +1252,17 @@ class AgentLoop:
         assistant_reasoning = ""
         anthropic_content = [] if request_format == 'anthropic' else None
         parser_error_counts = {"thinking": len(self.parser.errors), "text": len(self.text_parser.errors)}
-        self.text_filter.reset()
-        self.text_command_gate.reset()
+        dsml = (DeepSeekToolFallback(body.get("tools", ())) if
+                request_format == "openai" and is_deepseek(self.config.provider) else None)
+        self.text_filter.reset(dsml_examples=dsml is not None)
+        self.text_command_gate.reset(dsml_examples=dsml is not None)
         thinking_command_gate = MarkdownFenceCommandGate(self.config.allow_legacy_tool_tags,
-                                                        plugin_tools=self.plugin_tool_names)
+                                                        plugin_tools=self.plugin_tool_names, dsml_examples=dsml is not None)
         text_after_native: list[Command] = []
+
+        def visible_history(text):
+            return strip_command_blocks(text, allow_legacy_tags=self.config.allow_legacy_tool_tags,
+                                        plugin_tools=self.plugin_tool_names, dsml_examples=dsml is not None)
 
         async def dispatch_parsed(commands, errors, channel):
             nonlocal commands_this_turn, abort_reason, parser_error_message, text_before_delivery, assistant_text
@@ -1298,8 +1304,6 @@ class AgentLoop:
                 parser_error_counts[channel] += len(errors)
                 await dispatch_parsed(commands, errors, channel)
 
-        dsml = (DeepSeekToolFallback(body.get("tools", ())) if
-                self.config.provider.format == "openai" and is_deepseek(self.config.provider) else None)
         event_stream = self._events_until_failure(response, command_queue, anthropic_content, dsml)
         try:
             async for event in event_stream:
@@ -1310,8 +1314,9 @@ class AgentLoop:
                         self.view.render_thinking_snapshot(event.thinking_text)
                     if event.literal:
                         continue
-                    self.note_text_tool_stream(event.thinking_text)
-                    await dispatch_channel(thinking_command_gate.feed(event.thinking_text), self.parser, "thinking")
+                    commands_text = thinking_command_gate.feed(event.thinking_text)
+                    self.note_text_tool_stream(commands_text)
+                    await dispatch_channel(commands_text, self.parser, "thinking")
 
                     if abort_reason not in (AbortReason.NONE, AbortReason.TOOL_USE):
                         break
@@ -1322,9 +1327,10 @@ class AgentLoop:
                     if event.literal:
                         self.view.render_text_chunk(event.text)
                         continue
-                    self.note_text_tool_stream(event.text)
                     # 喂给 text_parser 提取命令
-                    await dispatch_channel(self.text_command_gate.feed(event.text), self.text_parser, "text")
+                    commands_text = self.text_command_gate.feed(event.text)
+                    self.note_text_tool_stream(commands_text)
+                    await dispatch_channel(commands_text, self.text_parser, "text")
                     if abort_reason not in (AbortReason.NONE, AbortReason.TOOL_USE):
                         break
                     visible_text = self.text_filter.feed(event.text)
@@ -1476,7 +1482,7 @@ class AgentLoop:
             pass  # 不在正文打印 usage
 
         # 3. 记录 assistant 输出
-        clean_text = (assistant_text if dsml and dsml.content.matched else self.view.strip_command_blocks(assistant_text))
+        clean_text = assistant_text if dsml and dsml.content.matched else visible_history(assistant_text)
         unexecuted_tags = False
         if abort_reason == AbortReason.END_TURN:
             gate = MarkdownFenceCommandGate()
@@ -1657,7 +1663,7 @@ class AgentLoop:
                 return True
             has_answer = bool(clean_text)
             if has_answer and text_before_delivery:
-                has_answer = bool(self.view.strip_command_blocks(assistant_text[text_before_delivery:]))
+                has_answer = bool(visible_history(assistant_text[text_before_delivery:]))
             if (self.config.require_final_response and self.stopped_reason == 'completed'
                     and (unexecuted_tags or not has_answer)):
                 effects = self._completed_effects(turn_records)
@@ -2550,6 +2556,8 @@ class AgentLoop:
 
     def load_snapshot(self, data: dict):
         """恢复会话状态。"""
+        self.parser.reset()
+        self.text_parser.reset()
         self.executor.restore_read_baselines(data.get('read_baselines', {}))
         self.session_id = data.get('session_id', self.session_id)
         self.client.headers.update(self._build_headers())

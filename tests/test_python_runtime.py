@@ -26,7 +26,7 @@ class PythonSelection(unittest.IsolatedAsyncioTestCase):
         frozen_executable = str(Path('bundle').resolve() / 'thinkflow-service.exe')
         bundled = Path(frozen_executable).parent / 'python'
         for frozen, configured, expected in (
-            (False, '', ['python', '-X', 'utf8', '-']),
+            (False, '', [frozen_executable, '-X', 'utf8', '-']),
             (True, '', [str(bundled / 'python.exe'), '-X', 'utf8', str(bundled / 'thinkflow_stdin.py')]),
             (False, 'chosen-python', ['chosen-python', '-X', 'utf8', '-']),
             (True, 'chosen-python', ['chosen-python', '-X', 'utf8', '-']),
@@ -39,6 +39,26 @@ class PythonSelection(unittest.IsolatedAsyncioTestCase):
                 run.return_value = ExecutionResult(True)
                 await executor.python('print(42)')
                 run.assert_awaited_once_with(expected, shell=False, tool='python', stdin='print(42)')
+
+    async def test_source_uses_current_environment_without_python_on_path(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            executor = Executor(workspace)
+            self.addCleanup(executor.close)
+            executor.request_text = {'request:1': 'input'}.__getitem__
+            environment = os.environ.copy()
+            environment.pop('THINKFLOW_PYTHON', None)
+            environment['PATH'] = workspace
+            code = 'import json, sys; print(json.dumps([sys.executable, sys.prefix, sys.stdin.read()]))'
+            with patch.dict(os.environ, environment, clear=True), \
+                    patch.object(sys, 'frozen', False, create=True):
+                for ref, stdin in ((None, ''), ('request:1', 'input')):
+                    with self.subTest(ref=ref):
+                        result = await executor.python(code, ref=ref)
+                        self.assertTrue(result.success, result.error)
+                        executable, prefix, actual_stdin = json.loads(result.stdout)
+                        self.assertEqual(os.path.normpath(executable), os.path.normpath(sys.executable))
+                        self.assertEqual(prefix, sys.prefix)
+                        self.assertEqual(actual_stdin, stdin)
 
 
 RUNTIME = os.environ.get('THINKFLOW_TEST_PYTHON_RUNTIME')

@@ -17,6 +17,7 @@ from rich.text import Text
 from rich.panel import Panel
 from rich import box
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.theme import Theme
 from rich.cells import cell_len, set_cell_size
 from rich.status import Status
@@ -165,7 +166,7 @@ def _tool_badges(name: str, need_result: bool = False) -> str:
     risk = _tool_risk(name)
     risk_label = risk_labels.get(risk, TOOL_RISK_LABELS.get(risk, risk.upper()))
     risk_style = "warn" if risk == TOOL_RISK_HIGH else "tag"
-    return f"[tag]{kind}[/tag] [tag]{flow}[/tag] [{risk_style}]{risk_label}[/{risk_style}]"
+    return f"[tag]{escape(kind)}[/tag] [tag]{escape(flow)}[/tag] [{risk_style}]{escape(risk_label)}[/{risk_style}]"
 
 
 def _stop_activity():
@@ -226,7 +227,7 @@ def render_command_start(
 
     color, label = TOOL_LABELS.get(tool, ("white", tool.upper()))
     badges = _tool_badges(tool, need_result)
-    line = f"  [tool.running]流式工具调用：{tool}[/tool.running] {badges} [tag]#{id}[/tag] [path]{detail}[/path]"
+    line = f"  [tool.running]流式工具调用：{escape(tool)}[/tool.running] {badges} [tag]#{escape(id)}[/tag] [path]{escape(detail)}[/path]"
 
     if console.is_terminal:
         _activity_status = console.status(line, spinner="line")
@@ -263,16 +264,16 @@ def render_command_exec(
 
     if success:
         status = "[ok]OK[/ok]"
-        extra_str = f" [bytes]{extra}[/bytes]" if extra else ""
+        extra_str = f" [bytes]{escape(extra)}[/bytes]" if extra else ""
     else:
         status = "[fail]FAIL[/fail]"
-        extra_str = f" [fail]{extra}[/fail]"
+        extra_str = f" [fail]{escape(extra)}[/fail]"
     badges = _tool_badges(tool, need_result)
 
     action = "流式工具完成" if success else "流式工具失败"
     console.print(
-        f"  {status} [tag]{action}：[/tag][{color}]{tool}[/{color}] "
-        f"{badges} [tag]#{id}[/tag] [path]{detail}[/path]{extra_str}",
+        f"  {status} [tag]{action}：[/tag][{color}]{escape(tool)}[/{color}] "
+        f"{badges} [tag]#{escape(id)}[/tag] [path]{escape(detail)}[/path]{extra_str}",
         highlight=False,
     )
 
@@ -307,8 +308,8 @@ def render_tool_summary(records: list):
         elif getattr(rec, "exit_code", None) is not None:
             extra = f" [bytes]exit={getattr(rec, 'exit_code')}[/bytes]"
         console.print(
-            f"    {mark} {kind} [{color}]{getattr(rec, 'tool', '')}[/{color}]"
-            f"[tag]#{getattr(rec, 'id', '')}[/tag] [path]{detail}[/path]{extra}",
+            f"    {mark} {kind} [{color}]{escape(getattr(rec, 'tool', ''))}[/{color}]"
+            f"[tag]#{escape(getattr(rec, 'id', ''))}[/tag] [path]{escape(detail)}[/path]{extra}",
             highlight=False,
         )
     if total > len(shown):
@@ -371,7 +372,7 @@ def render_need_result_return(tool: str = "", id: str = ""):
     """渲染 need_result 打断后返回给模型的事件。"""
     _flush_compact_tools()
     suffix = f" {tool}#{id}" if tool and id else ""
-    console.print(f"  [warn]工具结果已注入[/warn][tag]{suffix} 下一轮会继续[/tag]", highlight=False)
+    console.print(f"  [warn]工具结果已注入[/warn][tag]{escape(suffix)} 下一轮会继续[/tag]", highlight=False)
 
 
 def render_stream_stop(reason: str):
@@ -387,7 +388,7 @@ def render_stream_stop(reason: str):
             highlight=False,
         )
     elif reason and reason not in ("stop", "end_turn", "tool_calls"):
-        console.print(f"  [warn]STREAM STOP {reason}[/warn]", highlight=False)
+        console.print(f"  [warn]STREAM STOP {escape(reason)}[/warn]", highlight=False)
 
 
 def start_thinking():
@@ -549,10 +550,9 @@ def render_tool_call(name: str, args: dict):
     if _compact_tools.get() is not None:
         return
 
-    color = TOOL_LABELS.get(name, ("tool.native", name.upper()))[0]
     badges = _tool_badges(name)
-    args_str = _format_args(args)
-    line = f"  [tool.running]tool_call：{name}[/tool.running] {badges} {args_str}"
+    line = Text.from_markup(f"  [tool.running]tool_call：{escape(name)}[/tool.running] {badges} ", emoji=False)
+    line.append(_format_args(args))
     if console.is_terminal:
         _activity_status = console.status(line, spinner="line")
         _activity_status.start()
@@ -580,23 +580,26 @@ def render_tool_result(name: str, result: str, max_lines: int = 8):
         shown = lines
 
     console.print(
-        f"  [ok]OK[/ok] [tool.native]tool_result：{name}[/tool.native] {badges}",
+        f"  [ok]OK[/ok] [tool.native]tool_result：{escape(name)}[/tool.native] {badges}",
         highlight=False,
     )
     for line in shown:
-        console.print(f"  [think]{line}[/think]", highlight=False)
+        console.print(Text(f"  {line}", style="think"))
 
 
-def _format_args(args: dict, max_len: int = 140) -> str:
-    parts = []
+def _format_args(args: dict, max_len: int = 140) -> Text:
+    rendered = Text()
     for key, value in args.items():
         text = str(value).replace("\n", "\\n")
         if len(text) > 48:
             text = text[:45] + "..."
-        parts.append(f"{key}=[path]{text}[/path]")
-    rendered = " ".join(parts)
+        if rendered:
+            rendered.append(" ")
+        rendered.append(f"{key}=")
+        rendered.append(text, style="path")
     if len(rendered) > max_len:
-        rendered = rendered[:max_len - 3] + "..."
+        rendered = rendered[:max_len - 3]
+        rendered.append("...")
     return rendered
 
 
@@ -621,7 +624,7 @@ def render_context_compact(agent):
     stats = agent.message_stats()
     provider = agent.config.provider
     parts = [
-        f"[tag]model[/tag] [bytes]{provider.model}[/bytes]",
+        f"[tag]model[/tag] [bytes]{escape(provider.model)}[/bytes]",
         f"[tag]ctx[/tag] [bytes]{stats['chars']:,} chars[/bytes]",
         f"[tag]msgs[/tag] [bytes]{stats['messages']}[/bytes]",
     ]
@@ -642,11 +645,11 @@ def render_context_compact(agent):
 
 def render_error(msg: str):
     _flush_compact_tools()
-    console.print(f"\n[fail]✗ {msg}[/fail]\n", highlight=False)
+    console.print(Text(f"\n✗ {msg}\n", style="fail"))
 
 
 def render_info(msg: str):
-    console.print(f"[info]{msg}[/info]", highlight=False)
+    console.print(Text(msg, style="info"))
 
 
 def render_banner(model: str = "", *, legacy: bool = False):

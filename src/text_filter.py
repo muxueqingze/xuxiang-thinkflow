@@ -2,18 +2,18 @@
 
 import re
 
-from .deepseek_dsml import calls_opening, code_indented
+from .deepseek_dsml import QUOTED_INVOKE, QuotedInvoke, calls_opening, code_indented, partial_quoted_invoke
 from .parser import command_tag_prefixes
 
 
 class _MarkdownCommandStream:
-    def __init__(self, allow_legacy_tags: bool, *, visible: bool, plugin_tools: tuple[str, ...]):
+    def __init__(self, allow_legacy_tags: bool, *, visible: bool, plugin_tools: tuple[str, ...], dsml_examples: bool):
         self._visible = visible
         self._tag_prefixes = command_tag_prefixes(allow_legacy_tags, plugin_tools)
         self._start_re = re.compile(
             r"<(?P<name>" + "|".join(re.escape(prefix[1:]) for prefix in self._tag_prefixes) + r")(?=\s|/?>)"
         )
-        self.reset()
+        self.reset(dsml_examples=dsml_examples)
 
     def feed(self, text: str) -> str:
         self.command_ends.clear()
@@ -27,7 +27,9 @@ class _MarkdownCommandStream:
         self.command_ends.clear()
         return self._feed_line_piece("", ended=True)
 
-    def reset(self):
+    def reset(self, *, dsml_examples=False):
+        self._dsml_examples = dsml_examples
+        self._quoted_invoke = None
         self._line_prefix = ""
         self.source_end = 0
         self.command_ends: list[int] = []
@@ -70,7 +72,7 @@ class _MarkdownCommandStream:
 
     def _classify_line(self, text: str, ended: bool) -> bool | None:
         # Once a command body opens, its line prefixes belong to the payload.
-        if self._active_close or (self._visible and self._start_re.match(self._pending_tag)):
+        if self._quoted_invoke or self._active_close or (self._visible and self._start_re.match(self._pending_tag)):
             return True
         start = text.lstrip()
         marker = start[:1]
@@ -115,7 +117,7 @@ class _MarkdownCommandStream:
         position = end_offset - len(text)
         for part in re.findall(r"`+|[^`]+", text):
             position += len(part)
-            if part.startswith("`") and not (self._active_close or self._start_re.match(self._pending_tag)):
+            if part.startswith("`") and not (self._quoted_invoke or self._active_close or self._start_re.match(self._pending_tag)):
                 self._backticks += len(part)
                 continue
             if self._backticks:
@@ -145,9 +147,23 @@ class _MarkdownCommandStream:
         """
         original = text
         visible: list[str] = []
+        gate_parts: list[str] = []
+        gate_start = 0
         text = self._pending_tag + text
         self._pending_tag = ""
         while text:
+            if self._quoted_invoke:
+                size = self._quoted_invoke.consume(text)
+                if self._visible:
+                    visible.append(text[:size])
+                else:
+                    start = len(original) - len(text)
+                    gate_parts.extend((original[gate_start:max(start, 0)], " "))
+                    gate_start = max(0, start + size)
+                text = text[size:]
+                if self._quoted_invoke.closed:
+                    self._quoted_invoke = None
+                continue
             if self._active_close:
                 text = self._close_tail + text
                 end = text.find(self._active_close)
@@ -159,9 +175,18 @@ class _MarkdownCommandStream:
                 self._active_close = self._close_tail = ""
                 continue
             match = self._start_re.search(text)
+            if self._dsml_examples:
+                invoke = QUOTED_INVOKE.search(text)
+                if invoke and (match is None or invoke.start() < match.start()):
+                    if self._visible:
+                        visible.append(text[:invoke.start()])
+                    text = text[invoke.start():]
+                    self._quoted_invoke = QuotedInvoke()
+                    continue
             if match is None:
                 tail = text[text.rfind("<"):] if "<" in text else ""
-                if tail and any(prefix.startswith(tail) for prefix in self._tag_prefixes):
+                if tail and (any(prefix.startswith(tail) for prefix in self._tag_prefixes)
+                             or self._dsml_examples and partial_quoted_invoke(tail)):
                     self._pending_tag = tail
                 if self._visible:
                     visible.append(text[:-len(self._pending_tag)] if self._pending_tag else text)
@@ -191,17 +216,19 @@ class _MarkdownCommandStream:
             else:
                 self.command_ends.append(end_offset - len(text) + end + 1)
             text = text[end + 1:]
-        return "".join(visible) if self._visible else original
+        return "".join(visible) if self._visible else "".join(gate_parts) + original[gate_start:]
 
 
 class SafeTextStreamFilter(_MarkdownCommandStream):
     """Keep Markdown examples and remove live commands from visible text."""
 
-    def __init__(self, allow_legacy_tags: bool = True, *, plugin_tools: tuple[str, ...] = ()):
-        super().__init__(allow_legacy_tags, visible=True, plugin_tools=plugin_tools)
+    def __init__(self, allow_legacy_tags: bool = True, *, plugin_tools: tuple[str, ...] = (), dsml_examples=False):
+        super().__init__(allow_legacy_tags, visible=True, plugin_tools=plugin_tools, dsml_examples=dsml_examples)
 
     def flush(self) -> str:
         visible = super().flush()
+        if self._dsml_examples and self._pending_tag.startswith("<｜"):
+            visible += self._pending_tag
         self._pending_tag = self._active_close = self._close_tail = ""
         return visible
 
@@ -209,12 +236,13 @@ class SafeTextStreamFilter(_MarkdownCommandStream):
 class MarkdownFenceCommandGate(_MarkdownCommandStream):
     """Exclude top-level fences and same-line inline code from live commands."""
 
-    def __init__(self, allow_legacy_tags: bool = False, *, plugin_tools: tuple[str, ...] = ()):
-        super().__init__(allow_legacy_tags, visible=False, plugin_tools=plugin_tools)
+    def __init__(self, allow_legacy_tags: bool = False, *, plugin_tools: tuple[str, ...] = (), dsml_examples=False):
+        super().__init__(allow_legacy_tags, visible=False, plugin_tools=plugin_tools, dsml_examples=dsml_examples)
 
 
-def strip_command_blocks(text: str, *, allow_legacy_tags: bool, plugin_tools: tuple[str, ...] = ()) -> str:
-    stream_filter = SafeTextStreamFilter(allow_legacy_tags, plugin_tools=plugin_tools)
+def strip_command_blocks(text: str, *, allow_legacy_tags: bool, plugin_tools: tuple[str, ...] = (),
+                         dsml_examples=False) -> str:
+    stream_filter = SafeTextStreamFilter(allow_legacy_tags, plugin_tools=plugin_tools, dsml_examples=dsml_examples)
     visible = stream_filter.feed(text) + stream_filter.flush()
     head = visible.lstrip()
     if code_indented(visible[:len(visible) - len(head)]) and calls_opening(head):

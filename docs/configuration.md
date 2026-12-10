@@ -42,6 +42,8 @@ thinkflow --system-prompt my-guidance.md
 
 明确的模型、端点等CLI选项覆盖选定profile；`--set`中的直接字段最后应用。项目共享设置使用不含凭据的覆盖文件，连接凭据可以继续使用用户配置或现有环境变量入口。
 
+命名端点优先使用自己的 API key。需要多个端点共用同一把 key 时，可以显式放在顶层。想清除继承的工具名单时，在对应 profile 把 `native_tools` 或 `disabled_native_tools` 设为 `[]`。
+
 ## 桌面设置
 
 常用连接、模型、思考、权限及工程指引继续使用表单。「更多运行配置」编辑一个JSON对象，可配置：

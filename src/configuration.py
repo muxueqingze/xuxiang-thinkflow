@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from .model_registry import merge_active_provider
+from .model_registry import merge_provider_layer, provider_defaults
 from .runtime_context import thinkflow_home
 
 
@@ -94,11 +94,12 @@ def looks_like_thinkflow_config(data) -> bool:
 def apply_env_defaults(config: dict) -> dict:
     result = deepcopy(config)
     for key, names in ENV_DEFAULTS.items():
-        if not result.get(key):
-            for name in names:
-                if value := os.environ.get(name):
-                    result[key] = value
-                    break
+        value = next((os.environ[name] for name in names if os.environ.get(name)), None)
+        if value:
+            if not result.get(key):
+                result[key] = value
+            if key != 'active_provider' and '_provider_defaults' in result and not result['_provider_defaults'].get(key):
+                result['_provider_defaults'][key] = value
     return result
 
 
@@ -204,7 +205,7 @@ class Configuration:
         merged, sources = {}, {}
         layers = [*self.layers, *([('command line', overrides)] if overrides else [])]
         for origin, layer in layers:
-            resolved_layer = merge_active_provider(layer, selected)
+            resolved_layer = merge_provider_layer(layer, selected)
             merged = merge_settings(merged, resolved_layer)
             for key, _ in leaf_paths(resolved_layer):
                 if key == 'active_provider' and key not in layer:
@@ -217,6 +218,8 @@ class Configuration:
             merged['active_provider'] = selected
         if selected_from_env:
             sources['active_provider'] = 'env:THINKFLOW_ACTIVE_PROVIDER'
+        if merged.get('providers'):
+            merged['_provider_defaults'] = {**provider_defaults(raw), 'active_provider': selected}
         if use_env:
             filled = apply_env_defaults(merged)
             for key, names in ENV_DEFAULTS.items():
@@ -225,18 +228,20 @@ class Configuration:
             merged = filled
         if overrides:
             merged = merge_settings(merged, overrides)
+            if 'api_key' in overrides and merged.get('providers'):
+                merged['_provider_defaults']['api_key'] = overrides['api_key']
             for key, _ in leaf_paths(overrides):
                 sources[key] = 'command line'
         # /model uses the stored profiles. Apply the same layer precedence as a
         # fresh invocation selecting that profile, including explicit null/false.
-        for key in ('prompt_cache_key', 'anthropic_prompt_cache'):
+        for key in ('prompt_cache_key', 'anthropic_prompt_cache', 'native_tools', 'disabled_native_tools'):
             if not any(key in layer for _, layer in layers):
                 continue
             for name, profile in (merged.get('providers') or {}).items():
                 if not isinstance(profile, dict):
                     continue
                 for origin, layer in reversed(layers):
-                    settings = layer if layer is overrides and key in layer else merge_active_provider(layer, name)
+                    settings = layer if layer is overrides and key in layer else merge_provider_layer(layer, name)
                     if key in settings:
                         profile[key] = settings[key]
                         sources[f'providers.{name}.{key}'] = origin

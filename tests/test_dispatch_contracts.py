@@ -137,6 +137,42 @@ class DispatchContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.agent.context.records), 1)
         self.assertEqual(self.agent.messages[-1]['content'], 'Second answer.')
 
+    async def test_snapshot_switch_resets_both_parser_id_windows_and_keeps_receipt_checks(self):
+        from test_stream_completion_regression import Stream, choice
+
+        initial = json.loads(json.dumps(self.agent.to_snapshot()))
+        source = self.root / 'source.txt'
+        read = '<tf-read id="1" path="source.txt" />'
+        append = '<tf-append id="2" path="source.txt">A</tf-append>'
+        for channel in ('content', 'reasoning_content'):
+            with self.subTest(channel=channel):
+                self.agent.load_snapshot(initial)
+                source.write_text('old session', encoding='utf-8')
+                final = ({'content': append + append + 'New answer.'} if channel == 'content'
+                         else {'reasoning_content': append + append, 'content': 'New answer.'})
+                replies = [Stream(choice({channel: read}, 'stop')),
+                           Stream(choice({'content': 'Old answer.'}, 'stop')),
+                           Stream(choice({channel: read}, 'stop')),
+                           Stream(choice(final, 'stop'))]
+                requests = []
+
+                def respond(request):
+                    requests.append(json.loads(request.content))
+                    return httpx.Response(200, stream=replies[len(requests) - 1])
+
+                await self.agent.client.aclose()
+                self.agent.client = httpx.AsyncClient(base_url='http://fixture.test', transport=httpx.MockTransport(respond))
+                await self.agent.run('Read the old session file.')
+                self.agent.load_snapshot({**initial, 'session_id': 'new-session'})
+                source.write_text('new session', encoding='utf-8')
+                await self.agent.run('Read the new session file and append once.')
+                self.assertEqual(len(requests), 4)
+                self.assertIn('new session', requests[3]['messages'][-1]['content'])
+                self.assertNotIn('old session', requests[3]['messages'][-1]['content'])
+                self.assertEqual(source.read_text(encoding='utf-8'), 'new sessionA')
+                self.assertEqual([(r.id, r.status) for r in self.agent.context.records],
+                                 [('1', 'success'), ('2', 'success')])
+
     async def test_changed_input_to_unknown_write_stops_before_next_request(self):
         await self._serve_text('<tf-write id="1" path="log">first</tf-write>')
         unknown = ExecutionResult(False, tool='write', status='unknown', error='receipt unavailable')

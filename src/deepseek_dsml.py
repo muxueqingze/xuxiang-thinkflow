@@ -22,6 +22,67 @@ _REASONING_START = re.compile(r"(?:[ \t]*\r?\n)* {0,3}" + _CALLS_OPEN.pattern + 
 _REASONING_END = re.compile(_CALLS_CLOSE.pattern + r"\s*\Z")
 _MARKUP_LINE = re.compile(r"(?m)^ {0,3}</?｜+[ \t]*DSML[ \t]*｜+[ \t]*(?:parameter|invoke|calls)\b([^\r\n]*)")
 
+# A gateway may quote an invoke inside prose. Match its boundary without
+# requiring executable arguments, just as the recovery diagnostic does.
+_QUOTED_MARKER = r"｜+[ \t]*DSML[ \t]*｜+[ \t]*"
+QUOTED_INVOKE = re.compile("<" + _QUOTED_MARKER + r"invoke(?=[\s/>])")
+_QUOTED_CONTROL = re.compile(
+    "</" + _QUOTED_MARKER + r"invoke[ \t]*>|<(" + _QUOTED_MARKER + r"parameter)(?=\s)([^<>]*)>"
+)
+
+
+def partial_quoted_invoke(tail):
+    if not tail.startswith("<｜"):
+        return False
+    compact = re.sub("｜+", "｜", tail.replace(" ", "").replace("\t", ""))
+    return "<｜DSML｜invoke".startswith(compact)
+
+
+class QuotedInvoke:
+    """Consume a literal invoke, returning the first offset outside its body."""
+
+    def __init__(self):
+        self.in_open_tag = True
+        self.pending = ""
+        self.parameter_close = ""
+        self.closed = False
+
+    def consume(self, piece):
+        text = self.pending + piece
+        pos = 0
+        if self.in_open_tag:
+            end = text.find(">")
+            if end < 0:
+                self.pending = text[-1:]
+                return len(piece)
+            self.in_open_tag = False
+            pos = end + 1
+            self.closed = text[:end].endswith("/")
+        while not self.closed:
+            if self.parameter_close:
+                end = text.find(self.parameter_close, pos)
+                if end < 0:
+                    self.pending = text[pos:][-(len(self.parameter_close) - 1):]
+                    return len(piece)
+                pos = end + len(self.parameter_close)
+                self.parameter_close = ""
+            match = _QUOTED_CONTROL.search(text, pos)
+            if match is None:
+                start = text.rfind("<", pos)
+                tail = text[start:] if start >= 0 else ""
+                partial_tag = tail.startswith(("<｜", "</｜")) and ">" not in tail
+                self.pending = tail if partial_tag or tail in ("<", "</") else ""
+                return len(piece)
+            pos = match.end()
+            if match[1]:
+                attrs = match[2]
+                self.parameter_close = "</" + match[1] + attrs[len(attrs.rstrip()):] + ">"
+            else:
+                self.closed = True
+        consumed = pos - len(self.pending)
+        self.pending = ""
+        return consumed
+
 
 def code_indented(leading_whitespace):
     indent = leading_whitespace.rsplit("\n", 1)[-1]

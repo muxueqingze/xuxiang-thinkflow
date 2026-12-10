@@ -53,6 +53,8 @@
 
 `/models` 查看当前模型目录。`/models refresh` 可主动刷新当前 OpenAI 兼容提供方的目录。切换模型、思考强度或会话时，先等待活动任务结束。持久修改使用 `thinkflow config`，用 `thinkflow config show --sources` 查看实际配置和来源。 [配置与嵌入](configuration.md)
 
+`/model` 只在前缀匹配已配置的端点名时切换端点。例如，配置了 `local` 时，`/model local/qwen2.5:7b` 会切到该端点；在当前端点输入 `/model qwen2.5:7b` 可直接选用带版本标签的模型。
+
 从 `/resume` 选择历史版本可以沿当时的进度继续。开启自动保存时，ThinkFlow 给续接的会话分配新 ID，单独保存后续消息、工具回执和输出。原会话与所选历史版本都可以再次打开。列表会合并内容相同的快照，并保留同一会话中内容不同的版本。
 
 ### 思考强度

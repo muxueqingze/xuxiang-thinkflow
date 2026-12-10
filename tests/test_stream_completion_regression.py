@@ -9,6 +9,7 @@ import httpx
 
 from src.agent_loop import AgentConfig, AgentLoop
 from src.provider import ProviderConfig
+from src.text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter
 
 
 def choice(delta, finish=None):
@@ -199,6 +200,89 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
         agent.config.provider.native_tools = ['pwd']
         await agent.run('Show the current working directory.')
         self.assertEqual([(r.tool, r.status) for r in agent.context.records], [('pwd', 'success')])
+
+    def test_dsml_documentation_boundaries_in_gate_and_visible_text(self):
+        # A document-only tag lets us test both projections without executing tools.
+        sample = '<tf-example id="1" />'
+        outer = '<tf-example id="2" />'
+        marker = '｜ DSML ｜ '
+        close = '</' + marker + 'invoke>'
+        param = '<' + marker + 'parameter name="content" string="true" >'
+        body = param + 'Here is a delimiter: ' + close + ' `' + sample + '\n' + '</' + marker + 'parameter >'
+        for invoke in ('<' + marker + 'invoke name="show">' + body + close,
+                       '<' + marker + 'invoke broken>' + sample + close,
+                       '<' + marker + 'invoke/>', '<' + marker + 'invoker>', '<｜DSML｜ calls>',
+                       '</' + marker + 'invoke>', '<｜DSML｜'):
+            prefix = 'A literal <' + invoke + '. '
+            source = prefix + outer + 'End.'
+            for chunks in ([source], list(source)):
+                with self.subTest(invoke=invoke, chunks=len(chunks)):
+                    gate = MarkdownFenceCommandGate(plugin_tools=('example',))
+                    visible = SafeTextStreamFilter(plugin_tools=('example',))
+                    for stream in (gate, visible):
+                        stream.reset(dsml_examples=True)
+                    gated = ''.join(gate.feed(chunk) for chunk in chunks) + gate.flush()
+                    rendered = ''.join(visible.feed(chunk) for chunk in chunks) + visible.flush()
+                    self.assertNotIn(sample, gated)
+                    self.assertIn(outer, gated)
+                    self.assertEqual(rendered, prefix + 'End.')
+
+    async def test_dsml_examples_allow_following_file_work_in_both_channels(self):
+        text = 'Wire example: ' + DSML_SPACED_PWD
+        save = '<tf-write id="1" path="示例.txt">' + DSML_SPACED_PWD + '</tf-write>'
+        for channel in ('content', 'reasoning_content'):
+            with self.subTest(channel=channel):
+                stream = text + '\n' + save
+                frames = [choice({channel: char}) for char in stream]
+                agent, requests, events = self.scripted(Stream(*frames, choice({'content': 'Done.'}, 'stop')))
+                agent.config.provider.model = 'deepseek-flash'
+                await agent.run('Save the documented example.')
+                self.assertEqual(len(requests), 1)
+                self.assertEqual([(r.id, r.tool) for r in agent.context.records], [('1', 'write')])
+                self.assertEqual(Path(agent.config.cwd, '示例.txt').read_text(encoding='utf-8'), DSML_SPACED_PWD)
+                displayed = ''.join(e['text'] for e in events if e['type'] == 'text_delta')
+                self.assertEqual(displayed, text + '\nDone.' if channel == 'content' else 'Done.')
+                self.assertEqual(agent.messages[-1]['content'], displayed)
+
+    async def test_dsml_markdown_and_file_payload_preserve_their_own_boundaries(self):
+        sample = DSML_SPACED_PWD
+        write = '<tf-write id="1" path="example.txt">' + sample + '</tf-write>'
+        docs = '```xml\n' + sample + '\n```\nInline `' + sample + '`.\n'
+        output = 'Before.\n' + write + '\n' + docs + '<tf-touch id="2" path="done.txt" />Done.'
+        agent, requests, events = self.scripted(Stream(*(choice({'content': c}) for c in output), '[DONE]'))
+        agent.config.provider.model = 'deepseek-flash'
+        await agent.run('Save and explain the example.')
+        self.assertEqual(Path(agent.config.cwd, 'example.txt').read_text(encoding='utf-8'), sample)
+        self.assertTrue(Path(agent.config.cwd, 'done.txt').is_file())
+        self.assertEqual([(r.id, r.tool) for r in agent.context.records], [('1', 'write'), ('2', 'touch')])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'), 'Before.\n\n' + docs + 'Done.')
+
+    def test_dsml_filter_configuration_is_scoped_to_the_current_provider(self):
+        # The plugin tag has no runtime tool. Exercise only the text projections.
+        text = 'Syntax: <｜DSML｜invoke name="sample"><tf-example id="7" /></｜DSML｜invoke>.'
+        gate = MarkdownFenceCommandGate(plugin_tools=('example',))
+        visible = SafeTextStreamFilter(plugin_tools=('example',))
+        for deepseek in (False, True, False):
+            with self.subTest(deepseek=deepseek):
+                for stream in (gate, visible):
+                    stream.reset(dsml_examples=deepseek)
+                self.assertEqual('<tf-example' in gate.feed(text), not deepseek)
+                self.assertEqual('<tf-example' in visible.feed(text), deepseek)
+
+    async def test_native_call_after_documented_invoke_keeps_provider_receipt(self):
+        native = choice({'tool_calls': [{'index': 0, 'id': 'provider-1', 'function': {
+            'name': 'pwd', 'arguments': '{}'}}]}, 'tool_calls')
+        for channel in ('content', 'reasoning_content'):
+            with self.subTest(channel=channel):
+                agent, requests, _ = self.scripted(
+                    Stream(choice({channel: 'An example is ' + DSML_SPACED_PWD}), native),
+                    Stream(choice({'content': 'Done.'}, 'stop')))
+                agent.config.provider.model = 'deepseek-flash'
+                agent.config.provider.native_tools = ['pwd']
+                await agent.run('Report the working directory.')
+                self.assertEqual([(r.id, r.tool) for r in agent.context.records], [('provider-1', 'pwd')])
+                self.assertEqual(len(requests), 2)
 
     async def test_dsml_native_precedence_and_ordinary_examples(self):
         text = '<｜DSML｜ calls><｜DSML｜ invoke name="pwd"></｜DSML｜ invoke></｜DSML｜ calls>'

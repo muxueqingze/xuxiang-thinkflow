@@ -297,20 +297,18 @@ def switch_model(agent: AgentLoop, selection):
     if not text:
         renderer.render_error("模型名不能为空")
         return
-    provider_name = ""
     model = text
-    for separator in ("/", ":"):
-        if separator in text:
-            provider_name, model = text.split(separator, 1)
-            break
-    if provider_name:
-        profile = find_provider_profile(agent.config.provider, provider_name.strip())
-        if profile is None:
-            renderer.render_error(f"未知 provider: {provider_name.strip()}")
+    # Profile and model IDs can both contain separators. Match the longest named profile.
+    for separator in reversed(list(re.finditer(r"[/:]", text))):
+        profile = find_provider_profile(agent.config.provider, text[:separator.start()].strip())
+        if profile is not None:
+            model = text[separator.end():].strip()
+            if not model:
+                renderer.render_error("模型名不能为空")
+                return
+            apply_provider_profile(agent, profile, model)
+            renderer.render_info(f"model switched to {profile.name}/{model} · 思考 {thinking_label(agent.config.provider)}")
             return
-        apply_provider_profile(agent, profile, model.strip())
-        renderer.render_info(f"model switched to {profile.name}/{model.strip()} · 思考 {thinking_label(agent.config.provider)}")
-        return
     provider = agent.config.provider
     if provider.model != model:
         profile = find_provider_profile(provider, provider.profile_name or "default")
@@ -1518,7 +1516,7 @@ def main():
         init_home_layout()
         return
 
-    invocation_overrides = {}
+    invocation_overrides = {"api_key": args.api_key} if args.api_key else {}
     try:
         for assignment in args.setting_overrides:
             key, separator, value = assignment.partition('=')
@@ -1538,8 +1536,6 @@ def main():
         sys.exit(1)
 
     # 命令行覆盖
-    if args.api_key:
-        config["api_key"] = args.api_key
     if args.base_url:
         config["base_url"] = args.base_url
     if args.api_path:

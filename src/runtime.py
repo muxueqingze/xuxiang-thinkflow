@@ -1,11 +1,12 @@
 """Public runtime assembly: shared by CLI, desktop and embedded hosts."""
 from copy import deepcopy
 from dataclasses import asdict
+import os
 from .agent_loop import AgentConfig, AgentLoop
 from .compaction import CompactionConfig
 from .configuration import validate_runtime_settings
 from .interfaces import InterfaceConfig
-from .model_registry import choose_model
+from .model_registry import choose_model, merge_active_provider
 from .prompts import BUILTIN_SYSTEM_PROMPT
 from .provider import ProviderConfig, ProviderProfileConfig
 from .runtime_context import build_context_prompt
@@ -69,8 +70,33 @@ def _config_list(value) -> list[str]:
     return [str(value)]
 
 
+def _runtime_provider_config(config: dict) -> dict:
+    """SDK callers can supply raw profiles or the resolved CLI configuration."""
+    if not config.get("providers"):
+        return config
+    if "_provider_defaults" in config:
+        if config["_provider_defaults"].get("active_provider") == config.get("active_provider"):
+            return config
+        return merge_active_provider(config)
+    merged = merge_active_provider(config)
+    if "_provider_defaults" not in merged:
+        return config
+    profile = _as_config_dict(config["providers"][str(config["active_provider"])])
+    # Preserve explicit flat SDK settings, including a host clearing a tool list.
+    # Resolve connection fields together. A profile's empty tool lists clear defaults.
+    for key in config:
+        if key in ("provider", "base_url", "api_path", "api_key"):
+            continue
+        if key in ("native_tools", "disabled_native_tools") and profile.get(key) == []:
+            continue
+        merged[key] = config[key]
+    return merged
+
+
 def build_provider_profiles(config: dict) -> list[ProviderProfileConfig]:
+    config = _runtime_provider_config(config)
     providers = _as_config_dict(config.get("providers"))
+    defaults = config.get("_provider_defaults", config)
     active = str(config.get("active_provider", "") or "")
     profiles: list[ProviderProfileConfig] = []
 
@@ -98,14 +124,17 @@ def build_provider_profiles(config: dict) -> list[ProviderProfileConfig]:
                     "model_discovery",
                 ):
                     value = config.get(key)
-                    if key in ("max_tokens", "native_tools", "disabled_native_tools", "prompt_cache_key",
+                    if key in ("api_key", "max_tokens", "native_tools", "disabled_native_tools", "prompt_cache_key",
                                "anthropic_prompt_cache") and key in config or value not in ("", None, [], {}):
                         effective[key] = value
                 models = _config_list(config.get("_resolved_models") or config.get("models") or profile.get("models"))
                 source = str(config.get("_resolved_model_source", "") or "configured")
             else:
-                if not effective.get("api_key") and config.get("api_key"):
-                    effective["api_key"] = config.get("api_key")
+                if not effective.get("api_key"):
+                    effective["api_key"] = defaults.get("api_key")
+                for key in ("native_tools", "disabled_native_tools"):
+                    if key not in effective and key in defaults:
+                        effective[key] = defaults[key]
                 models = _config_list(profile.get("models"))
                 source = "configured"
 
@@ -167,8 +196,9 @@ def build_provider_profiles(config: dict) -> list[ProviderProfileConfig]:
 
 
 def build_agent_config(config: dict, system_prompt: str | None = None, cwd: str = None) -> AgentConfig:
+    config = _runtime_provider_config(config)
     validate_runtime_settings(config)
-    effective_cwd = cwd or config.get("cwd", ".")
+    effective_cwd = os.path.abspath(os.path.expanduser(cwd or config.get("cwd", ".")))
     if system_prompt is None:
         system_prompt = resolve_system_prompt(config, cwd=effective_cwd)
     provider_config = ProviderConfig(
@@ -234,6 +264,7 @@ def effective_config(config: dict, cwd: str = None) -> dict:
     """Preview defaults through actual runtime construction, without loading context or opening HTTP."""
     runtime = build_agent_config(config, system_prompt='', cwd=cwd)
     result = deepcopy(config)
+    result.pop('_provider_defaults', None)
     provider = asdict(runtime.provider)
     for key in ('base_url', 'api_path', 'api_key', 'model', 'thinking_budget', 'thinking_mode',
                 'reasoning_effort', 'max_tokens', 'stream_options_include_usage',
