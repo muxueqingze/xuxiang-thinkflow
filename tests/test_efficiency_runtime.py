@@ -235,8 +235,13 @@ class RuntimeEfficiencyTests(unittest.IsolatedAsyncioTestCase):
         await self.agent.client.aclose()
         self.agent.client = httpx.AsyncClient(base_url='https://fixture.invalid', transport=httpx.MockTransport(receive))
         await self.agent.run('continue')
-        self.assertIn(payload, requests[0]['messages'][-1]['content'])
-        self.assertIn('receipt:1', requests[0]['messages'][-1]['content'])
+        # A delayed result belongs to the preceding task. It must survive
+        # compaction exactly once, ahead of the new instruction.
+        messages = requests[0]['messages']
+        self.assertEqual(sum((item.get('content') or '').count(payload) for item in messages), 1)
+        self.assertIn(payload, messages[-2]['content'])
+        self.assertIn('receipt:1', messages[-2]['content'])
+        self.assertTrue(messages[-1]['content'].startswith('continue'))
 
     async def test_shell_preserves_python_utf8_environment(self):
         (self.root / 'unicode_check.py').write_text("print('Zo\\u00eb \\u4e2d\\u6587')\n")

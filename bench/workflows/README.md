@@ -1,6 +1,27 @@
 # 跨进程接力实验
 
-每个阶段启动独立进程，保留本地会话，继承上一阶段的真实磁盘状态。第一阶段出错仍继续评分。所有任务使用合成文件，模型仅使用文件操作与本地会话检索。JSON 任务按字段和类型评分，数组保持顺序。评分器在模型进程退出后独立核对文件集合、字段、原始备注和最终答复。要求的字段之外多一个字段也判答复失败。
+每个阶段启动独立进程，保留本地会话，继承上一阶段的真实磁盘状态。第一阶段出错仍继续评分。任务使用合成文件或已发布的公开源码摘件，模型仅使用文件操作与本地会话检索。JSON 任务按字段和类型评分，数组保持顺序。评分器在模型进程退出后独立核对文件集合、字段、原始备注和最终答复。要求的字段之外多一个字段也判答复失败。
+
+## 七阶段源码维护
+
+[maintenance](maintenance.py) 从 [v0.11.1 的 src/workspace.py](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.1/src/workspace.py) 开始。仓库内保留[原文](workspace_v0.11.1.py.txt)，重跑不需要联网下载源码或检出旧标签。实验目录初始只有这个模块。七次交办覆盖拆分预览和附件限额、提取常量模块、调整目录过滤以及上线时兑现早期约定。第 4、6 阶段开始前，宿主模拟同事直接修改源码。
+
+前六阶段对照指定方法和常量的目标语法树，其他部分与当次开工前的磁盘状态比对。末阶段核对两个文件的整体语法树。空白、普通注释、引号、集合元素顺序和部分等价数字写法不影响评分。答复单独核对。评分器不导入或执行生成的代码。语法树比较只验收题目指定的局部改法，其他等价重构可能无法通过。该实验没有运行完整项目或验证运行时行为。
+
+### 2026-12-12 本地实测
+
+在 Windows 上用同一 GLM-5.4 高推理设置和七份相同交办，每次重新启动进程。下表核对完整走完的运行。ThinkFlow 两组 SDK 使用 0.12.0 开发期间固定的源码，之后归档编号、文件归属和失败恢复另有修正。两方均未注册额外的任务验收回调。
+
+| 客户端与历史 | 文件 | 答复 | 请求 | 总 token | 未缓存输入 | 各阶段耗时合计 |
+|---|---:|---:|---:|---:|---:|---:|
+| ThinkFlow 0.12.0 本地 npm 安装包，CLI 正常恢复 | 7/7 | 7/7 | 11 | 80,796 | 29,041 | 74.13 秒 |
+| ThinkFlow SDK，自然历史 | 7/7 | 7/7 | 11 | 86,808 | 30,033 | 99.81 秒 |
+| ThinkFlow SDK，第 3 到 7 阶段各强制压缩一次 | 7/7 | 7/7 | 12 | 53,230 | 40,816 | 81.92 秒 |
+| Pi 1.9.0，自然历史，重新开始 | 7/7 | 7/7 | 28 | 207,255 | 41,540 | 98.62 秒 |
+
+最终 CLI 组使用本地安装的 `thinkflow` 命令，首次交办指定 `--session`，余下 6 次带 `--resume`。逐次读取落盘的同一会话，检查用户请求序号、末次助手正文和实际文件。两组 SDK 数据来自构建之前，CLI 是安装包单独验收。
+
+Pi 首次尝试在第 6 阶段读完文件后进程以 3221226505 退出，前 5 阶段通过。该次含退出前共 13 个 HTTP 200、66,560 token，单独记录。表中 Pi 来自新目录完整重跑。ThinkFlow 强制压缩组第 3 阶段出现一次行内思考标签，提前结束该流并在后续请求修正，表内已计入。SDK 自然历史组第 4、6 阶段都提示了文件变化。七阶段各跑一次完整对照，耗时包括进程启动和网络等待。强制压缩组总量更小，但其未缓存输入高于常规组。
 
 ## 十阶段接力与旧要求检索
 
@@ -26,6 +47,8 @@
 
 ```text
 python -m bench.workflows.compare temp/paired
+python -m bench.workflows.compare temp/maintenance-pair maintenance
+python -m bench.workflows.run temp/maintenance-reload maintenance glm
 python -m bench.workflows.compare temp/season-pair season
 python -m bench.workflows.run temp/season-pressure season glm
 python -m bench.workflows.run temp/archive-lookup archive glm
@@ -36,7 +59,7 @@ python -m bench.workflows.run temp/session2 holdout glm,deepseek,glm
 python -m bench.workflows.run temp/session3 validate glm,deepseek,glm
 ```
 
-- `compare` 默认运行 handoff、holdout 和 transfer，可显式指定 season。两方同用 GLM-5.4，保持正常历史，不强制压缩，均无额外宿主验收。Pi 用原生文件工具和独立会话 ID，ThinkFlow 走 SDK 的流式工具协议。分别核对 Pi 会话中的用户消息数和 ThinkFlow 快照的请求数。进程耗时包含启动，不能代替模型延迟。每阶段最多 12 次调用、240 秒的计量窗口。
+- `compare` 默认运行 handoff、holdout 和 transfer，可显式指定 season 或 maintenance。两方同用 GLM-5.4，保持正常历史，不强制压缩，均无额外宿主验收。Pi 用原生文件工具和独立会话 ID，ThinkFlow 走 SDK 的流式工具协议。分别核对 Pi 会话中的用户消息数和 ThinkFlow 快照的请求数。进程耗时包含启动，不能代替模型延迟。每阶段最多 12 次调用、240 秒的计量窗口。
 - `run` 用 ThinkFlow，第三阶段在接收新要求前显式压缩一次。可选 `TF_BENCH_SOURCE` 指定另一份含 src 的检出目录。跨模型题顺序为 GLM-5.4、DeepSeek V4 Pro、GLM-5.4。端点配置见 [run.py](run.py)。
 - [handoff](handoff.py) 在第二次输入之前把预览帧数从 17 改到 23，保留长度与修改时间。要求先算总格数，再写两倍值。错误地相信旧输入会写出 136，正确结果为 184。
 - [holdout](holdout.py) 要维护摄影课的申请、库存与看板。第二阶段有人工改动。首轮已作为独立题使用，后续用于定位漏写和答复偏差。

@@ -814,13 +814,13 @@ class AgentLoop:
     async def _read_skill_tool(self, tool_input: dict) -> str:
         return self.skill_manager.read_skill(str(tool_input.get("name", "") or ""))
 
-    def _build_headers(self) -> dict:
+    def _build_headers(self, session_id=None) -> dict:
         """构建请求头。"""
         from . import __version__
         p = self.config.provider
         common = {"content-type": "application/json", "User-Agent": f"ThinkFlow/{__version__}"}
         if urlparse(p.base_url).hostname == 'opencode.ai':
-            common['x-opencode-session'] = self.session_id
+            common['x-opencode-session'] = self.session_id if session_id is None else session_id
         if p.format == "anthropic":
             return {
                 **common,
@@ -1821,10 +1821,7 @@ class AgentLoop:
                 elif assistant_reasoning and not clean_text and not commands_this_turn:
                     continue_message += ('\n上一轮只有思考而没有执行或可交付输出。已有分析保留，'
                                          '请推进最小可验证操作，避免重新展开完整方案。')
-                self.messages.append({
-                    "role": "user",
-                    "content": continue_message,
-                })
+                self._pending_final_feedback = continue_message
                 return True
             self.stopped_reason = 'max_auto_continues'
             self.last_error = '模型输出仍被截断，已达到自动续写上限；任务尚未完成。'
@@ -1927,9 +1924,9 @@ class AgentLoop:
             return False
         seen.update(progress)
         self._auto_continue_count += 1
-        self.messages.append({'role': 'user', 'content': (
+        self._pending_final_feedback = (
             f"[THINKFLOW CONTINUE] 当前没有待回传的执行结果，计划步骤 {step['id']} 仍待执行。"
-            "继续时请发出实际工具调用；需要用户决定或暂停时，将当前步骤标记为 blocked。")})
+            "继续时请发出实际工具调用；需要用户决定或暂停时，将当前步骤标记为 blocked。")
         return True
 
     async def _run_delivery_step(self, cmd: str, directory: Path) -> ExecutionResult:
@@ -2179,7 +2176,8 @@ class AgentLoop:
     def _prior_receipt(self, command: Command, fingerprint: str, tool_input: dict | None = None):
         previous = self.context.original_receipt(command.id)
         executed = command.id in self._executed_ids
-        if not (executed or previous or command.repeated_id or command.id in self.context.skipped_ids):
+        if not (executed or previous or command.repeated_id or command.id in self.context.skipped_ids
+                or self.context.archived_id(command.id, native=tool_input is not None)):
             return None
         # A plan can keep a receipt alive longer than the execution window.
         expected = self._command_fingerprints.get(command.id)
@@ -2607,45 +2605,64 @@ class AgentLoop:
             "usage": self.usage.to_dict(),
         }
 
-    def load_snapshot(self, data: dict):
-        """恢复会话状态。"""
-        self.last_answer = None
-        self._workspace_notice = None
+    def load_snapshot(self, data: dict, *, output_dir=None):
+        """Restore a complete session or leave the current one usable."""
+        if self._run_active:
+            raise RuntimeError("Cannot replace a running session")
+        session_id = data.get('session_id', self.session_id)
+        headers = httpx.Headers(self._build_headers(session_id))
+        messages = deepcopy(data.get("messages", []))
+        if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+            raise ValueError("会话消息格式损坏。")
+        conversation = ConversationContext.from_dict(data.get('conversation', {}))
+        unfinished = deepcopy(data.get("unfinished"))
+        stopped_reason = unfinished["reason"] if unfinished else ""
+        restore_summary(messages, conversation, self.config.compaction)
+        plan = validate_plan(data.get('task_plan', {'explanation': '', 'steps': []}))
+        tools = set(data.get('additional_native_tools', []))
+        context = ContextManager.from_dict(data.get("context", {}), output_store=self.outputs,
+                                           redact_output=self.executor.redact_output)
+        restored = [str(item) for item in data.get("executed_ids", []) if item][-MAX_EXECUTED_IDS:]
+        executed = set(restored)
+        fingerprints = {str(key): str(value) for key, value in data.get("command_fingerprints", {}).items()
+                        if str(key) in executed}
+        turns = int(data.get("turn_count", 0) or 0)
+        compactions = int(data.get("compaction_count", 0) or 0)
+        sequence = int(data.get("event_sequence", 0) or 0)
+        # Usage is diagnostic. Older snapshots can lack these counters.
+        try:
+            usage = SessionUsage.from_dict(deepcopy(data.get("usage") or {}))
+        except (TypeError, ValueError, AttributeError):
+            usage = SessionUsage(label="thinkflow")
+
+        # A moved or incomplete output archive can fail after the read ranges
+        # are decoded. Keep the old grants and output binding together.
+        prior_reads = self.executor.snapshot_read_baselines()
+        try:
+            self.executor.restore_read_baselines(data.get('read_baselines', {}))
+            self.outputs.load(data.get('outputs', {}), root=output_dir, verify=True)
+        except Exception:
+            self.executor.restore_read_baselines(prior_reads)
+            raise
+
+        self.session_id = session_id
+        self.client.headers.update(headers)
+        self.messages, self.conversation, self.context = messages, conversation, context
+        self.task_plan = plan
+        self.native_write_fallback = data.get('native_write_fallback') is True
+        self.additional_native_tools = tools
+        self._executed_ids, self._executed_ids_order = executed, deque(restored)
+        self._command_fingerprints = fingerprints
+        self._turn_count = self.events.turn = turns
+        self.events.sequence = sequence
+        self.usage = usage
+        self.compaction_count = compactions
+        self.last_compaction = None
+        self.last_input_tokens_estimate = 0
+        self.last_answer = self._workspace_notice = None
+        self._unfinished = unfinished
+        self.last_error = self._pending_final_feedback = self._completion_gap = ""
+        self.stopped_reason = stopped_reason
+        self._turn_checks.clear()
         self.parser.reset()
         self.text_parser.reset()
-        self.executor.restore_read_baselines(data.get('read_baselines', {}))
-        self.session_id = data.get('session_id', self.session_id)
-        self.client.headers.update(self._build_headers())
-        self.messages = deepcopy(data.get("messages", []))
-        self.conversation = ConversationContext.from_dict(data.get('conversation', {}))
-        self._unfinished = deepcopy(data.get("unfinished"))
-        self.last_error = self._pending_final_feedback = self._completion_gap = ""
-        self.stopped_reason = self._unfinished["reason"] if self._unfinished else ""
-        restore_summary(self.messages, self.conversation, self.config.compaction)
-        self.outputs.load(data.get('outputs', {}))
-        self.task_plan = validate_plan(data.get('task_plan', {'explanation': '', 'steps': []}))
-        self.native_write_fallback = data.get('native_write_fallback') is True
-        self.additional_native_tools = set(data.get('additional_native_tools', []))
-        self.context = ContextManager.from_dict(data.get("context", {}), output_store=self.outputs,
-                                               redact_output=self.executor.redact_output)
-        restored = [
-            str(item) for item in data.get("executed_ids", []) if item
-        ]
-        if len(restored) > MAX_EXECUTED_IDS:
-            restored = restored[-MAX_EXECUTED_IDS:]
-        self._executed_ids = set(restored)
-        self._executed_ids_order = deque(restored)
-        self._command_fingerprints = {
-            str(key): str(value) for key, value in data.get("command_fingerprints", {}).items()
-            if str(key) in self._executed_ids
-        }
-        self._turn_count = int(data.get("turn_count", 0) or 0)
-        self.compaction_count = int(data.get("compaction_count", 0) or 0)
-        self.events.sequence = int(data.get("event_sequence", 0) or 0)
-        # Usage is diagnostic; old snapshots may not contain it.
-        usage_data = data.get("usage") or {}
-        if isinstance(usage_data, dict):
-            try:
-                self.usage = SessionUsage.from_dict(deepcopy(usage_data))
-            except Exception:
-                self.usage = SessionUsage(label="thinkflow")

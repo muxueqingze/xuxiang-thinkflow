@@ -216,6 +216,93 @@ class DesktopNavigationTests(unittest.IsolatedAsyncioTestCase):
         await self.service.task
         self.assertEqual(self.service.store.load()["desktop"]["cwd"], str(self.workspace))
 
+    async def test_failed_new_session_or_fork_keeps_the_source_agent_and_queue(self):
+        service = self.service
+        agent, store = service.agent, service.store
+        await service.dispatch("pause_queue")
+        command = {"session_id": self.first, "command_id": "original", "prompt": "Original job"}
+        await service.dispatch("submit_input", command)
+        save = desktop_service.SessionStore.save
+
+        def fail_target(target, snapshot, **kwargs):
+            if target.path != store.path:
+                raise OSError("disk full")
+            return save(target, snapshot, **kwargs)
+
+        with patch.object(desktop_service.SessionStore, "save", new=fail_target):
+            for action in ("new_session", "fork_session"):
+                with self.subTest(action=action), self.assertRaisesRegex(OSError, "disk full"):
+                    await service.dispatch(action)
+                self.assertIs(service.agent, agent)
+                self.assertIs(service.store, store)
+                self.assertFalse(agent.closed)
+                self.assertTrue(self.agents[-1].closed)
+                self.assertEqual(service.session_id, self.first)
+                self.assertTrue(service.queue_paused)
+                self.assertEqual((await service.dispatch("submit_input", command))["receipt"]["status"], "queued")
+        await service.dispatch("resume_queue")
+        await service.task
+        self.assertEqual([m["content"] for m in service.transcript if m["role"] == "user"], ["Original job"])
+
+    async def test_failed_interrupted_session_repair_does_not_adopt_its_input(self):
+        service = self.service
+        await service.dispatch("pause_queue")
+        command = {"session_id": self.first, "command_id": "old", "prompt": "Interrupted job"}
+        await service.dispatch("submit_input", command)
+        # Simulate the checkpoint just after admission, before any reply.
+        service._begin_run(command["prompt"], service.input_commands[0])
+        second = (await service.dispatch("new_session"))["session_id"]
+        current = service.agent
+        with patch.object(desktop_service.SessionStore, "save", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                await service.dispatch("resume_session", {"session_id": self.first})
+        self.assertIs(service.agent, current)
+        self.assertFalse(current.closed)
+        self.assertEqual(service.session_id, second)
+        self.assertEqual(service.input_commands, [])
+        self.assertEqual(service.transcript, [])
+        await service.dispatch("resume_session", {"session_id": self.first})
+        self.assertEqual(service.input_commands[0]["status"], "interrupted")
+        self.assertTrue(service.queue_paused)
+
+    async def test_unsaved_answer_and_steering_survive_switch_without_crossing_sessions(self):
+        service = self.service
+        second = (await service.dispatch("new_session"))["session_id"]
+        correction = {"session_id": second, "command_id": "add", "delivery": "steer", "prompt": "Correction"}
+
+        async def reply(agent, prompt):
+            await service.dispatch("submit_input", correction)
+            incoming = await agent.steering_source()
+            agent.sink({"type": "steering_applied", "messages": incoming})
+            agent.sink({"type": "text_delta", "text": "Corrected answer"})
+
+        service.agent.runner = reply
+        save = service.store.save
+
+        def fail_finish(snapshot, **kwargs):
+            if kwargs.get("history"):
+                raise OSError("disk full")
+            return save(snapshot, **kwargs)
+
+        with patch.object(service.store, "save", side_effect=fail_finish):
+            await service.dispatch("submit_input", {"session_id": second, "command_id": "job", "prompt": "Job"})
+            await service.task
+        self.assertIn("disk full", service.last_error)
+        with patch.object(service.store, "save", side_effect=OSError("still full")):
+            with self.assertRaisesRegex(OSError, "still full"):
+                await service.dispatch("resume_session", {"session_id": self.first})
+        self.assertEqual(service.session_id, second)
+        await service.dispatch("resume_session", {"session_id": self.first})
+        with self.assertRaisesRegex(ValueError, "输入目标已变化"):
+            await service.dispatch("submit_input", correction)
+        await service.dispatch("submit_input", {"session_id": self.first, "command_id": "job", "prompt": "New job"})
+        await service.task
+        self.assertEqual([item["prompt"] for item in service.input_commands], ["New job"])
+        state = await service.dispatch("resume_session", {"session_id": second})
+        self.assertEqual([m["content"] for m in state["messages"]], ["Job", "Correction", "Corrected answer"])
+        self.assertEqual([item["status"] for item in service.input_commands], ["interrupted", "interrupted"])
+        self.assertTrue(service.queue_paused)
+
     async def test_invalid_metadata_and_busy_changes_leave_snapshot_unchanged(self):
         before = self.service.store.path.read_bytes()
         for params in ({"title": " "}, {"title": "x" * 121}, {"pinned": 1}, {"archived": "yes"}, {"cwd": str(self.other)}, {}):

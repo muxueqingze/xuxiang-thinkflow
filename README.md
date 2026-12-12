@@ -8,9 +8,11 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > 可预测式工具调用不需要打断模型的推理与思考。
 
+**源码 0.12.0**　[本地构建说明](docs/release-0.12.0.md)包含旧会话升级方式。已发布的下载与安装入口见下方 0.11.1。
+
 **长任务**　忘了第几次改过要求时，直接在桌面「执行」中搜原话，或在命令行输入 `/cmds requests --find 关键词`，再用 `/cmds request:2` 查对应操作。压缩后仍可检索早期要求。中断后保留已写入和待核对的回执，宿主可读取[任务停点](docs/configuration.md#恢复中断任务)。[十阶段接力实测](bench/workflows/README.md#十阶段接力与旧要求检索)
 
-**开发版**　唯一搜索命中可直接局部编辑。同一文件的多处替换能一次提交，任何一处不匹配就保持原文。已有全文版本过期时，续想按权限重读。SDK 宿主可把文件条件绑定到本次任务的写入目标，并用 `agent.last_answer` 验收答复。[用法和扩展](docs/conditional-execution.md)
+**文件操作**　唯一搜索命中可直接局部编辑。同一文件的多处替换能一次提交，任何一处不匹配就保持原文。已有全文版本过期时，续想按权限重读。SDK 宿主可把文件条件绑定到本次任务的写入目标，并用 `agent.last_answer` 验收答复。[用法和扩展](docs/conditional-execution.md)
 
 **安装 0.11.1：** [Windows 桌面安装版](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.1/ThinkFlow-0.11.1-Windows-x64-Setup.exe) · [便携 ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.1/ThinkFlow-0.11.1-Windows-x64.zip) · CLI：`npm install -g xuxiang-agent`。桌面自带运行时，npm 只安装 CLI。[版本说明](docs/release-0.11.1.md)
 

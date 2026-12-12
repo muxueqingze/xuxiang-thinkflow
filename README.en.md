@@ -1,4 +1,4 @@
-> ThinkFlow 0.11.1 fixes tool calls following quoted DeepSeek examples, session restore, and provider switching. See the [release notes](docs/release-0.11.1.md).
+> The source tree is at 0.12.0. See the [local build and upgrade notes (Chinese)](docs/release-0.12.0.md). Public installation links below refer to [0.11.1](docs/release-0.11.1.md).
 
 # Xuxiang ThinkFlow
 

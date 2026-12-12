@@ -140,7 +140,8 @@ class OutputStore:
                 if temporary is not None and temporary.exists():
                     temporary.unlink()
 
-    def load(self, data: dict):
+    def load(self, data: dict, *, root: Path | str | None = None, verify=False):
+        destination = Path(root).expanduser().resolve() if root is not None else self._root
         entries = {}
         for ref, metadata in data.get("entries", {}).items():
             _filename(ref)
@@ -152,7 +153,19 @@ class OutputStore:
             source = Path(data["root"])
             if not source.is_absolute():
                 raise ValueError("Output source root must be absolute")
-            self._copy_files(source.resolve(), self._ensure_root(), entries)
+            source = source.resolve()
+            if verify and source == destination:
+                # Loading in place does not open the originals. A session file
+                # may have been moved without its companion output directory.
+                with os.scandir(source) as files:
+                    present = {entry.name for entry in files if entry.is_file()}
+                for ref in entries:
+                    if _filename(ref) not in present:
+                        raise FileNotFoundError(f"缺少会话输出文件：{source / _filename(ref)}")
+            self._copy_files(source, destination or self._ensure_root(), entries)
+        if root is not None and destination != self._root:
+            self.clear()
+            self._root = destination
         self.entries = entries
 
     def bind(self, root: Path | str):

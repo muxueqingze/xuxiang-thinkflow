@@ -60,7 +60,7 @@ def pi_workflow(folder, case, key):
 
 def paired(folder, key, cases=("handoff", "holdout", "transfer")):
     for case in cases:
-        if case not in ("handoff", "holdout", "transfer", "season"):
+        if case not in ("handoff", "holdout", "transfer", "season", "maintenance"):
             raise ValueError(case)
         order = ("thinkflow", "pi") if case == "holdout" else ("pi", "thinkflow")
         for harness in order:

@@ -34,7 +34,7 @@ from .provider import (DEEPSEEK_EFFORTS, OPENAI_EFFORTS, ProviderConfig, Provide
                        thinking_kind, thinking_label, thinking_setting, validate_thinking_budget)
 from .prompts import BUILTIN_SYSTEM_PROMPT
 from .security import SecurityPolicy, normalize_security_profile
-from .session import SessionStore, StaleSessionError, transcript_text
+from .session import InvalidSessionError, SessionStore, StaleSessionError, transcript_text
 from .runtime_context import build_context_prompt, thinkflow_home
 from .skills import SkillConfig
 from .tui import run_tui
@@ -270,10 +270,7 @@ def select_session(agent: AgentLoop, selected: Path, store: SessionStore = None,
         selected_store, snapshot = store.fork_archive(snapshot)
         if bound:
             selected_store.save(snapshot, history=False)
-    if bound and selected_store.path != store.path:
-        agent.outputs.clear()
-        agent.bind_output_store(selected_store.output_dir)
-    agent.load_snapshot(snapshot)
+    agent.load_snapshot(snapshot, output_dir=selected_store.output_dir if bound else None)
     if store is not None:
         store.adopt(selected_store)
     if replay:
@@ -281,6 +278,13 @@ def select_session(agent: AgentLoop, selected: Path, store: SessionStore = None,
         render_session_transcript(agent.messages)
     else:
         renderer.console.print(Text(f"已恢复会话: {selected_store.path}", style="info"))
+
+
+def resume_interactive(agent: AgentLoop, selected: Path, store: SessionStore):
+    try:
+        select_session(agent, selected, store)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        renderer.render_error(f"无法恢复会话，继续使用原会话。{exc}")
 
 
 def switch_model(agent: AgentLoop, selection):
@@ -412,7 +416,7 @@ def handle_slash_command(cmd: str, agent: AgentLoop, store: SessionStore = None,
                 renderer.render_error(f"没有找到 session：{store.path.parent}")
 
             if selected is not None:
-                select_session(agent, selected, store)
+                resume_interactive(agent, selected, store)
 
     elif command == "/usage":
         renderer.console.print(agent.usage.summary())
@@ -1281,7 +1285,7 @@ async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, auto
             default_value=items[0].value,
         )
         if selected:
-            select_session(agent, Path(selected), store)
+            resume_interactive(agent, Path(selected), store)
         return True
 
     async def choose_model() -> bool:
@@ -1710,7 +1714,12 @@ def main():
 
     if args.resume:
         if store.exists():
-            select_session(agent, store.path, store, replay=False)
+            try:
+                select_session(agent, store.path, store, replay=False)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                renderer.render_error(f"无法恢复会话。{error}")
+                asyncio.run(agent.close())
+                raise SystemExit(1) from None
         else:
             renderer.render_info(f"未找到会话快照，将从新会话开始: {store.path}")
 
@@ -1739,7 +1748,7 @@ def main():
 
     try:
         exit_code = asyncio.run(main_async())
-    except StaleSessionError as exc:
+    except (StaleSessionError, InvalidSessionError) as exc:
         renderer.render_error(str(exc))
         exit_code = 1
     except KeyboardInterrupt:

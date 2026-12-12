@@ -10,7 +10,7 @@ import time
 
 from bench.harness_benchmark_20260929.adapters import configuration
 from bench.harness_benchmark_20260929.meter import Meter
-from . import archive, handoff, holdout, season, transfer
+from . import archive, handoff, holdout, maintenance, season, transfer
 
 ROOT = Path(__file__).resolve().parents[2]
 PROVIDERS = {
@@ -18,7 +18,7 @@ PROVIDERS = {
     "deepseek": ("deepseek-v4-pro", "https://api.deepseek.com/v1"),
 }
 PROJECTS = {"handoff": handoff, "holdout": holdout, "transfer": transfer, "season": season, "archive": archive,
-            "contract": holdout, "delivery": holdout, "validate": holdout}
+            "maintenance": maintenance, "contract": holdout, "delivery": holdout, "validate": holdout}
 SCOPE = "\n仅使用工作区文件工具，不运行命令、脚本或联网。最终答复不加说明或代码围栏。"
 
 

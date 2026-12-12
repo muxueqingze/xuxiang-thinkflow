@@ -77,6 +77,7 @@ class DesktopService:
         self.seq = 0
         self.input_commands: list[dict] = []
         self._durable_inputs: list[dict] = []
+        self._unsaved_result = False
         self.queue_paused = False
         self.queue_pause_reason = ""
         self._input_lock = asyncio.Lock()
@@ -162,6 +163,7 @@ class DesktopService:
         }
         self.store.save(self._clean(snapshot), history=history, incremental=incremental)
         self._durable_inputs = copy.deepcopy(self.input_commands)
+        self._unsaved_result = False
 
     def _config_for_agent(self):
         config = merge_active_provider(self.config)
@@ -418,15 +420,14 @@ class DesktopService:
             raise
         return self._publish_state()
 
-    async def _new_session(self, *, snapshot=None, transcript=None, close_previous=True):
-        self._require_idle()
+    async def _new_session(self, *, snapshot=None, transcript=None):
         if not self.cwd:
             raise ValueError("请先选择工作区。")
         session_id = uuid.uuid4().hex
         store = SessionStore(str(self._session_path(session_id)), cwd=self.cwd)
         if snapshot is not None:
             snapshot = {**snapshot, "session_id": session_id}
-        await self._replace_agent(snapshot, close_previous=close_previous, output_dir=store.output_dir)
+        await self._replace_agent(snapshot, close_previous=False, output_dir=store.output_dir)
         self.session_id = session_id
         self.store = store
         self.transcript = copy.deepcopy(transcript or [])
@@ -447,7 +448,6 @@ class DesktopService:
         self._reply_index = None
         self._attach_change_store()
         self._save()
-        return self._publish_state()
 
     def _unresolved_intents(self, session_id=None, *, snapshot=None):
         pending = {}
@@ -495,8 +495,7 @@ class DesktopService:
                     del pending[key]
         return list(pending.values())
 
-    async def resume(self, session_id, *, close_previous=True):
-        self._require_idle()
+    async def _restore_session(self, session_id):
         path = self._session_path(session_id)
         store = SessionStore(str(path), cwd=self.cwd)
         data = store.load()
@@ -513,7 +512,7 @@ class DesktopService:
             raise ValueError("会话显示记录损坏；原文件仍保留在本机。")
         recovery = self._unresolved_intents(session_id, snapshot=data)
         inputs = self._load_inputs(meta)
-        await self._replace_agent(data, close_previous=close_previous, output_dir=store.output_dir)
+        await self._replace_agent(data, close_previous=False, output_dir=store.output_dir)
         self.store = store
         self.session_id = session_id
         self.title = meta.get("title", "恢复的会话")
@@ -547,7 +546,38 @@ class DesktopService:
         self._attach_change_store()
         if changed:
             self._save()
-        return self._publish_state()
+
+    async def _switch_session(self, *, resume_id=None, fork=False, workspace_changed=False):
+        """Keep the original agent and queue live until the replacement has committed."""
+        self._require_idle()
+        if self._unsaved_result:
+            self._save()
+        runtime_fields = ("agent", "store", "session_id", "title", "title_custom", "pinned", "archived",
+                          "transcript", "status", "last_error", "recovery", "active_intents", "_reply_index",
+                          "input_commands", "_durable_inputs", "queue_paused", "queue_pause_reason", "_active_command")
+        previous_runtime = {name: getattr(self, name) for name in runtime_fields}
+        previous_agent = self.agent
+        try:
+            if resume_id is not None:
+                await self._restore_session(resume_id)
+            elif fork:
+                await self._new_session(snapshot=self.agent.to_snapshot(), transcript=self.transcript)
+            else:
+                await self._new_session()
+            if workspace_changed:
+                await self.terminals.close_all()
+            state = self._publish_state()
+        except BaseException:
+            if self.agent is not previous_agent and self.agent:
+                with contextlib.suppress(Exception):
+                    await self.agent.close()
+            for name, value in previous_runtime.items():
+                setattr(self, name, value)
+            raise
+        if previous_agent:
+            with contextlib.suppress(Exception):
+                await previous_agent.close()
+        return state
 
     async def open_workspace(self, params):
         self._require_idle()
@@ -556,28 +586,8 @@ class DesktopService:
             raise ValueError("请选择存在的绝对目录。")
         self._save()
         previous_cwd, previous_warning = self.cwd, self.navigation_warning
-        runtime_fields = ("agent", "store", "session_id", "title", "title_custom", "pinned", "archived",
-                          "transcript", "status", "last_error", "recovery", "active_intents", "_reply_index",
-                          "input_commands", "_durable_inputs", "queue_paused", "queue_pause_reason", "_active_command")
-        previous_runtime = {name: getattr(self, name) for name in runtime_fields}
-
-        async def restore_runtime():
-            if self.agent is not previous_runtime["agent"] and self.agent:
-                with contextlib.suppress(Exception):
-                    await self.agent.close()
-            for name, value in previous_runtime.items():
-                setattr(self, name, value)
-
-        async def finish(state):
-            if os.path.normcase(previous_cwd) != os.path.normcase(self.cwd):
-                await self.terminals.close_all()
-            previous_agent = previous_runtime["agent"]
-            if previous_agent and previous_agent is not self.agent:
-                with contextlib.suppress(Exception):
-                    await previous_agent.close()
-            return state
-
         self.cwd = str(path.resolve())
+        changed = os.path.normcase(previous_cwd) != os.path.normcase(self.cwd)
         self.navigation_warning = ""
         sessions = [item for item in self.sessions() if not item["archived"]]
         preferred = params.get("session_id")
@@ -591,15 +601,11 @@ class DesktopService:
         try:
             for identifier in candidates:
                 try:
-                    state = await self.resume(identifier, close_previous=False)
-                    return await finish(state)
+                    return await self._switch_session(resume_id=identifier, workspace_changed=changed)
                 except (OSError, ValueError, TypeError, AttributeError, KeyError):
-                    await restore_runtime()
                     self.navigation_warning = "部分历史会话无法读取，已跳过；原文件仍保留在本机。"
-            state = await self._new_session(close_previous=False)
-            return await finish(state)
-        except Exception:
-            await restore_runtime()
+            return await self._switch_session(workspace_changed=changed)
+        except BaseException:
             self.cwd, self.navigation_warning = previous_cwd, previous_warning
             raise
 
@@ -935,6 +941,7 @@ class DesktopService:
             try:
                 self._save(history=True)
             except Exception as exc:
+                self._unsaved_result = True
                 self.status = "error"
                 self.last_error = f"会话保存失败：{exc}"
                 self.queue_paused = True
@@ -1075,14 +1082,14 @@ class DesktopService:
         if method == "new_session":
             self._require_idle()
             self._save()
-            return await self._new_session()
+            return await self._switch_session()
         if method == "resume_session":
-            return await self.resume(params.get("session_id", ""))
+            return await self._switch_session(resume_id=params.get("session_id") or "")
         if method == "fork_session":
             self._require_idle()
             if not self.agent or self.recovery:
                 raise ValueError("请先恢复会话并核对未确认执行。")
-            return await self._new_session(snapshot=self.agent.to_snapshot(), transcript=self.transcript)
+            return await self._switch_session(fork=True)
         if method == "acknowledge_recovery":
             self._require_idle()
             self._journal({"type": "recovery_acknowledged"})

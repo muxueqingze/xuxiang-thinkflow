@@ -218,6 +218,8 @@ class ContextManager:
         self.next_stamp: int = start_stamp
         self.next_receipt_ref: int = 1
         self.archived_records = 0
+        self.archived_ids: dict[str, int] = {}
+        self.legacy_stamp = 0
         self._last_failure: Optional[CommandRecord] = None
         self._last_need_result: Optional[CommandRecord] = None
         self._pending_auto_result: Optional[CommandRecord] = None
@@ -357,6 +359,25 @@ class ContextManager:
 
     def original_receipt(self, command_id: str) -> CommandRecord | None:
         return self._originals.get(command_id)
+
+    @staticmethod
+    def _archive_slot(identifier: str) -> tuple[str, int]:
+        # One JSON-safe word per 32 consecutive stamps. Even numeric provider
+        # IDs can arrive out of order, so do not infer membership from a maximum.
+        if re.fullmatch(r"0|[1-9][0-9]{0,31}", identifier):
+            block, bit = divmod(int(identifier), 32)
+            return str(block), 1 << bit
+        return "@" + identifier, 1
+
+    def archived_id(self, identifier: str, *, native: bool) -> bool:
+        """An evicted receipt is not permission to run the command again."""
+        if not self.archived_records:
+            return False
+        if self.legacy_stamp and not native and re.fullmatch(r"[0-9]{1,32}", identifier):
+            if int(identifier) < self.legacy_stamp:
+                return True
+        key, mask = self._archive_slot(identifier)
+        return bool(self.archived_ids.get(key, 0) & mask)
 
     def evidence_ref_for(self, command_id: str) -> Optional[str]:
         original = self.original_receipt(command_id)
@@ -512,6 +533,8 @@ class ContextManager:
         self.next_stamp = 1
         self.next_receipt_ref = 1
         self.archived_records = 0
+        self.archived_ids.clear()
+        self.legacy_stamp = 0
         self._last_failure = None
         self._last_need_result = None
         self._pending_auto_result = None
@@ -523,12 +546,18 @@ class ContextManager:
         separate intent journal; this is not a full file-version archive.
         """
         cutoff = max(0, len(self.records) - keep_records)
-        retained = [record for i, record in enumerate(self.records)
-                    if i >= cutoff or not record.injected or record.id in protected_ids]
-        self.archived_records += len(self.records) - len(retained)
-        if len(self.records) != len(retained):
-            self.records = retained
-            self._index_receipts()
+        if cutoff:
+            retained = []
+            for record in self.records[:cutoff]:
+                if not record.injected or record.id in protected_ids:
+                    retained.append(record)
+                    continue
+                key, mask = self._archive_slot(record.id)
+                self.archived_ids[key] = self.archived_ids.get(key, 0) | mask
+            if len(retained) != cutoff:
+                self.archived_records += cutoff - len(retained)
+                self.records = retained + self.records[cutoff:]
+                self._index_receipts()
         for record in reversed(self.records):
             for name in ("stdout", "stderr", "error", "result_content", "content", "old_text", "new_text"):
                 value = getattr(record, name) or ""
@@ -560,6 +589,8 @@ class ContextManager:
             "next_stamp": self.next_stamp,
             "next_receipt_ref": self.next_receipt_ref,
             "archived_records": self.archived_records,
+            "archived_ids": self.archived_ids.copy(),
+            **({"legacy_stamp": self.legacy_stamp} if self.legacy_stamp else {}),
             "last_failure_id": self._last_failure.id if self._last_failure else None,
             "last_need_result_id": self._last_need_result.id if self._last_need_result else None,
             "pending_auto_result_id": self._pending_auto_result.id if self._pending_auto_result else None,
@@ -572,6 +603,11 @@ class ContextManager:
         ctx.output_index = dict(data.get("output_index", {}))
         ctx.has_archived_output = bool(data.get("has_archived_output", False))
         ctx.archived_records = int(data.get("archived_records", 0))
+        ctx.archived_ids = dict(data.get("archived_ids", {}))
+        # Older checkpoints have only the protocol's next text stamp. They
+        # contain no information about discarded opaque provider IDs.
+        ctx.legacy_stamp = (ctx.next_stamp if ctx.archived_records and "archived_ids" not in data
+                            else data.get("legacy_stamp", 0))
         ctx.records = [
             CommandRecord.from_dict(item)
             for item in data.get("records", [])
