@@ -10,7 +10,7 @@ import time
 import uuid
 
 from bench.live_harness.run import client, result_for, MODEL, ENDPOINT, OUTPUT
-from .run import Meter, PROJECTS, ROOT, SCOPE, workflow
+from .run import Meter, PROJECTS, ROOT, SCOPE, stage_count, workflow
 
 
 def pi_workflow(folder, case, key):
@@ -19,7 +19,7 @@ def pi_workflow(folder, case, key):
     sessions = folder / "session"
     sessions.mkdir()
     identity = str(uuid.uuid4())
-    for number in (1, 2, 3):
+    for number in range(1, stage_count(case) + 1):
         directory = folder / str(number)
         prompt = PROJECTS[case].prepare(work, number) + SCOPE
         meter = Meter(key, directory / "meter.json", model=MODEL, upstream=ENDPOINT, max_requests=12,
@@ -60,7 +60,7 @@ def pi_workflow(folder, case, key):
 
 def paired(folder, key, cases=("handoff", "holdout", "transfer")):
     for case in cases:
-        if case not in ("handoff", "holdout", "transfer"):
+        if case not in ("handoff", "holdout", "transfer", "season"):
             raise ValueError(case)
         order = ("thinkflow", "pi") if case == "holdout" else ("pi", "thinkflow")
         for harness in order:
@@ -68,7 +68,7 @@ def paired(folder, key, cases=("handoff", "holdout", "transfer")):
             if harness == "pi":
                 pi_workflow(task, case, key)
             else:
-                workflow(task, case, ["glm"]*3, {"glm": key}, ROOT, compact=False)
+                workflow(task, case, ["glm"]*stage_count(case), {"glm": key}, ROOT, compact=False)
 
 
 if __name__ == "__main__":

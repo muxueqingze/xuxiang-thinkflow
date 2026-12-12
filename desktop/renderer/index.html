@@ -507,9 +507,11 @@
               role="tabpanel"
             >
               <form id="receipt-jump" class="receipt-tools">
-                <input id="receipt-reference" aria-label="命令编号或回执" placeholder="编号或回执，如 receipt:3" maxlength="2048" required />
-                <button class="quiet-button">查看</button>
+                <input id="receipt-reference" type="search" aria-label="查交办原文、命令编号或回执" placeholder="搜交办原文或编号" maxlength="2048" />
+                <button class="quiet-button" id="receipt-lookup">查找</button>
+                <button class="text-button" type="button" id="find-literal-request" hidden>搜原话</button>
               </form>
+              <div id="request-results" aria-live="polite" hidden></div>
               <div class="ledger-list" id="ledger-list">
                 <div class="ledger-empty">
                   <span aria-hidden="true" class="empty-ledger-mark">≡</span>
@@ -677,6 +679,7 @@
         <button class="close-button" id="receipt-close" aria-label="关闭回执">×</button>
       </div>
       <div id="receipt-description"></div>
+      <div id="receipt-related" hidden></div>
       <form id="receipt-search" class="receipt-tools">
         <select id="receipt-part" aria-label="输出类型"></select>
         <input id="receipt-query" type="search" aria-label="在存档中查找" placeholder="查找原文，区分大小写" maxlength="2048" />

@@ -243,7 +243,7 @@ class Executor:
         if len(self._recent_files) > RECENT_FILE_LIMIT:
             self._recent_files.pop(next(iter(self._recent_files)))
 
-    async def changed_inputs(self, pending_ids=()) -> list[dict[str, str]]:
+    async def changed_inputs(self, pending_ids=(), *, plan_paths=()) -> list[dict[str, str]]:
         """Compare known versions and pending results on this request, without granting edits."""
         known = {}
         with self._io_lock:
@@ -253,9 +253,12 @@ class Executor:
                     known.setdefault(item.path, item.revision)
                 if len(known) == RECENT_FILE_LIMIT:
                     break
-            for path in reversed(self._recent_files):
-                if len(known) == RECENT_FILE_LIMIT:
-                    break
+            # A plan can name up to ten files. Only check versions already seen
+            # in this workspace, sharing the existing byte budget with recent work.
+            available = RECENT_FILE_LIMIT - len(known)
+            recent = [p for p in reversed(self._recent_files) if p not in known][:available]
+            planned = [self._revision_key(self._normalize_path(p)) for p in plan_paths]
+            for path in recent + planned:
                 if path in known:
                     continue
                 if path in self._read_revisions:

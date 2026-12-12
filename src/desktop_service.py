@@ -231,7 +231,7 @@ class DesktopService:
                 self._journal(event)
                 self.active_intents.pop(intent_key, None)
         elif kind == "turn_finished":
-            self._save()
+            self._save(incremental=True)
         elif kind == "plan_updated":
             self._save()
         elif kind == "steering_applied":
@@ -975,7 +975,8 @@ class DesktopService:
                 raise ValueError("当前会话已切换，请重新选择回执。")
             agent = self.agent
             result = await receipt_view(agent.context, params.get("reference"), params.get("output", ""),
-                                        params.get("offset", 0), params.get("query", ""))
+                                        params.get("offset", 0), params.get("query", ""),
+                                        conversation=agent.conversation)
             if self.agent is not agent:
                 raise ValueError("当前会话已切换，请重新选择回执。")
             return self._clean(result)

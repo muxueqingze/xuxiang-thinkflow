@@ -259,8 +259,13 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
                                 app.cancel()
                                 await asyncio.gather(app, return_exceptions=True)
                     self.assertEqual(len(requests), 3)
-                    self.assertIn('status="success"', requests[1]["messages"][-1]["content"])
-                    self.assertIn("effect.txt", requests[1]["messages"][-1]["content"])
+                    # Delayed receipts belong before the newly admitted instructions.
+                    wire = requests[1]["messages"]
+                    [receipt] = [i for i, m in enumerate(wire) if m["role"] == "user"
+                                 and 'status="success"' in m["content"] and "effect.txt" in m["content"]]
+                    self.assertLess(receipt, next(i for i, m in enumerate(wire)
+                                                  if m["role"] == "user" and m["content"].startswith(supplemental)))
+                    self.assertNotIn("effect.txt", wire[-1]["content"])
                     # Runtime status attaches to the final user message on the wire.
                     request_texts = [message["content"].partition("\n\n")[0]
                                      for message in requests[1]["messages"] if message["role"] == "user"]

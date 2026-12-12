@@ -1,34 +1,98 @@
 // Output belongs to a session and a receipt, not to a row in the visible window.
 let receiptRequest = 0;
 let currentReceipt;
+let requestSearch = 0;
+let requestOrigin;
+
+function isReceiptKey(value) {
+  return /^(?:#|\d+$|receipt:|request:)/.test(value) || state.ledger?.some(row=>row.id===value);
+}
+
+function resetLookup() {
+  if (!$('receipt-dialog').open) receiptRequest++;
+  clearRequestSearch();
+  const key = isReceiptKey($('receipt-reference').value.trim());
+  $('receipt-lookup').textContent = key ? '查编号' : '查找';
+  $('find-literal-request').hidden = !key;
+}
+
+function clearRequestSearch() {
+  requestSearch++;
+  $('request-results').replaceChildren();
+  $('request-results').hidden = true;
+  $('ledger-list').hidden = false;
+}
+
+async function searchRequests(query, offset = 0) {
+  const request = ++requestSearch;
+  const session_id = state.session_id;
+  try {
+    const {hits, more} = await api.request('receipt_view', {session_id, reference:'requests', offset, query});
+    if (request !== requestSearch || session_id !== state.session_id) return;
+    const list = $('request-results');
+    const nav = element('div','request-nav');
+    const link = (label, action) => {
+      const button = element('button','text-button',label);
+      button.addEventListener('click',action);
+      nav.append(button);
+    };
+    link('返回执行记录', () => { $('receipt-reference').value=''; resetLookup(); });
+    if (offset) link('上一页', () => searchRequests(query,offset-12));
+    if (more) link('下一页', () => searchRequests(query,offset+12));
+    list.replaceChildren(nav);
+    if (!hits.length) list.append(element('p','panel-feedback','未找到对应的用户原话。'));
+    for (const row of hits) {
+      const hit = element('button','request-hit');
+      hit.append(element('strong','',row.ref.replace('request:', '请求 ')),element('span','',row.excerpt));
+      hit.addEventListener('click',()=>openReceipt(row.ref,query));
+      list.append(hit);
+    }
+    $('ledger-list').hidden = true;
+    list.hidden = false;
+    list.scrollTop = 0;
+  } catch (error) {
+    if (request === requestSearch) showError(error.message);
+  }
+}
 
 function resetReceiptView() {
   receiptRequest++;
   currentReceipt = null;
+  requestOrigin = null;
   $('ledger-list').replaceChildren();
   $('receipt-dialog').close();
   $('receipt-reference').value = '';
+  resetLookup();
   $('receipt-query').value = '';
   $('receipt-text').replaceChildren();
   $('receipt-description').textContent = '';
+  $('receipt-related').replaceChildren();
 }
 
-async function openReceipt(reference) {
-  $('receipt-query').value = '';
-  await loadReceiptPage(reference, '', 0, '');
+async function openReceipt(reference, query = '') {
+  $('receipt-query').value = query;
+  await loadReceiptPage(reference, '', 0, query);
 }
 
 async function loadReceiptPage(reference, output, offset, query) {
   const request = ++receiptRequest;
   const session_id = state.session_id;
   const controls = ['receipt-part','receipt-query','receipt-find','receipt-prev','receipt-next','receipt-copy'];
+  const links = $('receipt-related');
+  const info = $('receipt-description');
   const focused = document.activeElement;
   const disabled = controls.map(id => $(id).disabled);
   const restore = () => {
+    links.inert = false;
+    info.inert = false;
     controls.forEach((id, i) => { $(id).disabled = disabled[i]; });
     if (controls.includes(focused.id)) focused.focus();
   };
-  if ($('receipt-dialog').open) controls.forEach(id => { $(id).disabled = true; });
+  if ($('receipt-dialog').open) {
+    links.inert = true;
+    info.inert = true;
+    controls.forEach(id => { $(id).disabled = true; });
+  }
   try {
     const result = await api.request('receipt_view', { session_id, reference, output, offset, query });
     if (receiptRequest !== request || session_id !== state.session_id) return;
@@ -37,10 +101,41 @@ async function loadReceiptPage(reference, output, offset, query) {
     const statuses = {success:'成功', failed:'失败', denied:'已拒绝', error:'错误', conflict:'冲突', skipped:'已跳过', cancelled:'已停止', unknown:'待核对'};
     const labels = {stdout:'标准输出', stderr:'标准错误', error:'错误详情', result_content:'执行说明',
       content:'命令正文', old_text:'修改前', new_text:'修改后'};
-    const types = {read:'读取', list_files:'目录', grep:'搜索', glob:'路径匹配', write:'写入', edit:'编辑'};
+    const types = {request:'用户原话', read:'读取', list_files:'目录', grep:'搜索', glob:'路径匹配', write:'写入', edit:'编辑', append:'追加'};
     const partial = result.truncated && ['read','list_files','glob','grep'].includes(result.tool);
-    $('receipt-title').textContent = [types[result.tool] || result.tool || '工具回执', result.id && '#' + result.id, result.reference, statuses[result.status] || result.status].filter(Boolean).join('  ·  ');
-    $('receipt-description').textContent = [result.request_ref?.replace('request:', '请求 '), result.path, result.read_note, partial ? '本次只返回了部分内容' : '', page && result.error].filter(Boolean).join('  ·  ') || (page ? result.summary : '');
+    const original = result.tool === 'request';
+    $('receipt-dialog').classList.toggle('request-view', original);
+    $('receipt-title').textContent = original ? result.reference.replace('request:', '第 ') + ' 次交办 · 原话' :
+      [types[result.tool] || result.tool || '工具回执', result.id && '#' + result.id, result.reference, statuses[result.status] || result.status].filter(Boolean).join('  ·  ');
+    info.replaceChildren();
+    if (result.request_ref) {
+      const origin = element('button','text-button',result.request_ref.replace('request:', '请求 ')+' · 查看原话');
+      origin.addEventListener('click',()=>{
+        if (requestOrigin?.reference === result.request_ref) {
+          $('receipt-query').value = requestOrigin.query;
+          loadReceiptPage(result.request_ref, '', requestOrigin.offset, requestOrigin.query);
+        } else openReceipt(result.request_ref);
+      });
+      info.append(origin);
+    }
+    const detail = [result.path, result.read_note, partial ? '本次只返回了部分内容' : '', page && result.error].filter(Boolean).join('  ·  ') || (page ? result.summary : '');
+    if (detail) info.append((result.request_ref ? '  ·  ' : '') + detail);
+    links.replaceChildren();
+    links.hidden = !result.related?.length;
+    if (!links.hidden) {
+      const choices = element('select');
+      choices.setAttribute('aria-label','本次交办的执行回执');
+      choices.add(new Option('查看关联操作（'+result.related.length+' 条）', ''));
+      for (const item of result.related) {
+        choices.add(new Option([item.ref, types[item.tool] || item.tool, statuses[item.status] || item.status, item.path].filter(Boolean).join(' · '),item.ref));
+      }
+      choices.addEventListener('change',()=>{
+        if (!choices.value) return;
+        requestOrigin = {reference:result.reference, query, offset:query ? Math.max(0,page.match) : page.start};
+        openReceipt(choices.value);
+      });
+      links.append(choices);
+    }
     $('receipt-search').hidden = !page;
     const part = $('receipt-part');
     part.replaceChildren(...outputs.map(item => new Option((labels[item.name] || item.name) + ' · ' + number(item.chars) + ' 字', item.name)));
@@ -85,12 +180,22 @@ async function loadReceiptPage(reference, output, offset, query) {
 function initializeReceiptView() {
   $('receipt-jump').addEventListener('submit', event => {
     event.preventDefault();
-    openReceipt($('receipt-reference').value.trim());
+    const value = $('receipt-reference').value.trim();
+    if (isReceiptKey(value)) {
+      clearRequestSearch();
+      openReceipt(value);
+    } else searchRequests(value);
+  });
+  $('receipt-reference').addEventListener('input', resetLookup);
+  $('find-literal-request').addEventListener('click', () => {
+    receiptRequest++;
+    searchRequests($('receipt-reference').value.trim());
   });
   $('receipt-close').addEventListener('click', () => $('receipt-dialog').close());
   $('receipt-dialog').addEventListener('close', () => {
     receiptRequest++;
     currentReceipt = null;
+    requestOrigin = null;
     for (const id of ['receipt-part', 'receipt-query', 'receipt-find']) $(id).disabled = false;
   });
   $('receipt-query').addEventListener('input', () => { $('receipt-find').textContent = '查找'; });

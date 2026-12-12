@@ -1175,6 +1175,58 @@ dialog .receipt-tools {
 .receipt-tools input {
   flex: 1;
 }
+#request-results {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 16px;
+  overflow: auto;
+}
+#request-results .request-hit {
+  display: block;
+  width: 100%;
+  text-align: left;
+  color: var(--ink);
+  padding: 12px 6px;
+  border-bottom: 1px solid var(--line);
+}
+#request-results .request-hit:hover {
+  background: var(--side);
+}
+#request-results .request-hit strong {
+  color: var(--green);
+  font-size: 12px;
+}
+#request-results .request-hit span {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin-top: 4px;
+  line-height: 1.65;
+}
+.request-nav {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 4px 0 8px;
+}
+#receipt-related {
+  padding: 8px 24px 0;
+  flex-shrink: 0;
+}
+#receipt-related select {
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--side);
+  color: var(--ink);
+}
+#receipt-description:empty {
+  display: none;
+}
 .ledger-output {
   margin-top: 8px;
   color: var(--green);
@@ -1185,6 +1237,25 @@ dialog .receipt-tools {
   flex-direction: column;
   width: 860px;
   height: min(740px, 85vh);
+}
+#receipt-dialog.request-view[open] {
+  height: fit-content;
+  max-height: min(740px, 85vh);
+  width: 720px;
+}
+#receipt-dialog.request-view #receipt-text {
+  flex: 1 1 auto;
+  min-height: 82px;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1.8;
+}
+#receipt-dialog.request-view #receipt-related {
+  order: 1;
+  padding: 12px 24px;
+}
+#receipt-dialog.request-view .dialog-footer {
+  order: 2;
 }
 #receipt-description {
   color: var(--muted);

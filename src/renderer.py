@@ -12,6 +12,8 @@ import re
 import time
 from typing import Optional
 
+from .recall import recall_index
+
 from rich.console import Console
 from rich.text import Text
 from rich.panel import Panel
@@ -340,6 +342,19 @@ def _render_receipt(record):
         console.print(Text(f"  {name} · {record.output_sizes[name]} 字符 · /cmds {ref}", style="tag"))
 
 
+def render_request_index(conversation, argument: str):
+    parts = re.split(r"\s+--find(?:\s+|$)", argument, maxsplit=1)
+    query = parts[1] if len(parts) == 2 else None
+    args = parts[0].split()[1:]
+    try:
+        if len(args) > 1 or (args and not args[0].isdecimal()) or query == "":
+            raise ValueError("用法 /cmds requests [偏移] [--find 关键词]")
+        rows = conversation.request_index(query, include_current=True)
+        console.print(Text(recall_index('requests', rows, int(args[0]) if args else 0, 8000, query)))
+    except ValueError as error:
+        render_error(str(error))
+
+
 def render_tool_details(context, argument: str):
     if not argument or re.fullmatch(r'request:[1-9][0-9]*', argument):
         records = context.receipts_for_request(argument) if argument else context.records
@@ -350,7 +365,7 @@ def render_tool_details(context, argument: str):
             style = "ok" if record.status == "success" else "fail"
             detail = _record_detail(record)
             console.print(Text(f"  {record.evidence_ref}  {record.status}  {record.tool}#{record.id}  {detail}".rstrip(), style=style))
-        render_info("/cmds request:N 按请求筛选，/cmds receipt:N 查看详情。搜索可用 /cmds receipt:N:stderr --find 错误信息")
+        render_info("/cmds requests --find 关键词 搜交办，/cmds request:N 查操作，/cmds receipt:N 查详情。可用 /cmds receipt:N:stderr --find 错误信息")
         return
 
     # Preserve internal whitespace and quotes in the literal search string.

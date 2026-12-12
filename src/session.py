@@ -17,10 +17,11 @@ from typing import Optional
 
 from .runtime_context import cwd_session_path
 from .output_store import OutputStore
-from .session_delta import snapshot_changes, apply_changes
+from .session_delta import snapshot_changes, apply_changes, snapshot_tree
 
 
 DEFAULT_SESSION_DIR = ".thinkflow"
+MAX_CHANGE_LOG_BYTES = 4 * 1024 * 1024
 
 
 class StaleSessionError(OSError):
@@ -115,7 +116,8 @@ class SessionStore:
                     # The receipt is committed before the journal marks the intent done.
                     self._journal(entry)
         elif kind in ("turn_started", "turn_finished", "run_finished", "plan_updated", "steering_applied"):
-            self.save(self._agent.to_snapshot(), history=kind == "run_finished")
+            final = kind == "run_finished"
+            self.save(self._agent.to_snapshot(), history=final, incremental=not final)
 
     def _recover_intents(self, snapshot, *, settle_intents):
         if not self.journal_path.exists():
@@ -232,8 +234,10 @@ class SessionStore:
     @classmethod
     def _write_index(cls, path, snapshot, digest):
         messages = snapshot.get('messages', []) or []
+        requests = snapshot.get("conversation", {}).get("requests", [])
+        preview = [{"role": "user", "content": requests[0]["text"]}] if requests else messages
         start = ''
-        for message in messages:
+        for message in preview:
             if not isinstance(message, dict) or message.get('role') != 'user':
                 continue
             text = transcript_text(message.get('content')).replace('\n', ' ').strip()
@@ -331,7 +335,7 @@ class SessionStore:
     def adopt(self, selected: 'SessionStore'):
         """Move the bound observer to the exact revision selected by /resume."""
         self.path = selected.path
-        self._saved_snapshot = selected._saved_snapshot
+        self._saved_snapshot = deepcopy(selected._saved_snapshot)
         self._saved_source = selected._saved_source
         self._checkpoint_id = selected._checkpoint_id
 
@@ -395,16 +399,21 @@ class SessionStore:
             snapshot["outputs"] = outputs.to_dict()
             snapshot["outputs"]["root"] = Path(os.path.relpath(self.output_dir, self.path.parent)).as_posix()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if incremental and not history and self.path.exists():
+        # A very long run may never reach run_finished. Fold the log at the
+        # next save once it has accumulated a checkpoint's worth of deltas.
+        if (incremental and not history and self.path.exists()
+                and (not self.changes_path.exists() or self.changes_path.stat().st_size < MAX_CHANGE_LOG_BYTES)):
             if 'desktop' in snapshot and self._revision() != self._saved_source:
                 self._saved_snapshot, self._checkpoint_id = self._read_snapshot(self.path)
             if self._checkpoint_id and self._saved_snapshot.get('session_id') == snapshot.get('session_id'):
                 changes = list(snapshot_changes(self._saved_snapshot, snapshot))
                 if changes:
                     self._append_changes(changes)
+                    # The on-disk base is already detached. Apply precisely the
+                    # committed operations instead of copying all 4096 receipts.
+                    apply_changes(self._saved_snapshot, changes)
                     self._write_index(self.path, snapshot,
                                       f'journal:{self._checkpoint_id}:{self.changes_path.stat().st_size}')
-                self._saved_snapshot = deepcopy(snapshot)
                 self._saved_source = self._revision()
                 return
         # A full checkpoint also replaces the base for future appended changes.
@@ -412,7 +421,7 @@ class SessionStore:
         self._write_json_atomic(self.path, {**snapshot, '_thinkflow_checkpoint': checkpoint_id})
         self.changes_path.write_bytes(b'')
         self._checkpoint_id = checkpoint_id
-        self._saved_snapshot = deepcopy(snapshot)
+        self._saved_snapshot = snapshot_tree(snapshot)
         self._saved_source = self._revision()
         digest = self._snapshot_digest(snapshot)
         self._write_index(self.path, snapshot, digest)
@@ -442,7 +451,8 @@ class SessionStore:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                              prefix=path.name + ".", suffix=".tmp", delete=False) as f:
                 temp_name = f.name
-                json.dump(snapshot, f, ensure_ascii=False, indent=2)
+                # One compact encoding avoids per-field writes for large ledgers.
+                f.write(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")))
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temp_name, path)

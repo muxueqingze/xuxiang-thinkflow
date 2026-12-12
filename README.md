@@ -8,7 +8,7 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > 可预测式工具调用不需要打断模型的推理与思考。
 
-**长任务**　继续交办时，续想会核对最近使用的文件。桌面可直接从计划打开执行回执，命令行用 `/cmds request:2` 查第二次要求之后的操作。嵌入项目可以在文件替换前[检查完整候选内容](docs/configuration.md#写入前检查完整候选文件)。[跨进程实测](bench/workflows/README.md)
+**长任务**　忘了第几次改过要求时，直接在桌面「执行」中搜原话，或在命令行输入 `/cmds requests --find 关键词`，再用 `/cmds request:2` 查对应操作。压缩后仍可检索早期要求。中断后保留已写入和待核对的回执，宿主可读取[任务停点](docs/configuration.md#恢复中断任务)。[十阶段接力实测](bench/workflows/README.md#十阶段接力与旧要求检索)
 
 **开发版**　唯一搜索命中可直接局部编辑。同一文件的多处替换能一次提交，任何一处不匹配就保持原文。已有全文版本过期时，续想按权限重读。SDK 宿主可把文件条件绑定到本次任务的写入目标，并用 `agent.last_answer` 验收答复。[用法和扩展](docs/conditional-execution.md)
 

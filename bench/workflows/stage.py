@@ -30,16 +30,31 @@ async def run():
                   context={"enabled": False}, interfaces={"skills": {"enabled": False}},
                   compaction={"keep_recent_messages": 2, "max_item_chars": 500, "max_summary_chars": 3200},
                   security={"profile": "balanced", "approval_mode": "request_all", "bash_policy": "off"})
+    if os.environ["BENCH_PRESSURE"] == "1":
+        config["compaction"].update(max_summary_chars=1600, max_item_chars=260, max_messages=10)
     agent = create_agent(config, cwd=work, event_sink=events.append, session_store=store)
     try:
-        if stage > 1:
+        seeded = int(os.environ["BENCH_SEED_COUNT"])
+        if stage == 0:
+            # Synthetic setup only. No model, tool, or grader participates here.
+            inputs = json.loads(sys.stdin.read())
+            for index, text in enumerate(inputs, 1):
+                agent.conversation.record_request(len(agent.messages), text, text)
+                agent.messages.extend([{"role":"user", "content":text}, {"role":"assistant", "content":"已记录。"}])
+                if index % 12 == 0:
+                    agent.compact(force=True)
+            store.save(agent.to_snapshot(), history=False)
+            print(json.dumps(dict(session_id=agent.session_id, count=len(agent.conversation.requests),
+                                  compactions=agent.compaction_count)))
+            return
+        if stage > 1 or seeded:
             agent.load_snapshot(store.load())
         if os.environ.get("BENCH_VALIDATE_JSON") == "1":
             agent.file_checks.register_write_validator(json_candidate)
         before = len(agent.conversation.requests)
-        assert before == stage - 1
+        assert before == seeded + stage - 1
         compacted = False
-        if stage == 3 and os.environ["BENCH_COMPACT"] == "1":
+        if os.environ["BENCH_COMPACT"] == "1":
             compacted = agent.compact(force=True).changed
         # The host may check field names and declared deliverables. Values are graded after exit.
         fields = os.environ.get("BENCH_REPLY_KEYS")
@@ -68,9 +83,10 @@ async def run():
         checks = [check_files, check_fields] if before_files else check_fields if fields else None
         await agent.run(sys.stdin.read(), check_completion=checks)
         saved = store.load()
-        assert len(saved["conversation"]["requests"]) == stage
+        assert len(saved["conversation"]["requests"]) == seeded + stage
         print(json.dumps(dict(stage=stage, answer=agent.last_answer or "", reason=agent.stopped_reason,
               session_id=saved["session_id"], prior_requests=before, compacted=compacted,
+              compactions=agent.compaction_count, history_chars=agent.message_stats()["chars"],
               error=bool(agent.last_error), validations=validations, tools=[[e["turn"], e["tool"], e["status"]]
                   for e in events if e["type"] == "tool_completed"],
               rejected_writes=sum(e["type"] == "tool_completed" and e["error"].startswith("write_rejected:")

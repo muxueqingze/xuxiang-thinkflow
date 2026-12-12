@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import copy
 import io
+import json
 import re
 from dataclasses import dataclass, field
 
-from .recall import recall_text
+from .recall import recall_index, recall_text
 
 
 @dataclass
@@ -18,6 +19,7 @@ class ConversationContext:
     requests: list[dict] = field(default_factory=list)
     request_positions: dict[int, str] = field(default_factory=dict)
     summary_entries: list[str] = field(default_factory=list)
+    summary_owner: str = ""
     summary: str = ""
     compacted_messages: int = 0
     active_refs: list[str] = field(default_factory=list)
@@ -105,7 +107,28 @@ class ConversationContext:
             return entry["execution_input"]
         return entry["text"]
 
+    def request_hits(self, query=None, *, include_current=False):
+        """One tagged excerpt per user instruction, newest first. Attachments stay separate."""
+        last = len(self.requests) if include_current else len(self.requests) - 1
+        for index in range(last - 1, -1, -1):
+            entry = self.requests[index]
+            text = entry["text"]
+            match = text.find(query) if query else 0
+            if match < 0:
+                continue
+            start = max(0, match - 96)
+            end = start + 320
+            excerpt = ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+            yield dict(ref=entry['ref'], offset=start, excerpt=excerpt, expanded="execution_input" in entry)
+
+    def request_index(self, query=None, *, include_current=False):
+        for hit in self.request_hits(query, include_current=include_current):
+            attachment = f' input={hit["ref"]}:input' if hit["expanded"] else ""
+            yield f'{hit["ref"]} offset={hit["offset"]}{attachment} {json.dumps(hit["excerpt"], ensure_ascii=False)}'
+
     def recall(self, ref: str, offset: int = 0, limit: int = 8000, query=None) -> str:
+        if ref == "requests":
+            return recall_index(ref, self.request_index(query), offset, limit, query)
         text = self.original_text(ref)
         kind = "execution input" if ref.endswith(":input") else "request"
         with io.StringIO(text, newline="") as source:
@@ -116,6 +139,7 @@ class ConversationContext:
             "requests": copy.deepcopy(self.requests),
             "request_positions": {str(key): value for key, value in self.request_positions.items()},
             "summary_entries": list(self.summary_entries),
+            **({"summary_owner": self.summary_owner} if self.summary_owner else {}),
             "summary": self.summary,
             "compacted_messages": self.compacted_messages,
             **({"active_refs": list(self.active_refs)} if self.active_refs else {}),
@@ -129,6 +153,7 @@ class ConversationContext:
             requests=copy.deepcopy(data.get("requests", [])),
             request_positions={int(key): value for key, value in data.get("request_positions", {}).items()},
             summary_entries=list(data.get("summary_entries", [])),
+            summary_owner=data.get("summary_owner", ""),
             summary=data.get("summary", ""),
             compacted_messages=data.get("compacted_messages", 0),
             active_refs=list(data.get('active_refs', [])),

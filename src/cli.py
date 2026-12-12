@@ -94,7 +94,7 @@ SLASH_COMMAND_SPECS = (
     SlashCommandSpec("/verbose", "切换 thinking 流显示", "runtime"),
     SlashCommandSpec("/save", "保存当前会话快照", "session"),
     SlashCommandSpec("/stamps", "显示当前戳记状态", "inspect"),
-    SlashCommandSpec("/cmds", "按编号或 receipt:N 查看回执，按输出引用查原文，如 /cmds receipt:1:stdout 0 --find 构建失败", "inspect"),
+    SlashCommandSpec("/cmds", "用 requests --find 关键词 搜交办，request:N 查操作，receipt:N 查回执", "inspect"),
 )
 
 SLASH_COMMANDS = {spec.name: spec.description for spec in SLASH_COMMAND_SPECS}
@@ -539,7 +539,10 @@ def handle_slash_command(cmd: str, agent: AgentLoop, store: SessionStore = None,
         renderer.render_info(f"未注入命令: {len(pending)}")
 
     elif command == "/cmds":
-        renderer.render_tool_details(agent.context, arg)
+        if arg.split(maxsplit=1)[:1] == ["requests"]:
+            renderer.render_request_index(agent.conversation, arg)
+        else:
+            renderer.render_tool_details(agent.context, arg)
 
     else:
         renderer.render_error(f"未知命令: {command}（输入 /help 查看可用命令）")

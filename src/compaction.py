@@ -8,6 +8,7 @@ turns older history into a bounded, inspectable summary message.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -152,32 +153,31 @@ def compact_messages(
 
     # Existing entries are plain, possibly clipped text. Retain them verbatim;
     # only newly summarized messages still have provider block boundaries.
-    entries = list(history.summary_entries)
+    entries = _observation_entries(history)
+    owner = history.summary_owner
     count = history.compacted_messages
     pinned = {position: ref for position, ref in sorted(active_positions.items()) if position < split_at}
-    expanded_requests = {entry["ref"] for entry in history.requests[:-1] if "execution_input" in entry}
+    visible = set(active_inputs) | {ref for position, ref in history.request_positions.items() if position >= split_at}
     for position, message in enumerate(older):
         if position == 0 and history.summary and message.get("content") == history.summary:
             continue
-        if position in pinned:
-            # with_observation only appends to the admitted input. Keep the user
-            # input verbatim and summarize the appended observations separately.
-            suffix = message["content"][len(active_inputs[pinned[position]]):].strip()
+        if position in history.request_positions:
+            # Instructions have a separate, lossless source. Only the appended
+            # observation belongs in the rolling excerpts, never a frozen file.
+            ref = history.request_positions[position]
+            owner = ref
+            request = history.requests[int(ref.partition(':')[2]) - 1]
+            instruction = request.get('execution_input', request['text'])
+            suffix = message["content"][len(instruction):].strip()
             if not suffix:
+                if position not in pinned:
+                    count += 1
                 continue
             message = {"role": "observation", "content": suffix}
         count += 1
-        entry = _message_to_summary_line(count, message, config.max_item_chars)
-        if position in history.request_positions and position not in active_positions:
-            ref = history.request_positions[position]
-            if ref in expanded_requests:
-                entry = f"{ref} | frozen input: {ref}:input | {entry}"
-            else:
-                entry = f"{ref} | {entry}"
-        entries.append(entry)
+        entries.append(_message_to_summary_line(count, message, config.max_item_chars, owner))
 
-    summary, kept_entries = _build_summary(entries, config, count=count, history=history,
-                                           has_expanded_requests=bool(expanded_requests))
+    summary, kept_entries = _build_summary(entries, config, count=count, history=history, visible=visible)
     prefix = [{"role": "user", "content": summary}]
     prefix.extend({"role": "user", "content": active_inputs[ref]} for ref in pinned.values())
     compacted = prefix + list(recent)
@@ -187,6 +187,7 @@ def compact_messages(
                                  and after_chars >= before_chars):
         return list(messages), stats
     history.summary_entries = kept_entries
+    history.summary_owner = owner
     history.summary = summary
     history.compacted_messages = count
     positions = {position - split_at + len(prefix): ref
@@ -254,54 +255,83 @@ def _adjust_split_for_tool_messages(messages: list[dict[str, Any]], split_at: in
     return split_at
 
 
-def _build_summary(entries: list[str], config: CompactionConfig, *, count: int,
-                   history: ConversationContext, has_expanded_requests: bool) -> tuple[str, list[str]]:
-    lines = [
-        COMPACTION_HEADER,
-        "Older conversation history was compacted deterministically. No model summarized this text.",
-        f"Compacted messages: {count}",
-    ]
-    if history.requests:
-        lines.extend([
-            f"Original user requests: request:1 through {history.current_ref}, in chronological order.",
-            (f"Active requests {', '.join(history.active_refs)} are retained verbatim below."
-             if history.active_refs else f"Current request {history.current_ref} is retained verbatim below."),
-            "Use recall(ref) to retrieve earlier requirements or revisions missing from these excerpts.",
-        ])
-    lines.extend(["", "Recent compacted entries:"])
-    input_hint = ("For a request with attachments, use recall(request:N:input) for its frozen input."
-                  if has_expanded_requests else "")
+def _observation_entries(history):
+    # Earlier releases also excerpted expanded inputs (including attachments)
+    # as ordinary messages. Recover only their original user text below.
+    return [line for line in history.summary_entries if not re.match(r'^request:[0-9]+ \| ', line)]
 
-    budget = max(500, config.max_summary_chars - len("\n".join(lines)) - len(input_hint) - 80)
-    kept: list[str] = []
-    total = 0
-    omitted = 0
-    for entry in reversed(entries):
-        entry_len = len(entry) + 1
-        if total + entry_len > budget:
-            omitted += 1
+
+def restore_summary(messages, history, config):
+    """Remove legacy frozen excerpts before even the first post-restore request."""
+    if not messages or not history.requests or not history.summary or messages[0].get("content") != history.summary:
+        return
+    entries = _observation_entries(history)
+    if len(entries) == len(history.summary_entries):
+        return
+    history.summary, history.summary_entries = _build_summary(
+        entries, config, count=history.compacted_messages, history=history,
+        visible=set(history.request_positions.values()))
+    messages[0] = {**messages[0], "content": history.summary}
+
+
+def _request_lines(history, visible, budget, max_item_chars):
+    """Rebuild the opening instruction and recent revisions from their originals."""
+    rows = []
+    first = history.requests[0]
+    # The opening brief shares space with later corrections. Keep chronological
+    # order on the wire even though the most recent correction gets first choice.
+    cap = min(max_item_chars or budget, max(48, budget // 3))
+
+    def line(request):
+        ref = request['ref']
+        attachment = f" ({ref}:input)" if 'execution_input' in request else ''
+        return f"{ref}{attachment} | " + " ".join(_clip(request['text'], cap).split())
+
+    opening = line(first) if first['ref'] not in visible else ""
+    if len(opening) + 1 > budget:
+        opening = ""
+    for request in reversed(history.requests):
+        if request is first or request['ref'] in visible:
             continue
-        kept.append(entry)
-        total += entry_len
+        row = line(request)
+        if len(row) + 1 > budget:
+            break
+        if rows and len(row) + len(opening) + 2 > budget:
+            break
+        rows.append(row)
+        budget -= len(row) + 1
+    if opening and len(opening) + 1 <= budget:
+        rows.append(opening)
+    return list(reversed(rows))
+
+
+def _build_summary(entries: list[str], config: CompactionConfig, *, count: int,
+                   history: ConversationContext, visible: set[str]) -> tuple[str, list[str]]:
+    header = [COMPACTION_HEADER, f"Compacted messages: {count}"]
+    if history.requests:
+        header.append(f"截至压缩时已收到 request:1 至 {history.current_ref}。旧要求以后续修订为准。"
+                      '用 recall ref="requests" query="关键词" 查原话，用 request:N:receipts 查操作。')
+    footer = "[END COMPACTED CONTEXT]"
+    budget = config.max_summary_chars - len("\n".join(header)) - len(footer) - 2
+    if history.requests and budget > 0:
+        requests = _request_lines(history, visible, budget // 2 if entries else budget, config.max_item_chars)
+        header.extend(requests)
+        budget -= sum(len(row) + 1 for row in requests)
+    kept = []
+    for entry in reversed(entries):
+        if len(entry) + 1 <= budget:
+            kept.append(entry)
+            budget -= len(entry) + 1
     kept.reverse()
-
-    if omitted:
-        lines.append(f"... {omitted} older compacted entries omitted ...")
-    lines.extend(kept)
-    if input_hint:
-        lines.append(input_hint)
-    lines.append("[END COMPACTED CONTEXT]")
-
-    text = "\n".join(lines)
-    if len(text) > config.max_summary_chars:
-        tail = text[-config.max_summary_chars + 80 :]
-        text = f"{COMPACTION_HEADER}\n... compacted summary clipped ...\n{tail}"
-    return text, kept
+    text = "\n".join([*header, *kept, footer])
+    return text[:config.max_summary_chars], kept
 
 
-def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int) -> str:
+def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int, owner="") -> str:
     role = message.get("role", "unknown")
-    parts = [f"{index}. role={role}"]
+    parts = [f"{index}. " + (f"{owner} " if owner else "") + f"role={role}"]
+    if refs := message.get('_thinkflow_actions'):
+        parts.append(f"file actions={len(refs)} last={refs[-1]}")
 
     if message.get("tool_calls"):
         calls = []

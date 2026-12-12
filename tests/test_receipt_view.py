@@ -10,6 +10,31 @@ from src.desktop_service import DesktopService
 
 
 class ReceiptViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_original_search_reaches_beyond_desktop_window_without_exposing_attachments(self):
+        history = self.service.agent.conversation
+        for i in range(140):
+            text = "studio 𠮷 " + str(i)
+            history.record_request(i,text,text + " PRIVATE",attachment_paths=["doc"])
+        self.context.current_request = "request:1"
+        self.context.record(Command("9","read",path="file"),ExecutionResult(True,content="result"))
+        first = await self.show("requests",query="studio")
+        self.assertEqual(len(first["hits"]),12)
+        self.assertTrue(first["more"])
+        self.assertEqual(first["hits"][0]["ref"],"request:140")
+        tail = await self.show("requests",query="studio",offset=132)
+        self.assertFalse(tail["more"])
+        self.assertEqual(tail["hits"][-1]["ref"],"request:1")
+        self.assertEqual((await self.show("requests",query="PRIVATE"))["hits"],[])
+        request = await self.show("request:1",query="𠮷")
+        self.assertEqual(request["page"]["text"],"studio 𠮷 0")
+        self.assertEqual(request["page"]["match"],7)
+        self.assertEqual(request["related"][0]["ref"],"receipt:1")
+        self.assertEqual((await self.show("receipt:1"))["request_ref"],"request:1")
+        with self.assertRaises(ValueError):
+            await self.show("request:1:input")
+        with self.assertRaises(ValueError):
+            await self.show("requests",offset=-1)
+
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

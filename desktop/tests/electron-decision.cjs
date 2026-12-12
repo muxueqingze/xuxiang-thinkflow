@@ -45,8 +45,9 @@ async function main() {
   delete env.ELECTRON_RUN_AS_NODE;
   let app;
   try {
-    app = await electron.launch(target ? { executablePath:path.resolve(target), args:['--user-data-dir='+profile], env }
-                                      : { args:[path.resolve(__dirname,'..')], env });
+    const launch = () => electron.launch(target ? { executablePath:path.resolve(target), args:['--user-data-dir='+profile], env }
+                                              : { args:[path.resolve(__dirname,'..')], env });
+    app = await launch();
     const info = await app.evaluate(({ app })=>({profile:app.getPath('userData'), name:app.getName(), packaged:app.isPackaged}));
     assert.equal(path.resolve(info.profile),profile);
     const page = await app.firstWindow();
@@ -164,7 +165,8 @@ async function main() {
     const trace = Array.from({length:620}, (_, i) =>
       `${String(i+1).padStart(4,'0')}    分镜 ${Math.floor(i/17)+1}    帧 ${i%17+1}    ${[3,397].includes(i) ? '素材 未对齐' : '时间轴核对通过'}`).join('\r\n');
     fs.writeFileSync(path.join(cwd,'trace.txt'),trace);
-    await run('读取分镜导出记录',14);
+    const handoff = process.argv.includes('--long-history') ? trace.slice(0, 8650) + '\n交接批次 2026，' : '';
+    await run(handoff + '读取分镜导出记录',14);
     await page.locator('#tab-execution').click();
     const row = page.locator('.ledger-entry[data-receipt-id="10"]');
     await row.locator('summary').click();
@@ -202,8 +204,63 @@ async function main() {
     assert.match(await page.locator('#receipt-description').textContent(),/请求 6/);
     await page.locator('#receipt-close').click();
     assert.equal(requests.length,12);
+    let history = null;
+    if (process.argv.includes('--long-history')) {
+      // Cross the presentation window, compact, and reopen the same profile in a new process.
+      for (let i = 1; i <= 55; i++) {
+        await page.evaluate(i => window.thinkflow.request('run', {prompt:'归档样张 ' + i}), i);
+        await page.waitForFunction(async () => (await window.thinkflow.request('get_state')).status === 'idle');
+      }
+      const saved = await page.evaluate(()=>window.thinkflow.request('compact'));
+      assert.ok(saved.transcript_window.total > 120 && saved.messages.length === 120);
+      assert.ok(saved.context.compactions > 0);
+      const calls = requests.length;
+      await app.close();
+      app = await launch();
+      const next = await app.firstWindow();
+      next.on('pageerror', e=>errors.push(e.message));
+      await next.waitForFunction(()=>document.querySelector('#connection-label').textContent==='本地后端已连接');
+      await next.waitForFunction(async id => (await window.thinkflow.request('get_state')).session_id===id,saved.session_id);
+      await next.locator('#execution-summary').click();
+      const jump = next.locator('#receipt-reference');
+      await jump.fill('归档样张');
+      await jump.press('Enter');
+      await next.locator('.request-nav').getByText('下一页').click();
+      await next.waitForFunction(()=>document.querySelector('.request-hit strong')?.textContent==='请求 50');
+      await jump.fill('2026');
+      await next.locator('#find-literal-request').click();
+      await next.locator('.request-hit').click();
+      const firstMatch = await next.locator('#receipt-range').textContent();
+      assert.ok(Number(firstMatch.match(/第 ([0-9,]+)/)[1].replaceAll(',', '')) > 8000);
+      await next.locator('#receipt-related select').selectOption('receipt:11');
+      await next.locator('#receipt-description button').click();
+      await next.waitForFunction(()=>document.querySelector('#receipt-text mark')?.textContent==='2026');
+      assert.equal(await next.locator('#receipt-range').textContent(),firstMatch);
+      assert.equal(await next.locator('#receipt-query').isEnabled(),true);
+      await next.locator('#receipt-close').click();
+      await jump.fill('清单');
+      await jump.press('Enter');
+      await next.locator('.request-hit').click();
+      await next.waitForFunction(()=>document.querySelector('#receipt-text mark')?.textContent==='清单');
+      assert.equal(await next.locator('#receipt-text').textContent(),'检查清单并生成标记');
+      const choices = next.locator('#receipt-related select');
+      await choices.selectOption('receipt:2');
+      await next.waitForFunction(()=>document.querySelector('#receipt-title').textContent.includes('receipt:2'));
+      assert.match(await next.locator('#receipt-description').textContent(),/ready/);
+      await next.locator('#receipt-description button').click();
+      await next.waitForFunction(()=>document.querySelector('#receipt-title').textContent.includes('第 1 次交办'));
+      await next.locator('#receipt-query').fill('生成标记');
+      await next.locator('#receipt-find').click();
+      await next.waitForFunction(()=>document.querySelector('#receipt-text mark')?.textContent==='生成标记');
+      assert.ok(await next.locator('#receipt-dialog').evaluate(d=>d.offsetHeight<500));
+      await next.screenshot({path:path.join(work,'history.png')});
+      await next.locator('#receipt-close').click();
+      assert.equal(requests.length, calls);
+      history = {total:saved.transcript_window.total, shown:saved.messages.length,
+        compactions:saved.context.compactions, reloaded:true, searchCalls:requests.length-calls};
+    }
     assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({info,work,settings:box,requests:requests.length,
+    console.log(JSON.stringify({info,work,history,settings:box,requests:requests.length,
       statuses:after.ledger.map(x=>x.status),batchChanges:added.length,reverted:true}));
   } finally {
     if (app) await app.close();

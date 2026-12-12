@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from typing import TextIO
 
 
@@ -54,19 +55,46 @@ def output_page(source: TextIO, total: int, offset: int, query: str) -> dict:
     return dict(start=start, end=start + len(text), total=total, text=text, match=match)
 
 
+def _check_range(offset, limit, query):
+    if type(offset) is not int or offset < 0:
+        raise ValueError("offset must be a non-negative character offset")
+    if type(limit) is not int or not 1 <= limit <= 200_000:
+        raise ValueError("limit must be between 1 and 200000 characters")
+    if query is not None and (not isinstance(query, str) or not query):
+        raise ValueError("query must be a non-empty literal string")
+
+
+def recall_index(ref: str, rows: Iterable[str], offset: int, limit: int, query: str | None) -> str:
+    """Page a filtered list without joining an entire long session in memory."""
+    _check_range(offset, limit, query)
+    position, end = 0, offset + limit
+    chunks = []
+    for row in rows:
+        line = row + "\n"
+        if position + len(line) > offset:
+            chunks.append(line[max(0, offset - position):end - position])
+        position += len(line)
+        if position > end:
+            break
+    if position < offset:
+        raise ValueError(f"offset exceeds {ref} index length {position}")
+    if not position:
+        return f"[No matching entries in {ref}]"
+    hint = ""
+    if position > end:
+        literal = f" query={json.dumps(query, ensure_ascii=False)}" if query is not None else ""
+        hint = f"\n[More: recall ref={ref}{literal} offset={end}]"
+    return f"[Index {ref}; characters {offset}:{min(position, end)}]\n" + "".join(chunks) + hint
+
+
 def recall_text(
     source: TextIO, total: int, ref: str, kind: str,
     offset: int, limit: int, query: str | None,
 ) -> str:
     """Read from a fresh stream; offsets count Unicode characters, including CRLF."""
-    if type(offset) is not int or offset < 0:
-        raise ValueError("offset must be a non-negative character offset")
-    if type(limit) is not int or not 1 <= limit <= 200_000:
-        raise ValueError("limit must be between 1 and 200000 characters")
+    _check_range(offset, limit, query)
     if offset > total:
         raise ValueError(f"offset exceeds {kind} length {total}")
-    if query is not None and (not isinstance(query, str) or not query):
-        raise ValueError("query must be a non-empty literal string")
 
     title = {"request": "user request", "execution input": "frozen execution input", "output": "tool output"}[kind]
     if query is None:

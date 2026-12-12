@@ -1,11 +1,28 @@
 """Read a single receipt without sending the full execution archive over IPC."""
 import asyncio
+import io
+from itertools import islice
 import re
+from .recall import output_page
 
 
-async def receipt_view(context, reference: str, output="", offset=0, query="") -> dict:
+async def receipt_view(context, reference: str, output="", offset=0, query="", *, conversation=None) -> dict:
     if not isinstance(reference, str) or not reference:
         raise ValueError("请输入命令编号或回执。")
+    if reference == "requests":
+        if type(offset) is not int or offset < 0 or not isinstance(query,str) or len(query) > 2048:
+            raise ValueError("交办记录的查询参数无效。")
+        hits = conversation.request_hits(query, include_current=True)
+        window = list(islice(hits, offset, offset + 13))
+        return dict(hits=window[:12], more=len(window)>12)
+    if re.fullmatch(r"request:[1-9][0-9]*", reference):
+        text = conversation.original_text(reference)
+        with io.StringIO(text, newline="") as source:
+            page = output_page(source, len(text), offset, query)
+        related = [dict(ref=r.evidence_ref, tool=r.tool, status=r.status,
+                        path=(r.dest or r.path or "")[-72:]) for r in context.receipts_for_request(reference)]
+        return dict(reference=reference, tool="request", summary="",
+                    outputs=[], selected="", page=page, related=related)
     if alias := re.fullmatch(r"(receipt:[1-9][0-9]*):([a-z_]+)", reference):
         reference, output = alias.groups()
     try:

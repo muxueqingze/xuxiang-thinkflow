@@ -10,10 +10,11 @@ from html import escape
 import json
 import re
 import time
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, field
 from typing import Optional
 
 from .parser import Command
+from .recall import recall_index
 from .executor import ExecutionResult
 
 
@@ -196,6 +197,10 @@ class CommandRecord:
         return cls(**{**data, "output_refs": dict(data.get("output_refs", {})),
                       "output_sizes": dict(data.get("output_sizes", {}))})
 
+    def to_dict(self) -> dict:
+        # These are the only mutable fields. File payloads are immutable strings.
+        return {**vars(self), "output_refs": self.output_refs.copy(), "output_sizes": self.output_sizes.copy()}
+
 
 class ContextManager:
     """上下文管理器"""
@@ -309,6 +314,21 @@ class ContextManager:
             self._pending_auto_result = rec
 
     def recall(self, ref: str, offset=0, limit=8000, query=None) -> str:
+        if re.fullmatch(r'request:[1-9][0-9]*:receipts', ref):
+            records = self.receipts_for_request(ref.removesuffix(':receipts'))
+
+            def lines():
+                for record in records:
+                    if record.tool == "recall" and record.ref == ref:
+                        continue  # Paging this index must not grow the index itself.
+                    paths = [p for p in (record.path, record.dest) if p]
+                    fields = [record.evidence_ref, record.tool, record.status, *paths, *record.output_refs.values()]
+                    if query and not any(query in field for field in fields):
+                        continue
+                    targets = " → ".join(json.dumps(p, ensure_ascii=False) for p in paths)
+                    yield " ".join([*fields[:3], targets, *record.output_refs.values()]).rstrip()
+
+            return "[Retained, attributed receipts only]\n" + recall_index(ref, lines(), offset, limit, query)
         if ref not in self.output_index:
             raise ValueError(f"Unknown output reference: {ref}")
         return self.outputs.recall(self.output_index[ref], offset, limit, display_ref=ref, query=query)
@@ -536,7 +556,7 @@ class ContextManager:
         return {
             "output_index": dict(self.output_index),
             "has_archived_output": self.has_archived_output,
-            "records": [asdict(r) for r in self.records],
+            "records": [r.to_dict() for r in self.records],
             "next_stamp": self.next_stamp,
             "next_receipt_ref": self.next_receipt_ref,
             "archived_records": self.archived_records,

@@ -160,6 +160,23 @@ asyncio.run(main())
 
 CLI 和 SDK 持久存储在写入时校验快照版本。若原文件已由其他实例更新，CLI 用 `/resume` 重新载入，SDK 重新读取并装载快照后再继续。保留会话旁的 `.lock` 文件。
 
+### 恢复中断任务
+
+在原工作区重新绑定 SessionStore 后，先加载快照。宿主可以只读查看停点。下面的调用不会自动执行旧操作。
+
+```python
+agent.load_snapshot(store.load())
+pending = agent.unfinished_request()
+if pending:
+    print(pending["reason"], pending["request_ref"])
+    print(pending["recent_writes"], pending["unknown"])
+    records = agent.context.receipts_for_request(pending["request_ref"])
+```
+
+正常完成时返回 None。运行中留下的快照使用 interrupted，其他停点保留原结束原因。两个引用列表各取最近 6 项，不含已归档或缺少请求归属的旧回执。若宿主验收失败，missing 可保留最近的检查说明，最多 1000 字符。模型不会自动收到未发送的检查说明。新任务须重新给出需要的检查和项目规则。插话后仍显示旧计划，但由新指令决定是否继续，旧计划不会强制续写或阻止取消。
+
+在当前会话通过 `agent.conversation.recall("requests", query="关键词")` 查看较早要求，或通过 `agent.context.recall("request:2:receipts")` 查看保留的操作。前者排除最新一条输入，方便模型检索时跳过问题自身。宿主要把最新一条也列入时，用 `agent.conversation.request_hits("关键词", include_current=True)` 迭代结果。
+
 ### 写入前检查完整候选文件
 
 下面给单个 SDK 实例装一条项目规则。模型若尝试把 `...kits2...` 当作字段写进 JSON，文件工具返回具体错误，原文件保持不变。校验器只看即将写入的完整字节，可以用项目自己的解析器或类型检查替换示例。

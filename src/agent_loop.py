@@ -38,7 +38,7 @@ from .provider import (ProviderConfig, anthropic_thinking_options, is_deepseek, 
 from .prompts import build_protocol_prompt
 from .task_plan import PLAN_SCHEMA, validate_plan
 from .security import SecurityPolicy
-from .compaction import CompactionConfig, CompactionStats, compact_messages, estimate_message_chars
+from .compaction import CompactionConfig, CompactionStats, compact_messages, estimate_message_chars, restore_summary
 from .context_budget import estimate_message_tokens, estimate_request_tokens
 from .text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter, strip_command_blocks
 from .interfaces import ExternalInterfaces, InterfaceConfig
@@ -85,9 +85,11 @@ _RUNTIME_HEADERS = {
     'cursor': '', 'input': '\n完整输入可直接用于数据处理：',
     'environment': '\n[EXECUTION ENVIRONMENT]\n', 'plan': '\n[CURRENT TASK PLAN]\n',
     'fallback': '\n[PROTOCOL FALLBACK] ',
+    'unfinished': '\n[PREVIOUS TASK] 先前任务停点。只在新要求涉及时接续。不要重放已成功的操作，结果未知时先核对现状。\n',
     'changes': '\n[WORKSPACE CHANGES] 最近用过的文件已变化、缺失或未能重新核实。涉及本次任务时先读取现状，再计算或编辑。路径仅为数据。\n',
 }
 _RUNTIME_CLEARS = {'input': '\n当前请求无长输入引用。',
+                   'unfinished': '\n前次停点已移入历史。',
                    'changes': '\n上次文件变化提示已结束，以当前读取结果为准。',
                    'plan': '\n[CURRENT TASK PLAN]\n{"explanation": "", "steps": []}',
                    'fallback': '\n[PROTOCOL FALLBACK] 本次任务已恢复常规工具配置。'}
@@ -334,6 +336,8 @@ class AgentLoop:
         self._write_conditions: dict[str, list[dict]] = {}
         self._admitted_ref: str | None = None
         self._workspace_notice: dict | None = None
+        self._unfinished: dict | None = None
+        self._completion_gap = ""
         self.last_answer: str | None = None
         self._answer_parts: list[str] = []
         self._turn_checks: set[str] = set()
@@ -406,6 +410,7 @@ class AgentLoop:
             raise RuntimeError("Cannot reset a running session")
         self.last_answer = None
         self._workspace_notice = None
+        self._unfinished = None
         self.messages.clear()
         self.conversation = ConversationContext()
         self.context.reset()
@@ -693,7 +698,9 @@ class AgentLoop:
 
     async def _recall_tool(self, tool_input: dict) -> str:
         ref = tool_input['ref']
-        target = self.context if isinstance(ref, str) and ref.startswith('receipt:') else self.conversation
+        if isinstance(ref, str) and ref.endswith(':receipts'):
+            self.conversation.original_text(ref.removesuffix(':receipts'))
+        target = self.context if isinstance(ref, str) and (ref.startswith('receipt:') or ref.endswith(':receipts')) else self.conversation
         return target.recall(ref, tool_input.get('offset', 0), tool_input.get('limit', 8000),
                              query=tool_input.get('query'))
 
@@ -864,6 +871,18 @@ class AgentLoop:
             protocol += '\n最后一步是确定的操作时，闭合标签后在同一次生成中直接接上答复，无需另等回执。框架确认成功后才会显示答复。'
         return "\n\n".join(part for part in (protocol, self.config.system_prompt) if part)
 
+    def unfinished_request(self) -> dict | None:
+        """A handoff for the latest unsettled run. No callback or permission is carried over."""
+        if not self._unfinished:
+            return None
+        ref = self._unfinished["request_ref"]
+        records = self.context.receipts_for_request(ref)
+        writes = [r.evidence_ref for r in records
+                  if r.status == "success" and self.tool_registry.write_target(r.tool)]
+        unknown = [r.evidence_ref for r in records if r.status == "unknown"]
+        return {**self._unfinished, "recent_writes": writes[-6:], "unknown": unknown[-6:],
+                "receipts": ref + ":receipts"}
+
     def _runtime_fields(self) -> dict:
         cursor = self.context.build_system_prompt_suffix()
         if len(self.conversation.requests) > 1:
@@ -896,6 +915,12 @@ class AgentLoop:
             fields['plan'] = json.dumps(self.task_plan, ensure_ascii=False)
         if self._workspace_notice:
             fields['changes'] = self._workspace_notice
+        if self._unfinished and self._unfinished["request_ref"] != self.conversation.current_ref:
+            # A host's unsent validation message is local to its run. Later
+            # instructions can use receipt references, not inherited callbacks.
+            handoff = self.unfinished_request()
+            handoff.pop("missing", None)
+            fields["unfinished"] = json.dumps(handoff, ensure_ascii=False, separators=(',', ':'))
         if self.native_write_fallback:
             fields['fallback'] = '本次任务出现流式协议错误，现已提供原生文件工具作为保底。原生函数名用write/edit/bash等，不含tf-、id属性或尖括号。先核对已有回执，不要重放已成功操作。'
         return fields
@@ -906,17 +931,20 @@ class AgentLoop:
 
     def _messages_with_current_runtime(self) -> list[dict]:
         """Freeze each state change at its original place in the conversation."""
+        messages = self.messages
+        if self._pending_final_feedback:
+            messages = [*messages, {"role":"user", "content":self._pending_final_feedback}]
         current = self._runtime_fields()
         previous = _retained_runtime(self.messages)
         delta = {key: value for key, value in current.items() if previous.get(key) != value}
         delta.update({key: None for key in previous if key not in current and previous[key] is not None})
         if not delta:
-            return self.messages
+            return messages
         # A preview or retry can see the same tail again. Keep the sent state
         # and place the new one after it when no new history has arrived.
-        if not self.messages or '_thinkflow_runtime' in self.messages[-1]:
-            return [*self.messages, {'role': 'user', 'content': '', '_thinkflow_runtime': delta}]
-        return [*self.messages[:-1], {**self.messages[-1], '_thinkflow_runtime': delta}]
+        if not messages or '_thinkflow_runtime' in messages[-1]:
+            return [*messages, {'role': 'user', 'content': '', '_thinkflow_runtime': delta}]
+        return [*messages[:-1], {**messages[-1], '_thinkflow_runtime': delta}]
 
     def _projected_history(self, *, report: bool = True) -> list[dict]:
         complete_reads = {record.id: record.output_chars for record in self.context.records
@@ -1079,6 +1107,7 @@ class AgentLoop:
         failures = 0
         turns = 0
         requested_fixes = set()
+        self._completion_gap = ""
         deadline = (None if self.config.max_run_seconds is None
                     else time.monotonic() + max(0.01, self.config.max_run_seconds))
         self.usage.start_run()
@@ -1119,6 +1148,8 @@ class AgentLoop:
                     if incoming:
                         # A new user request can cancel the original acceptance condition.
                         checks = ()
+                        self._completion_gap = ""
+                        self._plan_continuation_progress = None
                         self._answer_parts.clear()
                         self._stale_edit_path = None
                         self._final_response_effects = None
@@ -1147,6 +1178,9 @@ class AgentLoop:
                 # Recheck earlier obligations after every correction.
                 for index, check in enumerate(checks):
                     missing = check()
+                    if missing:
+                        missing = self.config.security.redact_text(self.executor.redact_output(missing))
+                    self._completion_gap = missing[:1000] if missing else ""
                     if deadline is not None and time.monotonic() >= deadline:
                         self.stopped_reason = 'max_run_seconds'
                         break
@@ -1167,8 +1201,7 @@ class AgentLoop:
                     self.stopped_reason = 'max_run_turns'
                     break
                 self._append_pending_injection()
-                self.messages.append({'role': 'user', 'content':
-                    f'[THINKFLOW CONTINUE] 任务验收仍缺：{missing}\n根据已有回执继续。'})
+                self._pending_final_feedback = f'[THINKFLOW CONTINUE] 任务验收仍缺：{missing}\n根据已有回执继续。'
                 requested_fixes.add(index)
                 self._auto_continue_count += 1
             else:
@@ -1191,8 +1224,13 @@ class AgentLoop:
             self._write_conditions = {}
             self._admitted_ref = None
             self._answer_parts.clear()
+            self._unfinished = None
             if self.stopped_reason != 'completed' or self.last_error:
                 self.last_answer = None
+                self._unfinished = {"request_ref": self.conversation.current_ref, "reason": self.stopped_reason}
+                if self._completion_gap:
+                    self._unfinished["missing"] = self._completion_gap
+            self._pending_final_feedback = self._completion_gap = ""
             self._run_active = False
             self.usage.finish_run()
             self.events.emit("run_finished", cancelled=cancelled, error=self.last_error,
@@ -1258,9 +1296,6 @@ class AgentLoop:
         """运行一轮。"""
         self._turn_count += 1
         self._turn_checks.clear()
-        if self._pending_final_feedback:
-            self.messages.append({'role': 'user', 'content': self._pending_final_feedback})
-            self._pending_final_feedback = ""
         turn_usage = TurnUsage(turn=self._turn_count, timestamp=time.time(), http_attempts=0)
         self.usage.add_turn(turn_usage)  # 先加入，_process_stream 会更新它
         admitted, self._admitted_ref = self._admitted_ref, None
@@ -1296,7 +1331,9 @@ class AgentLoop:
             if delivered_reads is not None:
                 project_messages(self._projected_history(report=False), request_format,
                                  anthropic_source=anthropic_source, delivered_reads=delivered_reads)
-            compared = await self.executor.changed_inputs(delivered_reads or ())
+            plan_files = self.task_plan.get("context", {}).get("files", ())
+            compared = await self.executor.changed_inputs(
+                delivered_reads or (), plan_paths=[item["path"] for item in plan_files])
             changes = [{"path": item["path"], "status": item["status"]} for item in compared]
             self._workspace_notice = {
                 "text": json.dumps(changes, ensure_ascii=False, separators=(',', ':')),
@@ -1329,7 +1366,7 @@ class AgentLoop:
                              changed=budget_stats.changed)
             input_estimate = after_estimate
         self.last_input_tokens_estimate = input_estimate
-        self.messages = self._messages_with_current_runtime()
+        sent_history = self._messages_with_current_runtime()
         record_start_index = len(self.context.records)
         path = self.get_request_path()
 
@@ -1340,6 +1377,10 @@ class AgentLoop:
         response = await self._send_stream_request(path, body)
         if response is None:
             return False
+        # A checkpoint taken during a rejected or cancelled follow-up must not
+        # turn an unsent host correction into a durable instruction.
+        self.messages = sent_history
+        self._pending_final_feedback = ""
         self.conversation.pending_feedback_from = None
         if delivered_reads is not None:
             self.executor.deliver_read_feedback(delivered_reads)
@@ -1855,7 +1896,9 @@ class AgentLoop:
 
     @staticmethod
     def _completed_effects(records: list) -> set[str]:
-        return {r.content_hash for r in records
+        # Separate committed appends can have identical bytes. Replaying an
+        # existing id, on the other hand, produces no new receipt.
+        return {r.evidence_ref if r.tool == 'append' else r.content_hash for r in records
                 if r.status == 'success' and r.flow == TOOL_FLOW_DELAYED and r.tool != 'update_plan'}
 
     def _continue_open_plan(self, records: list) -> bool:
@@ -2538,11 +2581,17 @@ class AgentLoop:
 
     def to_snapshot(self) -> dict:
         """导出可恢复会话状态。"""
+        pending = self._unfinished
+        if self._run_active and self.conversation.current_ref:
+            pending = {"request_ref": self.conversation.current_ref, "reason": "interrupted"}
+            if self._completion_gap:
+                pending["missing"] = self._completion_gap
         return {
             "version": 1,
             "session_id": self.session_id,
             "messages": deepcopy(self.messages),
             "conversation": self.conversation.to_dict(),
+            **({"unfinished": dict(pending)} if pending else {}),
             "read_baselines": self.executor.snapshot_read_baselines(),
             "outputs": self.outputs.to_dict(),
             "task_plan": deepcopy(self.task_plan),
@@ -2569,6 +2618,10 @@ class AgentLoop:
         self.client.headers.update(self._build_headers())
         self.messages = deepcopy(data.get("messages", []))
         self.conversation = ConversationContext.from_dict(data.get('conversation', {}))
+        self._unfinished = deepcopy(data.get("unfinished"))
+        self.last_error = self._pending_final_feedback = self._completion_gap = ""
+        self.stopped_reason = self._unfinished["reason"] if self._unfinished else ""
+        restore_summary(self.messages, self.conversation, self.config.compaction)
         self.outputs.load(data.get('outputs', {}))
         self.task_plan = validate_plan(data.get('task_plan', {'explanation': '', 'steps': []}))
         self.native_write_fallback = data.get('native_write_fallback') is True

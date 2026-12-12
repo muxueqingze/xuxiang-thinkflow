@@ -19,7 +19,7 @@ PLAN_SCHEMA = {
             'required': ['id', 'title', 'acceptance', 'status', 'evidence'], 'additionalProperties': False}},
         'context': {
             'type': 'object',
-            'description': '换阶段或关键决定变化时更新必要工作上下文；省略沿用，提供对象整体替换，{}清空。文件仅作导航。',
+            'description': '换阶段或关键决定变化时更新必要工作上下文，省略沿用，提供对象整体替换，{}清空。文件用于导航，已读版本可在新要求时核对变化。',
             'properties': {
                 'summary': {'type': 'string', 'maxLength': 2000},
                 'decisions': {'type': 'array', 'maxItems': 10,
@@ -63,7 +63,8 @@ def validate_plan(value, *, records=None, previous=None):
         choices = []
         for record in reversed(records or []):
             reference = getattr(record, 'evidence_ref', '')
-            if (record.status != 'success' or not reference or len(aliases.get(reference, [])) != 1
+            if (record.status != 'success' or record.tool == 'update_plan'
+                    or not reference or len(aliases.get(reference, [])) != 1
                     or not 1 <= len(record.id) <= 128):
                 continue
             if any(candidate is not record for candidate in identifiers.get(reference, [])):
@@ -92,9 +93,10 @@ def validate_plan(value, *, records=None, previous=None):
         evidence = step['evidence']
         if not isinstance(evidence, list) or len(evidence) > 20 or any(not isinstance(e, str) or not 1 <= len(e) <= 128 for e in evidence):
             raise ValueError('每项最多20条工具回执引用。')
+        prior = old.get(step['id'])
         if records is not None:
             normalized, invalid = [], []
-            unchanged = old.get(step['id']) == step and step['status'] == 'completed'
+            unchanged = prior == step and step['status'] == 'completed'
             for reference in evidence:
                 candidates = aliases.get(reference, [])
                 if candidates:
@@ -109,6 +111,10 @@ def validate_plan(value, *, records=None, previous=None):
                     if reference.startswith('receipt:') and reference not in identifiers and not unchanged:
                         invalid.append(reference)
                     normalized.append(reference)
+                if step['status'] == 'completed' and any(
+                        r.tool == 'update_plan' and r.status == 'success'
+                        for r in candidates or identifiers.get(reference, ())):
+                    raise ValueError(f'{reference} 只保存了计划，不能用 update_plan 自证完成。请引用实际执行或核验的成功回执。')
             if invalid:
                 raise invalid_evidence(invalid)
             step['evidence'] = evidence = normalized
@@ -116,7 +122,11 @@ def validate_plan(value, *, records=None, previous=None):
             if not evidence:
                 raise ValueError('完成项必须引用成功工具回执，不能只凭口头宣称完成。')
             # Unchanged old steps can retain receipts that have since been compacted.
-            if records is not None and old.get(step['id']) != step:
+            if records is not None and prior != step:
+                if (prior and prior['status'] == 'completed'
+                        and prior['acceptance'].strip() != step['acceptance'].strip()
+                        and set(evidence) <= set(prior['evidence'])):
+                    raise ValueError(f"步骤 {step['id']} 的验收条件已变更，请补充新条件下的成功回执，或先将步骤改为进行中。")
                 invalid = [reference for reference in evidence if reference not in succeeded]
                 if invalid:
                     raise invalid_evidence(invalid)

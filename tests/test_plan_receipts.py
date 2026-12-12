@@ -32,6 +32,41 @@ def receipt(identifier, reference, *, status='success'):
 
 
 class PlanReceiptTests(unittest.TestCase):
+    def test_saving_a_plan_cannot_certify_its_own_completion(self):
+        saved = receipt('save', 'receipt:1')
+        saved.tool = 'update_plan'
+        checked = receipt('check', 'receipt:2')
+        for reference in ('save', 'receipt:1'):
+            with self.subTest(reference=reference), self.assertRaisesRegex(ValueError, 'update_plan'):
+                validate_plan(plan(reference), records=[saved, checked])
+        with self.assertRaises(ValueError) as raised:
+            validate_plan(plan('missing'), records=[saved, checked])
+        self.assertIn('receipt:2', str(raised.exception))
+        self.assertNotIn('receipt:1', str(raised.exception))
+
+    def test_revised_acceptance_needs_evidence_beyond_the_old_step(self):
+        records = [receipt('a', 'receipt:1'), receipt('b', 'receipt:2'), receipt('c', 'receipt:3')]
+        previous = plan('a', 'b')
+        for references in (('receipt:2', 'a'), ('b',), ('a', 'a')):
+            revised = plan(*references)
+            revised['steps'][0]['acceptance'] = 'Checks also pass on the new target'
+            with self.subTest(references=references), self.assertRaisesRegex(ValueError, '验收条件已变更'):
+                validate_plan(revised, records=records, previous=previous)
+        revised['steps'][0]['evidence'] = ['receipt:1', 'receipt:3']
+        result = validate_plan(revised, records=records, previous=previous)
+        self.assertEqual(result['steps'][0]['evidence'], ['a', 'c'])
+
+    def test_followup_can_keep_a_verified_step_or_reuse_an_earlier_observation(self):
+        checked = receipt('check', 'receipt:1')
+        checked.request_ref = 'request:1'
+        previous = plan('check')
+        followup = plan('receipt:1')
+        followup['explanation'] = 'Explain the previous result'
+        followup['steps'][0]['title'] = 'Previous implementation'
+        result = validate_plan(followup, records=[checked], previous=previous)
+        self.assertEqual(result['steps'][0]['evidence'], ['check'])
+        self.assertEqual(validate_plan(plan('receipt:1'), records=[checked]), previous)
+
     def test_short_success_normalizes_without_mutating_input(self):
         records = [receipt('provider_call_long_id', 'receipt:1')]
         candidate = plan('receipt:1')
