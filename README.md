@@ -80,13 +80,13 @@ model stream
 - **任务与证据**：持久计划、验收条件、成功工具回执引用；完成标记仍须核验语义。
 - **真实DeepSeek Flash适配**：连接诊断、模型列表、思考开关，以及跨原生工具轮保留必要的reasoning字段。
 
-真实Flash测试已覆盖连续写入、读改写与验证、外部冲突恢复；三次独立文件写入均在同一次模型流结束前完成。详细流程见[桌面指南](docs/desktop.md)，历史状态及证据见[v0.8接力](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/archive/handoffs/v0.8-handoff.md)。当前不安排Pro终审。
+真实Flash测试已覆盖连续写入、读改写与验证、外部冲突恢复；三次独立文件写入均在同一次模型流结束前完成。详细流程见[桌面指南](docs/desktop.md)，历史状态及证据见[v0.8接力](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/archive/handoffs/v0.8-handoff.md)。
 
 ## v0.7 基础：会话工作台
 
 以连续对话为中心，参考 Codex 的会话导航和快捷操作：搜索、置顶、重命名、归档、最近工作区、重启恢复、独立草稿、可折叠账本与命令面板。Enter 发送，Shift+Enter 换行；运行中的补充消息进入待发队列，成功后继续，停止/失败/重启后暂停。具体使用与边界见 [桌面指南](docs/desktop.md)，历史进展与验证见 [v0.7 接力](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/archive/handoffs/v0.7-handoff.md)。
 
-v0.7 已通过源码与 Windows 独立包的本地 SSE 流程、11组交互和两种窗口尺寸的压力验证。独立专家发现的长授权/队列布局问题已修复并复核，见 [本轮验收](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/reviews/v0.7-ux.md)。真实端点体验与版本级 Pro 终审仍待。
+v0.7 已通过源码与 Windows 独立包的本地 SSE 流程、11组交互和两种窗口尺寸的压力验证。独立专家发现的长授权/队列布局问题已修复并复核，见 [本轮验收](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/reviews/v0.7-ux.md)。当时尚未验证真实端点体验。
 
 ## v0.6 基础：桌面与可靠执行
 
@@ -94,7 +94,7 @@ v0.7 已通过源码与 Windows 独立包的本地 SSE 流程、11组交互和�
 
 内核继续与CLI共用：信息型工具强制反馈、后台失败及时中断、取消清理、native工具分片正确合并、完整命令恢复、有限运行。桌面执行前后记录意图和回执，异常退出不自动重放未知副作用。
 
-2026-09-29：两轮独立专家对抗及原失败项复核完成，功能/视觉定向验收通过；独立Windows包已实测。未验证真实商业端点、长时负载和多平台，待用户试玩与Pro版本终审。报告见 [第1轮](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/reviews/round-1.md)、[第2轮及最终复核](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/reviews/round-2.md)。
+2026-09-29：两轮独立专家对抗及原失败项复核完成，功能/视觉定向验收通过；独立Windows包已实测。未验证真实商业端点、长时负载和多平台。报告见 [第1轮](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/reviews/round-1.md)、[第2轮及最终复核](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/reviews/round-2.md)。
 
 [架构](DESIGN.md) · [harness能力地图与扩展建议](docs/harness-roadmap.md) · [v0.6 接力与验证状态](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/docs/archive/handoffs/v0.6-handoff.md)
 
