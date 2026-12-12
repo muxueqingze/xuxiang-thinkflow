@@ -11,6 +11,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.agent_loop import AgentConfig, AgentLoop
+from src.executor import ExecutionResult
 from src.output_capture import OutputCapture
 from src.parser import Command, StreamingParser
 from src.provider import ProviderConfig
@@ -79,6 +80,28 @@ class OutputRecallTests(unittest.IsolatedAsyncioTestCase):
         recalled = await self.agent._recall_tool({'ref': 'receipt:1:stdout', 'offset': 44998, 'limit': 20})
         self.assertIn(original[44998:45018], recalled)
         self.assertIn('TAIL_ERROR_中文', await self.agent._recall_tool({'ref': 'receipt:1:stderr'}))
+
+    async def test_compaction_never_publishes_a_process_tail_as_the_original(self):
+        command = Command('1', 'python', content='print(42)')
+        note = 'stdout 归档失败，保留末尾预览。'
+        result = ExecutionResult(True, tool='python', exit_code=0, stdout='tail' * 3000,
+                                 stderr='real warning', read_note=note, archive_error=note,
+                                 output_refs={'stderr': self.agent.outputs.put_text('real warning')},
+                                 truncated=True)
+        ctx = self.agent.context
+        ctx.record(command, result)
+        ctx.records[0].injected = 1
+        ctx.compact_history(payload_budget=300)
+        restored = self.make_agent()
+        restored.load_snapshot(self.agent.to_snapshot())
+        replay = await restored._execute_command(command)
+        self.assertEqual(replay.exit_code, 0)
+        self.assertIn(note, restored._format_tool_result(replay))
+        self.assertNotIn('stdout', replay.output_refs)
+        self.assertEqual(replay.output_refs['stderr'], 'receipt:1:stderr')
+        self.assertIn('real warning', restored.context.recall('receipt:1:stderr'))
+        with self.assertRaisesRegex(ValueError, 'Unknown output reference'):
+            restored.context.recall('receipt:1:stdout')
 
     async def test_ledger_clips_its_view_without_losing_read_result(self):
         original = 'prefix ' * 700 + 'UNIQUE_MIDDLE_中文' + ' suffix' * 1000

@@ -1216,7 +1216,14 @@ dialog .receipt-tools {
   padding: 8px 24px 0;
   flex-shrink: 0;
 }
+#receipt-related:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#receipt-related button { flex-shrink: 0; }
 #receipt-related select {
+  min-width: 0;
   max-width: 100%;
   padding: 6px 10px;
   border-radius: 6px;
@@ -2099,9 +2106,14 @@ input[type="checkbox"] {
   background: var(--selected);
   border-color: var(--green);
 }
+.toast-anchor {
+  position: relative;
+  flex: 0 0 0;
+  pointer-events: none;
+}
 .toast {
-  position: fixed;
-  bottom: 24px;
+  position: absolute;
+  top: 8px;
   left: 50%;
   transform: translateX(-50%);
   background: var(--strong);
@@ -2110,7 +2122,9 @@ input[type="checkbox"] {
   font-size: 12px;
   border-radius: 8px;
   z-index: 50;
-  max-width: 70vw;
+  width: max-content;
+  max-width: min(896px, 100% - 32px);
+  overflow-wrap: anywhere;
   box-shadow: var(--shadow);
 }
 @keyframes breathe {

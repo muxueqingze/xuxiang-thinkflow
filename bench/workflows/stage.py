@@ -43,6 +43,10 @@ async def run():
                 agent.messages.extend([{"role":"user", "content":text}, {"role":"assistant", "content":"已记录。"}])
                 if index % 12 == 0:
                     agent.compact(force=True)
+            if os.environ.get("BENCH_RECEIPTS") == "1":
+                sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
+                from bench.workflows.receipts import seed_operations
+                seed_operations(agent)
             store.save(agent.to_snapshot(), history=False)
             print(json.dumps(dict(session_id=agent.session_id, count=len(agent.conversation.requests),
                                   compactions=agent.compaction_count)))
@@ -81,9 +85,31 @@ async def run():
                 return f"只修正回复格式。仅回复含 {fields} 这些字段的 JSON 对象。不要重复执行文件操作。"
 
         checks = [check_files, check_fields] if before_files else check_fields if fields else None
+        if os.environ.get("BENCH_REEL_PUBLIC") == "1":
+            # The driver and the SDK under test can live in different checkouts.
+            sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
+            from bench.workflows.reel import public_check, check_answer
+
+            async def check_examples():
+                diagnostic = await asyncio.to_thread(public_check, Path(work), stage)
+                validations.append(dict(check="examples", valid=diagnostic is None,
+                                        tools=sum(e["type"] == "tool_completed" for e in events)))
+                return diagnostic
+
+            async def check_calculation():
+                diagnostic = await asyncio.to_thread(check_answer, Path(work), stage, agent.last_answer or "")
+                validations.append(dict(check="answer", valid=diagnostic is None,
+                                        tools=sum(e["type"] == "tool_completed" for e in events)))
+                return diagnostic
+
+            checks = [check_examples, check_calculation]
         await agent.run(sys.stdin.read(), check_completion=checks)
         saved = store.load()
         assert len(saved["conversation"]["requests"]) == seeded + stage
+        extra = {}
+        if os.environ.get("BENCH_RECEIPTS") == "1":
+            extra["used_refs"] = [r.ref for r in agent.context.receipts_for_request(agent.conversation.current_ref)
+                                  if r.tool == "recall" and r.status == "success"]
         print(json.dumps(dict(stage=stage, answer=agent.last_answer or "", reason=agent.stopped_reason,
               session_id=saved["session_id"], prior_requests=before, compacted=compacted,
               compactions=agent.compaction_count, history_chars=agent.message_stats()["chars"],
@@ -92,7 +118,7 @@ async def run():
               rejected_writes=sum(e["type"] == "tool_completed" and e["error"].startswith("write_rejected:")
                                   for e in events),
               parser_errors=[e["error_kind"] for e in events if e["type"] == "parser_error"],
-              workspace_changes=sum(e["type"] == "workspace_changed" for e in events))))
+              workspace_changes=sum(e["type"] == "workspace_changed" for e in events), **extra)))
     finally:
         await agent.close()
 

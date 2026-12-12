@@ -1,5 +1,6 @@
 /* Explicit development or portable smoke test. All requests stay on a local SSE fixture. */
 const { _electron: electron } = require('playwright');
+const { waitForState } = require('./wait-state.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -41,7 +42,7 @@ async function main() {
     });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const env = { ...process.env, THINKFLOW_TEST_USER_DATA:profile };
+  const env = { ...process.env, THINKFLOW_TEST_USER_DATA:profile, USERPROFILE:profile, HOME:profile };
   delete env.ELECTRON_RUN_AS_NODE;
   let app;
   try {
@@ -82,14 +83,10 @@ async function main() {
     const run = async (prompt, n) => {
       await page.locator('#prompt').fill(prompt);
       await page.locator('#send').click();
-      const deadline = Date.now() + 15000;
-      do {
-        const s = await page.evaluate(()=>window.thinkflow.request('get_state'));
+      await waitForState(page, s => {
         assert.equal(s.last_error, '');
-        if (s.messages.length >= n && s.status === 'idle') return;
-        if (Date.now() >= deadline) assert.fail(JSON.stringify({status:s.status,messages:s.messages,ledger:s.ledger}));
-        await new Promise(resolve=>setTimeout(resolve,100));
-      } while (true);
+        return s.transcript_window.total >= n && s.status === 'idle';
+      });
     };
     await run('检查清单并生成标记',2);
     assert.equal(fs.readFileSync(path.join(cwd,'ready'),'utf8'),'OK');
@@ -203,13 +200,45 @@ async function main() {
     assert.match(await page.locator('#receipt-text').textContent(),/oldText/);
     assert.match(await page.locator('#receipt-description').textContent(),/请求 6/);
     await page.locator('#receipt-close').click();
+    await page.locator('#more-menu summary').click();
+    const forkButton = page.locator('#fork-cli');
+    await forkButton.waitFor({state:'visible'});
+    await forkButton.evaluate(button => Promise.all(button.parentElement.getAnimations().map(a=>a.finished)));
+    assert.ok(await forkButton.evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      return rect.bottom <= innerHeight && rect.right <= innerWidth && button.scrollWidth <= button.clientWidth;
+    }));
+    await page.screenshot({path:path.join(work,'handoff-menu.png')});
+    await forkButton.click();
+    await page.getByText(/已创建独立分支.*粘贴 \/resume/).waitFor({timeout:5000});
+    assert.ok(await page.locator('#toast').evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      const composer = document.getElementById('composer').getBoundingClientRect();
+      return getComputedStyle(el).pointerEvents === 'none' && rect.bottom < composer.top &&
+        rect.left >= composer.left && rect.right <= composer.right;
+    }), 'handoff notice must leave the composer and controls accessible');
+    const command = await app.evaluate(()=>globalThis.copiedReply);
+    assert.match(command,/^\/resume /);
+    const branch = command.slice('/resume '.length);
+    assert.ok(path.resolve(branch).startsWith(path.resolve(profile,'.thinkflow')+path.sep));
+    const savedBranch = JSON.parse(fs.readFileSync(branch,'utf8'));
+    assert.notEqual(savedBranch.session_id,after.session_id);
+    assert.equal(savedBranch.desktop,undefined);
+    assert.ok(savedBranch.outputs.entries && Object.keys(savedBranch.outputs.entries).length);
+    assert.ok(fs.statSync(path.resolve(path.dirname(branch),savedBranch.outputs.root)).isDirectory());
+    assert.equal((await page.evaluate(()=>window.thinkflow.request('get_state'))).session_id,after.session_id);
+    await page.screenshot({path:path.join(work,'handoff.png')});
+    await page.locator('#prompt').fill('待编辑的草稿');
+    await page.locator('#send').click({trial:true, timeout:2000});
+    await page.locator('#prompt').fill('');
     assert.equal(requests.length,12);
     let history = null;
     if (process.argv.includes('--long-history')) {
       // Cross the presentation window, compact, and reopen the same profile in a new process.
+      bodies.push(Array.from({length:52}, (_, i) => check(i+20)).join('\n') + '核对完成。');
       for (let i = 1; i <= 55; i++) {
         await page.evaluate(i => window.thinkflow.request('run', {prompt:'归档样张 ' + i}), i);
-        await page.waitForFunction(async () => (await window.thinkflow.request('get_state')).status === 'idle');
+        await waitForState(page, s => s.status === 'idle' && s.transcript_window.total === 14 + 2*i);
       }
       const saved = await page.evaluate(()=>window.thinkflow.request('compact'));
       assert.ok(saved.transcript_window.total > 120 && saved.messages.length === 120);
@@ -220,13 +249,26 @@ async function main() {
       const next = await app.firstWindow();
       next.on('pageerror', e=>errors.push(e.message));
       await next.waitForFunction(()=>document.querySelector('#connection-label').textContent==='本地后端已连接');
-      await next.waitForFunction(async id => (await window.thinkflow.request('get_state')).session_id===id,saved.session_id);
+      await waitForState(next, s => s.session_id === saved.session_id);
       await next.locator('#execution-summary').click();
       const jump = next.locator('#receipt-reference');
       await jump.fill('归档样张');
       await jump.press('Enter');
       await next.locator('.request-nav').getByText('下一页').click();
       await next.waitForFunction(()=>document.querySelector('.request-hit strong')?.textContent==='请求 50');
+      await jump.fill('request:8');
+      await jump.press('Enter');
+      const related = next.locator('#receipt-related');
+      await related.getByText('下一组').click();
+      await related.locator('select').selectOption('receipt:62');
+      await next.locator('#receipt-description button').click();
+      await related.getByText('上一组').waitFor();
+      assert.equal(await related.locator('option').count(),5);
+      await next.screenshot({path:path.join(work,'history-group.png')});
+      await related.getByText('上一组').click();
+      await related.getByText('下一组').waitFor();
+      assert.equal(await related.locator('option').count(),49);
+      await next.locator('#receipt-close').click();
       await jump.fill('2026');
       await next.locator('#find-literal-request').click();
       await next.locator('.request-hit').click();

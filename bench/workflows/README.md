@@ -2,6 +2,53 @@
 
 每个阶段启动独立进程，保留本地会话，继承上一阶段的真实磁盘状态。第一阶段出错仍继续评分。任务使用合成文件或已发布的公开源码摘件，模型仅使用文件操作与本地会话检索。JSON 任务按字段和类型评分，数组保持顺序。评分器在模型进程退出后独立核对文件集合、字段、原始备注和最终答复。要求的字段之外多一个字段也判答复失败。
 
+## 多模块编译与交付核对
+
+2026-12-13 在 Windows 上使用 GLM-5.4、相同交办和各自独立的工作区。每阶段起一个新进程。每个客户端在同一题内保留相同的本机计量端口和会话标识，重启时更换临时口令。计量器统一设置高推理、温度 0 和 32,768 的单次输出上限。每阶段最多发起 12 次模型请求，计量窗口 240 秒。答复、文件、编译与业务结果分别判分，全部符合才算完成。
+
+[书店发货](shipment.py)覆盖合同换版、跨模块字段迁移、促销撤回、同事手改与正式面单。模型可改三个 Java 类中的常量声明。[构建器](shipment_java.py)核对文件集合和声明后，以 Java 17 目标编译四个模块，执行固定的发货代码。每阶段用 Python 独立计算 10 张订单并逐项核对。
+
+[逐帧预览器](reel.py)需要在三个 C++ 头文件中实现负时间取整、反向取样、往返停留和片段拼接，保留同事修改和撤回的约定。[编译器入口](reel_cpp.py)只接受指定整数函数和表达式。用 clang++ 的 `-std=c++20 -fsyntax-only` 核对 24 个公开样例和合计 6,264 条分阶段隐藏断言，含跨阶段回归。没有链接或运行生成的 C++。隐藏结果由独立的 Python 帧序列产生。
+
+### 三个命令行客户端
+
+| 项目 | 客户端 | 产物通过 | 答复通过 | 请求 | 总 token | 未缓存输入 | 进程合计秒 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Java | ThinkFlow 0.13.0-rc.1 | 8/8 | 8/8 | 17 | 123,782 | 27,578 | 77.83 |
+| Java | Pi 1.9.0 | 8/8 | 8/8 | 33 | 265,770 | 40,673 | 107.39 |
+| Java | OpenCode 1.18.33 | 8/8 | 8/8 | 27 | 451,710 | 32,092 | 390.73 |
+| C++ | ThinkFlow 0.13.0-rc.1 | 6/6 | 5/6 | 14 | 119,218 | 30,845 | 114.27 |
+| C++ | Pi 1.9.0 | 6/6 | 6/6 | 18 | 215,647 | 34,569 | 177.45 |
+| C++ | OpenCode 1.18.33 | 6/6 | 6/6 | 25 | 354,337 | 27,296 | 201.14 |
+
+ThinkFlow 使用实际安装的本地 npm 包，以 `--session` 和 `--resume` 接续。Pi 读取同一会话日志，OpenCode 使用同一配置目录和会话 ID。测试在不同时间串行或分组运行，各端沿用自己的协议和系统提示。每组为一次完整任务。总 token 含缓存命中，未缓存输入按返回的输入减命中计算。C++ 上 OpenCode 的未缓存输入更低。进程耗时包含启动和等待，OpenCode 的 Java 末阶段单次用时约 228 秒。样本不能推算通常费用、速度或胜率。
+
+### 错误答复与宿主验收
+
+C++ 最后一阶段要求计算 `joinAt(10, 12, 20, 21, 7, 0)`。提交的源码实际循环为 `10 11 12 20 21 21 21`，第 7 拍回到 10。ThinkFlow CLI 答了 21。对真实文件分别编译两条断言，10 通过，21 失败。上表仍按原答复计分。
+
+`reel-public` 现在用现有 SDK 的两个异步 `check_completion` 函数，先用公开样例验收程序，再把答复解析为整数，与题面给定的函数调用做编译期比较。检查函数不读隐藏答案。回放旧答复时，本地模拟第一次输出 21，检查只返回不一致的信息。后续 1 次真实请求改答 10，没有修改文件。全新六阶段 SDK 实验通过 6/6，共 18 次请求、181,183 token。这次六个答复首次检查均通过，纠错能力由单独回放验证。
+
+另一次受控实验在第 2、4、6 阶段首次通过公开样例后，分别用本阶段开始时的 strip.hpp、stitch.hpp、stitch.hpp 覆盖交付文件。宿主立即重查公开样例，并反馈被覆盖的文件和首个未通过的样例。三次均在接续后通过，六阶段 23 次请求、144,865 token。该次采用 npm 包内的 SDK，从第三阶段开始主动压缩。文件覆盖由本地夹具完成，普通命令不会触发它。
+
+### Windows 文件名与测量条件
+
+早期主动压缩组只有 3/8 通过。第 4 阶段从路径提示沿用了小写 rates.java，Windows 原子替换改变了实际文件名。回放相同 14 次修改，三个文件的最终内容相同，保留磁盘拼写后 8/8 通过。重新调用模型也通过 8/8，共 21 请求、103,731 token。早期若每阶段更换本地端口，框架会视作不同来源，影响历史投影和缓存。上表已换成固定端口。旧组保留作故障定位。
+
+## 归档操作和旧日志
+
+[旧日志任务](receipts.py)先写入 216 条合成交办和 5,184 条合成操作记录。开工目录为空，用户要找的两项数据分别藏在过往读取结果和失败命令的标准错误里。每阶段都要找到所属交办的回执列表、取回对应输出、写对文件并答对指定字段。过程不执行历史命令。
+
+| 实验 | 文件 | 全部要求 | 请求 | 总 token |
+|---|---:|---:|---:|---:|
+| 0.12.0 | 0/2 | 0/2 | 24 | 87,314 |
+| 新增历史索引 | 2/2 | 1/2 | 19 | 178,616 |
+| 同一索引，示例改为按关键词查原文 | 2/2 | 2/2 | 9 | 25,339 |
+
+中间版本第一题逐页查找，写入成功后以同一编号提交了另一份内容，冲突时已到轮数上限。最后一组两次目标日志检索均使用原有 query 参数，返回 208 和 207 个字符。三组各运行一次，未放宽冲突检查和预算。
+
+[本地规模测试](receipt_scale.py)单独构造 2,054 次交办和 135,179 条回执，使用真实磁盘保存、增量更新和恢复。窗口保留 4,099 条（含 3 条计划证据），131,080 条分为 1,024 个索引页和 8 条尾项。单次交办的 69,503 条关联按顺序核对。实测在偏移 69,486 处读取末组只打开 7 页，三次中位数为 3.83 毫秒。它测的是本地索引，不含模型耗时。
+
 ## 七阶段源码维护
 
 [maintenance](maintenance.py) 从 [v0.11.1 的 src/workspace.py](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.1/src/workspace.py) 开始。仓库内保留[原文](workspace_v0.11.1.py.txt)，重跑不需要联网下载源码或检出旧标签。实验目录初始只有这个模块。七次交办覆盖拆分预览和附件限额、提取常量模块、调整目录过滤以及上线时兑现早期约定。第 4、6 阶段开始前，宿主模拟同事直接修改源码。
@@ -47,6 +94,10 @@ Pi 首次尝试在第 6 阶段读完文件后进程以 3221226505 退出，前 5
 
 ```text
 python -m bench.workflows.compare temp/paired
+python -m bench.workflows.compare temp/compiled shipment reel
+python -m bench.workflows.run temp/checked-reel reel-public glm
+python -m bench.workflows.run temp/receipts receipts glm
+python -m bench.workflows.receipt_scale temp/local-scale
 python -m bench.workflows.compare temp/maintenance-pair maintenance
 python -m bench.workflows.run temp/maintenance-reload maintenance glm
 python -m bench.workflows.compare temp/season-pair season
@@ -59,7 +110,8 @@ python -m bench.workflows.run temp/session2 holdout glm,deepseek,glm
 python -m bench.workflows.run temp/session3 validate glm,deepseek,glm
 ```
 
-- `compare` 默认运行 handoff、holdout 和 transfer，可显式指定 season 或 maintenance。两方同用 GLM-5.4，保持正常历史，不强制压缩，均无额外宿主验收。Pi 用原生文件工具和独立会话 ID，ThinkFlow 走 SDK 的流式工具协议。分别核对 Pi 会话中的用户消息数和 ThinkFlow 快照的请求数。进程耗时包含启动，不能代替模型延迟。每阶段最多 12 次调用、240 秒的计量窗口。
+- `compare` 默认运行 handoff、holdout 和 transfer。可指定 season、maintenance、shipment 或 reel。后两题增加 OpenCode。默认使用 ThinkFlow SDK，在环境变量 `TF_WORKFLOW_CLI` 中指定已安装的 thinkflow 命令绝对路径可改用该命令行。三方都保留自然历史，不强制压缩，不带额外宿主检查。
+- `shipment` 需要带 javac 的 JDK 17 或更新版本。`reel`、`reel-public` 需要 clang++。只跑相应离线编译回归时，可分别设置 `THINKFLOW_TEST_SHIPMENT=1`、`THINKFLOW_TEST_REEL=1`。`receipt_scale` 不需要 API 密钥或网络。各实验使用新的空目录。
 - `run` 用 ThinkFlow，第三阶段在接收新要求前显式压缩一次。可选 `TF_BENCH_SOURCE` 指定另一份含 src 的检出目录。跨模型题顺序为 GLM-5.4、DeepSeek V4 Pro、GLM-5.4。端点配置见 [run.py](run.py)。
 - [handoff](handoff.py) 在第二次输入之前把预览帧数从 17 改到 23，保留长度与修改时间。要求先算总格数，再写两倍值。错误地相信旧输入会写出 136，正确结果为 184。
 - [holdout](holdout.py) 要维护摄影课的申请、库存与看板。第二阶段有人工改动。首轮已作为独立题使用，后续用于定位漏写和答复偏差。

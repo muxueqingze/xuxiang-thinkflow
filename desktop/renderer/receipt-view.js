@@ -71,10 +71,10 @@ function resetReceiptView() {
 
 async function openReceipt(reference, query = '') {
   $('receipt-query').value = query;
-  await loadReceiptPage(reference, '', 0, query);
+  await loadReceiptPage(reference, '', 0, query, 0);
 }
 
-async function loadReceiptPage(reference, output, offset, query) {
+async function loadReceiptPage(reference, output, offset, query, relatedOffset = currentReceipt?.relatedOffset || 0) {
   const request = ++receiptRequest;
   const session_id = state.session_id;
   const controls = ['receipt-part','receipt-query','receipt-find','receipt-prev','receipt-next','receipt-copy'];
@@ -94,7 +94,7 @@ async function loadReceiptPage(reference, output, offset, query) {
     controls.forEach(id => { $(id).disabled = true; });
   }
   try {
-    const result = await api.request('receipt_view', { session_id, reference, output, offset, query });
+    const result = await api.request('receipt_view', { session_id, reference, output, offset, query, related_offset:relatedOffset });
     if (receiptRequest !== request || session_id !== state.session_id) return;
     restore();
     const { page, selected, outputs } = result;
@@ -113,7 +113,7 @@ async function loadReceiptPage(reference, output, offset, query) {
       origin.addEventListener('click',()=>{
         if (requestOrigin?.reference === result.request_ref) {
           $('receipt-query').value = requestOrigin.query;
-          loadReceiptPage(result.request_ref, '', requestOrigin.offset, requestOrigin.query);
+            loadReceiptPage(result.request_ref, '', requestOrigin.offset, requestOrigin.query, requestOrigin.relatedOffset);
         } else openReceipt(result.request_ref);
       });
       info.append(origin);
@@ -125,16 +125,24 @@ async function loadReceiptPage(reference, output, offset, query) {
     if (!links.hidden) {
       const choices = element('select');
       choices.setAttribute('aria-label','本次交办的执行回执');
-      choices.add(new Option('查看关联操作（'+result.related.length+' 条）', ''));
+      const span = relatedOffset || result.related_next != null ?
+        (relatedOffset+1)+'–'+(relatedOffset+result.related.length) : result.related.length;
+      choices.add(new Option('查看关联操作（'+span+' 条）', ''));
       for (const item of result.related) {
         choices.add(new Option([item.ref, types[item.tool] || item.tool, statuses[item.status] || item.status, item.path].filter(Boolean).join(' · '),item.ref));
       }
       choices.addEventListener('change',()=>{
         if (!choices.value) return;
-        requestOrigin = {reference:result.reference, query, offset:query ? Math.max(0,page.match) : page.start};
+        requestOrigin = {reference:result.reference, query, offset, relatedOffset};
         openReceipt(choices.value);
       });
       links.append(choices);
+      for (const [label, target] of [['上一组', result.related_prev], ['下一组', result.related_next]]) {
+        if (target == null) continue;
+        const button = element('button', 'text-button', label);
+        button.addEventListener('click', () => loadReceiptPage(reference, output, offset, query, target));
+        links.append(button);
+      }
     }
     $('receipt-search').hidden = !page;
     const part = $('receipt-part');
@@ -144,7 +152,7 @@ async function loadReceiptPage(reference, output, offset, query) {
     const text = $('receipt-text');
     const miss = page?.match === -1;
     const found = page?.match >= 0 && !!query;
-    currentReceipt = { reference:result.reference, output:selected, page, query, text:page?.text || '' };
+    currentReceipt = { reference:result.reference, output:selected, page, query, relatedOffset, text:page?.text || '' };
     if (found) {
       // JavaScript string indices count UTF-16 units. The archive counts Unicode code points.
       const pos = page.match - page.start;

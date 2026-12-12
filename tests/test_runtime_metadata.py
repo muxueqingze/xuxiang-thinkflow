@@ -21,6 +21,15 @@ from src.interfaces import ExternalInterfaces, InterfaceConfig, CustomToolConfig
 
 
 class MetadataTests(unittest.TestCase):
+    def test_usage_projection_does_not_alias_provider_details(self):
+        turn = TurnUsage(turn=1)
+        turn.observe_usage({"prompt_tokens": 9, "completion_tokens": 6,
+                            "completion_tokens_details": {"reasoning_tokens": 5}}, final=True)
+        view = turn.to_dict()
+        view["raw_usage"]["completion_tokens_details"]["reasoning_tokens"] = 50
+        self.assertEqual(turn.raw_usage["completion_tokens_details"]["reasoning_tokens"], 5)
+        self.assertEqual(view["total_tokens"], 15)
+
     def test_cache_rate_weights_only_inputs_with_observable_hits(self):
         usage = SessionUsage()
         for index, (raw, anthropic) in enumerate((

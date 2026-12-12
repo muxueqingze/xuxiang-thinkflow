@@ -1593,7 +1593,8 @@ def test_agent_auto_continues_after_length_finish_reason():
                     for message in agent.messages
                     if message.get("role") == "assistant"
                 ]
-                assert assistant_messages == ["### Heading\npart", "continued"]
+                assert assistant_messages == ["### Heading\npart", " continued"]
+                assert "".join(assistant_messages) == agent.last_answer == "### Heading\npart continued"
             finally:
                 renderer.console = old_console
                 await agent.close()

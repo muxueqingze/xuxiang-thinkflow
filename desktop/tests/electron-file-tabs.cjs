@@ -1,5 +1,6 @@
 /* Manual Windows Electron check with isolated user data and workspaces. */
 const { _electron: electron } = require('playwright');
+const { waitForState } = require('./wait-state.cjs');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -121,7 +122,7 @@ async function verify() {
   await control('open-files').click();
   const session = (await getState()).session_id;
   await control('new-session').click();
-  await page.waitForFunction(async old => (await window.thinkflow.request('get_state', {})).session_id !== old, session);
+  await waitForState(page, s => s.session_id !== session);
   await expectPreview('alpha', 'alpha refreshed');
   await expectScroll(alphaScroll);
   assert.equal(await control('file-open-tabs').locator('.file-tab').count(), 2);

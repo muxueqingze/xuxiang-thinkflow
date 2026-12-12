@@ -2,6 +2,7 @@
 
 import json
 import time
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
 
 
@@ -122,11 +123,16 @@ class TurnUsage:
         self.cached_tokens = cached or 0
         self.completion_tokens = completion or 0
         self.reasoning_tokens = _token_count(counts.get("completion_tokens_details", {}).get("reasoning_tokens")) or 0
-        self.text_tokens = self.completion_tokens - self.reasoning_tokens
+        # A partial stream can report reasoning before the output total.
+        self.text_tokens = max(0, self.completion_tokens - self.reasoning_tokens)
         self.usage_reported = final and input_complete and final_output is not None
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "total_tokens": self.total_tokens}
+        # Only raw_usage contains mutable (and sometimes nested) mappings.
+        data = {item.name: getattr(self, item.name) for item in fields(self)}
+        data["raw_usage"] = deepcopy(self.raw_usage)
+        data["total_tokens"] = self.total_tokens
+        return data
 
 
 @dataclass
@@ -199,7 +205,7 @@ class SessionUsage:
     def elapsed(self) -> float:
         if self.runs:
             active = 0.0 if self._run_clock is None else time.perf_counter() - self._run_clock
-            return sum(run.elapsed for run in self.runs) + active
+            return self._legacy_elapsed + sum(run.elapsed for run in self.runs) + active
         # 直接调用单轮的入口也记录结束时刻。
         durations = [t.end_time - t.timestamp for t in self.turns if t.timestamp and t.end_time is not None]
         return sum(durations) if durations else self._legacy_elapsed
@@ -211,6 +217,8 @@ class SessionUsage:
         return self.turns[-1].end_time if self.turns else None
 
     def start_run(self) -> None:
+        if not self.runs:
+            self._legacy_elapsed = self.elapsed
         self.runs.append(RunUsage(start_time=time.time()))
         self._run_clock = time.perf_counter()
 
@@ -286,7 +294,7 @@ class SessionUsage:
             f"用量完整: {totals['reported_turns']}  部分: {totals['partial_usage_requests']}  缺失: {totals['unknown_usage_requests']}",
             f"ThinkFlow 命令: {self.total_commands}  传统 tool_call: {sum(t.tool_calls_traditional for t in self.turns)}",
             f"估算避免往返（一工具一往返）: {self.estimated_saved_api_calls}",
-            f"{'活跃耗时' if self.runs or not legacy else '旧记录耗时'}: {self.elapsed:.1f}s",
+            f"{'累计耗时（含旧记录）' if self._legacy_elapsed else '活跃耗时'}: {self.elapsed:.1f}s",
             "",
             f"输入: {_display_tokens(prompt, complete)}",
             f"  已报缓存读取: {_display_tokens(self.total_cached_tokens if totals['cache_read_reported'] else None, False)}",
@@ -340,7 +348,7 @@ class SessionUsage:
             "label": self.label,
             "start_time": self.start_time,
             "end_time": self.end_time,
-            "elapsed": sum(run["elapsed"] for run in runs) if runs else self.elapsed,
+            "elapsed": self._legacy_elapsed + sum(run["elapsed"] for run in runs) if runs else self.elapsed,
             "legacy_elapsed": self._legacy_elapsed,
             "runs": runs,
             "turns": [t.to_dict() for t in self.turns],
@@ -359,6 +367,8 @@ class SessionUsage:
             if not isinstance(item, dict):
                 continue
             turn = TurnUsage(**{key: value for key, value in item.items() if key in allowed})
+            # Older partial responses subtracted reasoning from an absent total.
+            turn.text_tokens = max(0, turn.text_tokens)
             if turn.http_attempts is None and turn.usage_reported:
                 turn.usage_present = True
                 turn.usage_reported = False
@@ -377,7 +387,7 @@ class SessionUsage:
                     )
             usage.turns.append(turn)
         # 历史值只到最后一轮开始；旧版也可能已存入负值。
-        legacy_elapsed = data.get("legacy_elapsed", data.get("elapsed", 0))
+        legacy_elapsed = data.get("legacy_elapsed", 0 if usage.runs else data.get("elapsed", 0))
         usage._legacy_elapsed = max(0.0, float(legacy_elapsed))
         return usage
 

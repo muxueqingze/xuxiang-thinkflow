@@ -15,6 +15,9 @@ async function main() {
   if (process.platform !== 'win32') throw new Error('Windows distribution must be built on Windows.');
   const root = path.resolve(__dirname, '..');
   const version = JSON.parse(fs.readFileSync(path.join(root, 'desktop', 'package.json'), 'utf8')).version;
+  // Windows version resources accept only numeric parts. Keep the complete
+  // prerelease identifier in the app, installer UI and distribution names.
+  const fileVersion = version.split('-')[0];
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const output = path.join(root, 'artifacts', `desktop-${stamp}`);
   const work = path.join(root, 'temp', 'desktop-build', stamp);
@@ -46,7 +49,7 @@ async function main() {
     platform: 'win32', arch: 'x64', asar: true, prune: true,
     electronVersion, ...(cachedZip ? { electronZipDir: cachedZip } : {}),
     ignore: [/^\/tests($|\/)/, /^\/test-results($|\/)/, /^\/temp($|\/)/, /^\/artifacts($|\/)/, /^\/installer\.iss$/],
-    appVersion: version, appCopyright: 'ThinkFlow Contributors',
+    appVersion: version, buildVersion: fileVersion, appCopyright: 'ThinkFlow Contributors',
     win32metadata: { CompanyName: 'ThinkFlow Contributors', FileDescription: '续想 ThinkFlow', ProductName: '续想 ThinkFlow' },
   });
   fs.renameSync(path.join(work, 'runtime', 'thinkflow-service'), path.join(appDir, 'resources', 'backend'));
@@ -59,7 +62,7 @@ async function main() {
   const portable = path.join(output, `${baseName}.zip`);
   const iscc = process.env.THINKFLOW_ISCC || 'ISCC.exe';
   run(iscc, [
-    `/DAppVersion=${version}`, `/DAppSource=${appDir}`, `/O${output}`, `/F${baseName}-Setup`,
+    `/DAppVersion=${version}`, `/DFileVersion=${fileVersion}`, `/DAppSource=${appDir}`, `/O${output}`, `/F${baseName}-Setup`,
     path.join(root, 'desktop', 'installer.iss'),
   ], root);
   run(python, [

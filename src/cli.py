@@ -35,6 +35,7 @@ from .provider import (DEEPSEEK_EFFORTS, OPENAI_EFFORTS, ProviderConfig, Provide
 from .prompts import BUILTIN_SYSTEM_PROMPT
 from .security import SecurityPolicy, normalize_security_profile
 from .session import InvalidSessionError, SessionStore, StaleSessionError, transcript_text
+from .desktop_journal import pending_intents
 from .runtime_context import build_context_prompt, thinkflow_home
 from .skills import SkillConfig
 from .tui import run_tui
@@ -266,18 +267,32 @@ def select_session(agent: AgentLoop, selected: Path, store: SessionStore = None,
     archive = selected_store.path.parent.name == 'history'
     bound = store is not None and getattr(agent, "session_store", None) is store
     snapshot = selected_store.load(settle_intents=bound and not archive)
-    if archive and store is not None:
+    desktop = snapshot.get("desktop")
+    if desktop is not None:
+        cwd = Path(agent.executor.cwd).resolve()
+        if not isinstance(desktop, dict) or not desktop.get("cwd") or Path(desktop["cwd"]).resolve() != cwd:
+            raise InvalidSessionError("请在桌面会话原来的工作区继续。")
+        if (desktop.get("status") in ("running", "approval") or desktop.get("recovery")
+                or (not archive and pending_intents(selected_store.path.with_suffix(".jsonl")))):
+            raise InvalidSessionError("桌面会话有未结算的操作，请先在桌面核对结果。")
+        # Copy agent state into the CLI's own storage. The desktop transcript,
+        # input queue, recovery journal and change history stay with their owner.
+        selected_store, snapshot = SessionStore(cwd=str(cwd)).fork_archive(snapshot)
+    elif archive and store is not None:
         selected_store, snapshot = store.fork_archive(snapshot)
-        if bound:
-            selected_store.save(snapshot, history=False)
+    if bound and (archive or desktop is not None):
+        selected_store.save(snapshot, history=False)
     agent.load_snapshot(snapshot, output_dir=selected_store.output_dir if bound else None)
     if store is not None:
         store.adopt(selected_store)
+    if desktop is not None:
+        renderer.render_info("已从桌面会话分支接续，待发队列仍保留在桌面。")
     if replay:
         renderer.render_info("会话已恢复")
         render_session_transcript(agent.messages)
     else:
-        renderer.console.print(Text(f"已恢复会话: {selected_store.path}", style="info"))
+        if desktop is None or bound:
+            renderer.console.print(Text(f"已恢复会话: {selected_store.path}", style="info"))
 
 
 def resume_interactive(agent: AgentLoop, selected: Path, store: SessionStore):

@@ -4,6 +4,7 @@ ThinkFlow Session Store — 会话快照持久化
 只保存 agent 运行所需的结构化状态，不保存 API key。
 """
 
+import hashlib
 import json
 import os
 import re
@@ -59,6 +60,23 @@ def _journal_entry(line, path, prefix):
     return entry
 
 
+def _verified_prefix(stream, prefix):
+    """Re-read the actual bytes: the same path or inode can hold a rewritten journal."""
+    digest = hashlib.sha256()
+    if prefix:
+        remaining = prefix['bytes']
+        while remaining > 0:
+            block = stream.read(min(remaining, 1024 * 1024))
+            if not block:
+                break
+            digest.update(block)
+            remaining -= len(block)
+        if remaining or digest.hexdigest() != prefix['sha256']:
+            stream.seek(0)
+            return hashlib.sha256()
+    return digest
+
+
 def transcript_text(content) -> str:
     if isinstance(content, str):
         return content
@@ -94,7 +112,11 @@ class SessionStore:
         self._agent = None
         self._saved_snapshot = None
         self._saved_source = None
+        self._pending_load = None
         self._checkpoint_id = ''
+        self._superseded_bytes = 0
+        self._checked_outputs = None
+        self._settled_journal = None
 
     def bind(self, agent):
         """Persist execution boundaries without replacing the host's event view."""
@@ -105,8 +127,8 @@ class SessionStore:
             self.unbind()
         self._agent = agent
         agent.session_store = self
-        if self._saved_source is None and self.path.exists():
-            self._saved_source = self._revision()
+        if self._saved_source is None:
+            self._saved_source = self._revision() if self.path.exists() else (str(self.path), None)
         agent.bind_output_store(self.output_dir)
         agent.events.observers.append(self._on_event)
 
@@ -115,6 +137,7 @@ class SessionStore:
             self._agent.events.observers.remove(self._on_event)
             self._agent.session_store = None
             self._agent = None
+            self._pending_load = None
 
     @property
     def journal_path(self) -> Path:
@@ -158,24 +181,34 @@ class SessionStore:
             final = kind == "run_finished"
             self.save(self._agent.to_snapshot(), history=final, incremental=not final)
 
-    def _recover_intents(self, snapshot, *, settle_intents):
+    def _recover_intents(self, snapshot, *, settle_intents, prefix=None):
         if not self.journal_path.exists():
             return
         pending = {}
         with self.journal_path.open("rb") as stream:
+            digest = _verified_prefix(stream, prefix)
+            offset = safe_end = stream.tell()
+            safe_digest = digest.copy()
             for line in stream:
                 # The executor starts only after the complete intent is flushed.
                 # A torn completion already has its receipt in the snapshot.
                 event = self._execution_entry(line)
                 if event is None:
                     break
-                if event.get("session_id") != snapshot.get("session_id"):
-                    continue
-                key = (event.get("channel"), event.get("id"))
+                # Sessions share this append-only journal. Only a prefix with
+                # no outstanding intent in *any* session can be skipped later.
+                key = (event["session_id"], event.get("channel"), event.get("id"))
                 if event["type"] == "tool_started":
                     pending[key] = event
                 elif event["type"] == "tool_completed":
                     pending.pop(key, None)
+                digest.update(line)
+                offset += len(line)
+                if not pending:
+                    safe_end, safe_digest = offset, digest.copy()
+        settled = {'bytes': safe_end, 'sha256': safe_digest.hexdigest()} if safe_end else None
+        if not pending:
+            return settled
         records = snapshot.setdefault("context", {}).setdefault("records", [])
         known = {}
         for record in records:
@@ -184,6 +217,8 @@ class SessionStore:
         executed = snapshot.setdefault("executed_ids", [])
         fingerprints = snapshot.setdefault("command_fingerprints", {})
         for event in pending.values():
+            if event["session_id"] != snapshot.get("session_id"):
+                continue
             identifier = event["id"]
             # A crash after snapshot replace but before journal completion already
             # has a committed receipt. Preserve that result instead of downgrading it.
@@ -208,6 +243,7 @@ class SessionStore:
             if identifier.isdecimal():
                 context = snapshot["context"]
                 context["next_stamp"] = max(context.get("next_stamp", 1), int(identifier) + 1)
+        return settled
 
     def exists(self) -> bool:
         return self.path.exists()
@@ -278,6 +314,7 @@ class SessionStore:
             raise InvalidSessionError(f"该文件不是 ThinkFlow 会话，已保留原文件：{path}")
         checkpoint_id = snapshot.pop('_thinkflow_checkpoint', '')
         previous = snapshot.pop('_thinkflow_previous_checkpoint', '')
+        superseded_bytes = 0
         changes = path.with_suffix('.changes.jsonl')
         if changes.exists():
             if not checkpoint_id:
@@ -288,15 +325,18 @@ class SessionStore:
                     entry = _journal_entry(line, changes, b'{"checkpoint":')
                     if entry is None:
                         break
-                    # An upgrade can stop after replacing the base, before
-                    # truncating its old, unlabelled v0.11.1 delta.
+                    # Only the declared predecessor can remain at the front
+                    # after a crash. A matching filename alone is not identity.
                     if (not entry.get('checkpoint') or not isinstance(entry.get('changes'), list)
                             or not _belongs_to(path, entry.get('snapshot', path.name))
-                            or ('snapshot' not in entry and entry['checkpoint'] not in (checkpoint_id, previous))):
+                            or entry['checkpoint'] not in (checkpoint_id, previous)):
                         raise InvalidSessionError(f"无法确认增量日志归属：{changes}")
                     if entry['checkpoint'] == checkpoint_id:
                         apply_changes(snapshot, entry['changes'])
-        return snapshot, checkpoint_id
+                        previous = ''
+                    else:
+                        superseded_bytes += len(line)
+        return snapshot, checkpoint_id, superseded_bytes
 
     def _append_changes(self, changes):
         entry = {'checkpoint': self._checkpoint_id, 'snapshot': self.path.name, 'changes': changes}
@@ -386,7 +426,7 @@ class SessionStore:
             source = cls._source_signature(path)
             index = cls._read_index(path)
             if index is None or index.get('version') != 2 or index['source'] != source:
-                snapshot, _ = cls._read_snapshot(path)
+                snapshot, _, _ = cls._read_snapshot(path)
                 if source != cls._source_signature(path):
                     raise StaleSessionError("会话在读取时已更新，请重新载入。")
                 digest = snapshot.get('_history_digest') or cls._snapshot_digest(snapshot)
@@ -405,28 +445,54 @@ class SessionStore:
     def load(self, *, settle_intents: bool = True) -> dict:
         source = self._revision()
         self._read_index(self.path)
-        snapshot, checkpoint = self._read_snapshot(self.path)
+        snapshot, checkpoint, superseded = self._read_snapshot(self.path)
         # A simultaneous full checkpoint may replace the base and empty the
         # log after we read just the old base. Never publish that torn view.
         if source != self._revision():
             raise StaleSessionError("会话在读取时已更新，请重新载入。")
-        if 'desktop' not in snapshot:
-            # Keep the exact on-disk base, before resolving paths and recovering intents.
-            self._saved_snapshot = deepcopy(snapshot)
-            self._saved_source = source
-            self._checkpoint_id = checkpoint
+        # Reading progress must not grant a bound, older agent permission to
+        # replace that progress. Its load_snapshot confirms adoption separately.
+        pending = self._agent is not None and self._saved_source != source
+        need_base = self._saved_snapshot is None or self._saved_source != source
+        prefix = snapshot.pop('_thinkflow_settled_journal', None)
+        if not need_base:
+            prefix = self._settled_journal
+        base = deepcopy(snapshot) if need_base and not pending else None
         outputs = snapshot.get("outputs")
         if outputs and outputs.get("root"):
             outputs["root"] = str((self.path.parent / outputs["root"]).resolve())
-        self._recover_intents(snapshot, settle_intents=settle_intents)
+        settled = self._recover_intents(snapshot, settle_intents=settle_intents, prefix=prefix)
+        # A writer can commit the receipt and close its intent while the reader
+        # scans the journal. That mix has neither the receipt nor an unknown.
+        if source != self._revision():
+            raise StaleSessionError("会话在读取执行日志时已更新，请重新载入。")
+        if pending:
+            self._pending_load = (snapshot, source)
+        else:
+            self._settled_journal = settled
+            if base is not None:
+                self._saved_snapshot, self._saved_source = base, source
+                self._checkpoint_id, self._superseded_bytes = checkpoint, superseded
+                self._checked_outputs = None
         return snapshot
+
+    def accept_snapshot(self, data: dict):
+        """Called after the bound agent has successfully installed a newer read."""
+        if self._pending_load and self._pending_load[0] is data:
+            # The next write reloads the raw base under the revision lock.
+            self._saved_source = self._pending_load[1]
+            self._pending_load = self._saved_snapshot = None
 
     def adopt(self, selected: 'SessionStore'):
         """Move the bound observer to the exact revision selected by /resume."""
         self.path = selected.path
         self._saved_snapshot = deepcopy(selected._saved_snapshot)
         self._saved_source = selected._saved_source
+        self._pending_load = None
+        self._checked_outputs = None
         self._checkpoint_id = selected._checkpoint_id
+        self._superseded_bytes = selected._superseded_bytes
+        self._settled_journal = selected._settled_journal
 
     def fork_archive(self, snapshot: dict) -> tuple['SessionStore', dict]:
         """Prepare a separate live session for a selected history checkpoint."""
@@ -438,10 +504,9 @@ class SessionStore:
             path = directory.parent / f'resumed-{session_id}' / 'session.json'
         else:
             path = directory / f'resumed-{session_id}.json'
-        branch = {**snapshot, 'session_id': session_id}
-        branch.pop('_history_digest', None)
-        branch.pop('_history_saved_at', None)
-        branch.pop('_history_source', None)
+        excluded = {'desktop', '_history_digest', '_history_saved_at', '_history_source'}
+        branch = deepcopy({key: value for key, value in snapshot.items() if key not in excluded})
+        branch['session_id'] = session_id
         return SessionStore(str(path), cwd=self.cwd), branch
 
     @contextmanager
@@ -449,13 +514,6 @@ class SessionStore:
         """Serialize the revision check, rollover and commit, including tool intents."""
         if self.path in (self.path.with_suffix('.lock'), self.path.with_suffix('.index')):
             raise InvalidSessionError(f"会话路径与锁文件或索引重名，请更换路径：{self.path}")
-        if 'desktop' in snapshot:
-            # Desktop owns its per-session paths and journal.
-            self._check_neighbors()
-            if self.path.exists() and self._revision() != self._saved_source:
-                self._saved_snapshot, self._checkpoint_id = self._read_snapshot(self.path)
-            yield
-            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # The live JSON itself is replaced atomically. Lock a stable sibling
         # instead. Closing the descriptor also releases the lock after a crash.
@@ -469,18 +527,29 @@ class SessionStore:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             self._check_neighbors()
             source = self._revision() if self.path.exists() else None
-            if self._saved_source and self._saved_source[0] == str(self.path) and self._saved_source != source:
+            if (self._saved_source and self._saved_source[0] == str(self.path)
+                    and self._saved_source != (source or (str(self.path), None))):
+                if 'desktop' in snapshot:
+                    raise StaleSessionError("会话已被其他实例更新，请重新打开此会话后继续。")
                 raise StaleSessionError("会话已被其他实例更新，请用 /resume 重新载入后继续。")
             if source:
                 if source != self._saved_source or self._saved_snapshot is None:
-                    self._saved_snapshot, self._checkpoint_id = self._read_snapshot(self.path)
+                    self._saved_snapshot, self._checkpoint_id, self._superseded_bytes = self._read_snapshot(self.path)
+                    self._settled_journal = self._saved_snapshot.pop('_thinkflow_settled_journal', None)
                     self._saved_source = source
-                if self._saved_snapshot.get('session_id') != snapshot.get('session_id'):
+                    self._checked_outputs = None
+                if ('desktop' in snapshot) != ('desktop' in self._saved_snapshot):
+                    raise InvalidSessionError("桌面会话和命令行会话不能互相覆盖，请另存为独立分支。")
+                if 'desktop' not in snapshot and self._saved_snapshot.get('session_id') != snapshot.get('session_id'):
                     # A killed run has no run_finished archive. Freeze its last
                     # committed state and unresolved intents before reusing this path.
                     previous = deepcopy(self._saved_snapshot)
-                    self._recover_intents(previous, settle_intents=False)
+                    self._settled_journal = self._recover_intents(
+                        previous, settle_intents=False, prefix=self._settled_journal)
                     self._save_history_snapshot(previous)
+            else:
+                self._superseded_bytes = 0
+                self._settled_journal = self._checked_outputs = None
             yield
 
     def save(self, snapshot: dict, *, history: bool = True, incremental: bool = False):
@@ -491,10 +560,18 @@ class SessionStore:
         snapshot = dict(snapshot)
         if "outputs" in snapshot:
             outputs = OutputStore(root=self.output_dir)
-            outputs.load(snapshot["outputs"])
-            snapshot["outputs"] = outputs.to_dict()
-            snapshot["outputs"]["root"] = Path(os.path.relpath(self.output_dir, self.path.parent)).as_posix()
+            entries = outputs.session_entries(snapshot["outputs"], self._checked_outputs)
+            snapshot["outputs"] = {"root": self.output_dir.name, "entries": entries}
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self._superseded_bytes:
+            # Finish an interrupted fold before appending or replacing the
+            # checkpoint again. Preserve any active tail written by older builds.
+            with self.changes_path.open('rb') as stream:
+                stream.seek(self._superseded_bytes)
+                tail = stream.read()
+            self._write_bytes_atomic(self.changes_path, tail)
+            self._superseded_bytes = 0
+            self._saved_source = self._revision()
         # A very long run may never reach run_finished. Fold the log at the
         # next save once it has accumulated a checkpoint's worth of deltas.
         if (incremental and not history and self.path.exists()
@@ -509,16 +586,20 @@ class SessionStore:
                     self._write_index(self.path, snapshot,
                                       f'journal:{self._checkpoint_id}:{self.changes_path.stat().st_size}')
                 self._saved_source = self._revision()
+                self._checked_outputs = self._saved_snapshot.get("outputs", {}).get("entries")
                 return
         # A full checkpoint also replaces the base for future appended changes.
         checkpoint_id = uuid.uuid4().hex
         base = {**snapshot, '_thinkflow_checkpoint': checkpoint_id}
+        if self._settled_journal:
+            base['_thinkflow_settled_journal'] = self._settled_journal
         if self._checkpoint_id and self.changes_path.exists() and self.changes_path.stat().st_size:
             base['_thinkflow_previous_checkpoint'] = self._checkpoint_id
         self._write_json_atomic(self.path, base)
         self.changes_path.write_bytes(b'')
         self._checkpoint_id = checkpoint_id
         self._saved_snapshot = snapshot_tree(snapshot)
+        self._checked_outputs = self._saved_snapshot.get("outputs", {}).get("entries")
         self._saved_source = self._revision()
         digest = self._snapshot_digest(snapshot)
         self._write_index(self.path, snapshot, digest)
@@ -532,21 +613,24 @@ class SessionStore:
         normalized.pop("_history_saved_at", None)
         normalized.pop("_history_source", None)
         normalized.pop('_thinkflow_checkpoint', None)
+        normalized.pop('_thinkflow_settled_journal', None)
         payload = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        import hashlib
-
         return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _write_json_atomic(path: Path, snapshot: dict):
+        content = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        SessionStore._write_bytes_atomic(path, content)
+
+    @staticmethod
+    def _write_bytes_atomic(path: Path, content: bytes):
         path.parent.mkdir(parents=True, exist_ok=True)
         temp_name = None
         try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+            with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent,
                                              prefix=path.name + ".", suffix=".tmp", delete=False) as f:
                 temp_name = f.name
-                # One compact encoding avoids per-field writes for large ledgers.
-                f.write(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")))
+                f.write(content)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temp_name, path)

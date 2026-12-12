@@ -83,7 +83,7 @@ class Meter:
             temporary.write_text(json.dumps(data, indent=2), encoding='utf-8')
             temporary.replace(self.destination)
 
-    def start(self):
+    def start(self, *, port=0):
         meter = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -133,6 +133,7 @@ class Meter:
                     request = {'index': index, 'started_seconds': round(time.monotonic() - meter.started, 4),
                                'requested_model': str(body.get('model', '')), 'model': meter.model,
                                'message_count': len(body['messages']), 'tool_count': len(body.get('tools', [])),
+                               'user_messages': sum(m.get('role') == 'user' for m in body['messages']),
                                'request_bytes': size, 'stream': bool(body.get('stream')), 'finished': False,
                                'incoming_output_limits': {k:body[k] for k in ('max_tokens','max_completion_tokens','max_output_tokens') if k in body},
                                'messages_sha256': hashlib.sha256(json.dumps(body['messages'], sort_keys=True).encode()).hexdigest(),
@@ -238,7 +239,7 @@ class Meter:
                     if choice.get('finish_reason'):
                         request['finish_reason'] = choice['finish_reason']
 
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         return f'http://127.0.0.1:{self.server.server_port}/v1'

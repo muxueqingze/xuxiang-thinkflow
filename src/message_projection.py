@@ -6,7 +6,21 @@ import json
 
 ANTHROPIC_THINKING_SOURCE = '_thinkflow_anthropic_thinking_source'
 ANTHROPIC_THINKING_BLOCKS = ('thinking', 'redacted_thinking')
-_LOCAL_KEYS = ('_thinkflow_reads', '_thinkflow_writes', ANTHROPIC_THINKING_SOURCE)
+OPENAI_REASONING_SOURCE = '_thinkflow_openai_reasoning_source'
+_LOCAL_KEYS = ('_thinkflow_reads', '_thinkflow_writes', ANTHROPIC_THINKING_SOURCE, OPENAI_REASONING_SOURCE)
+
+
+def project_reasoning(messages: list[dict], current_source: str | None) -> list[dict]:
+    """Filter before deduplication so hidden reasoning can never stand in for a tool result."""
+    projected = []
+    for message in messages:
+        if 'reasoning_content' in message or OPENAI_REASONING_SOURCE in message:
+            message = message.copy()
+            origin = message.pop(OPENAI_REASONING_SOURCE, None)
+            if not current_source or origin != current_source:
+                message.pop('reasoning_content', None)
+        projected.append(message)
+    return projected
 
 
 def strip_feedback_spans(item: dict) -> dict:
@@ -36,6 +50,11 @@ def project_messages(messages: list[dict], target_format: str, *, anthropic_sour
                         delivered_reads.add(native_id)
         message = strip_feedback_spans(original)
         content = message.get('content')
+        # Preserve source positions through per-message budgeting. Only the
+        # final wire view can drop an empty reasoning-only or file-action turn.
+        if (message.get('role') == 'assistant' and not content and not message.get('tool_calls')
+                and not (target_format == 'openai' and message.get('reasoning_content'))):
+            continue
         if isinstance(content, list):
             content = [strip_feedback_spans(block) for block in content]
             message = {**message, 'content': content}

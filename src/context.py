@@ -15,6 +15,7 @@ from typing import Optional
 
 from .parser import Command
 from .recall import recall_index
+from .receipt_index import ReceiptIndex, ReceiptLink
 from .executor import ExecutionResult
 
 
@@ -85,7 +86,8 @@ class CommandRecord:
             attrs.append(f'evidence_ref="{self.evidence_ref}"')
 
         if self.path:
-            attrs.append(f'path="{self.path}"')
+            field_name = "cwd" if self.tool in ("bash", "python") else "path"
+            attrs.append(f'{field_name}="{self.path}"')
         if self.match == "file":
             attrs.append('match="file"')
         if self.dest:
@@ -176,7 +178,7 @@ class CommandRecord:
         if self.truncated and self.tool in ("read", "grep", "glob", "list_files"):
             lines.append("[THINKFLOW TRUNCATED] 只保存了本次返回的片段。其余内容须继续读取或缩小查询范围。")
         elif self.truncated or self.payload_clipped:
-            lines.append('[THINKFLOW TRUNCATED] 此处为部分正文；已有原文引用可用 recall 回取。')
+            lines.append('[THINKFLOW TRUNCATED] 此处为部分正文。')
         for name, ref in self.output_refs.items():
             if self.truncated or self.payload_clipped or self.output_sizes[name] > 8000:
                 lines.append(f'  original {name}: {ref} ({self.output_sizes[name]} characters; use recall)')
@@ -219,6 +221,7 @@ class ContextManager:
         self.next_receipt_ref: int = 1
         self.archived_records = 0
         self.archived_ids: dict[str, int] = {}
+        self.receipt_index = ReceiptIndex()
         self.legacy_stamp = 0
         self._last_failure: Optional[CommandRecord] = None
         self._last_need_result: Optional[CommandRecord] = None
@@ -244,7 +247,7 @@ class ContextManager:
             if process_output and result.content:
                 parts.append(('result_content', result.content))
             for name, text in parts:
-                if text and name not in refs:
+                if text and name not in refs and not result.archive_error:
                     refs[name] = self.outputs.put_text(text)
             result.output_refs = {}
             for name, raw_ref in refs.items():
@@ -252,13 +255,14 @@ class ContextManager:
                 self.output_index[ref] = raw_ref
                 result.output_refs[name] = ref
                 result.output_sizes[name] = self.outputs.entries[raw_ref]["chars"]
-            self.has_archived_output |= result.truncated or any(size > 8000 for size in result.output_sizes.values())
+            self.has_archived_output |= bool(refs) and (result.truncated or any(
+                size > 8000 for size in result.output_sizes.values()))
         rec = CommandRecord(
             id=command.id,
             tool=command.tool,
             evidence_ref=evidence_ref,
             request_ref=self.current_request,
-            path=result.path if command.tool == "check" and result.path else command.path,
+            path=result.path if command.tool == "check" and result.path else command.cwd or command.path,
             dest=command.dest,
             cmd=command.cmd,
             content=(_edit_payload(command.edits) if command.tool == "edit" else command.content),
@@ -317,7 +321,7 @@ class ContextManager:
 
     def recall(self, ref: str, offset=0, limit=8000, query=None) -> str:
         if re.fullmatch(r'request:[1-9][0-9]*:receipts', ref):
-            records = self.receipts_for_request(ref.removesuffix(':receipts'))
+            records = self.receipt_history(ref.removesuffix(':receipts'))
 
             def lines():
                 for record in records:
@@ -325,10 +329,11 @@ class ContextManager:
                         continue  # Paging this index must not grow the index itself.
                     paths = [p for p in (record.path, record.dest) if p]
                     fields = [record.evidence_ref, record.tool, record.status, *paths, *record.output_refs.values()]
-                    if query and not any(query in field for field in fields):
+                    if query and not any(query in field for field in (*fields, record.id)):
                         continue
                     targets = " → ".join(json.dumps(p, ensure_ascii=False) for p in paths)
-                    yield " ".join([*fields[:3], targets, *record.output_refs.values()]).rstrip()
+                    identifier = json.dumps("#" + record.id, ensure_ascii=False)
+                    yield " ".join([*fields[:3], identifier, targets, *record.output_refs.values()]).rstrip()
 
             return "[Retained, attributed receipts only]\n" + recall_index(ref, lines(), offset, limit, query)
         if ref not in self.output_index:
@@ -341,15 +346,39 @@ class ContextManager:
             raise ValueError("请输入 request:编号。")
         return [record for record in self.records if record.request_ref == reference]
 
+    def _historical_record(self, link: ReceiptLink) -> CommandRecord:
+        """Display-only summary. Never add this to the execution or evidence ledger."""
+        receipt = f"receipt:{link.number}"
+        request = f"request:{link.request}"
+        refs = {name: f"{receipt}:{name}" for name in link.channels}
+        sizes = {key: self.outputs.entries[self.output_index[alias]]["chars"] for key, alias in refs.items()}
+        return CommandRecord(id=link.identifier, tool=link.tool, status=link.status,
+                             evidence_ref=receipt, request_ref=request, path=link.path or None,
+                             dest=link.dest or None, ref=request + ":receipts" if link.own_index else None,
+                             truncated=link.truncated, output_refs=refs, output_sizes=sizes,
+                             injected=1, payload_clipped=True, output_summary="历史操作摘要")
+
+    def receipt_history(self, reference: str, *, offset=0):
+        """Capture both sides of the window before a desktop lookup yields to disk I/O."""
+        recent = self.receipts_for_request(reference)
+        rows = self.receipt_index.for_request(int(reference[8:]), self.outputs, recent, offset)
+        return (self._historical_record(row) if isinstance(row, ReceiptLink) else row for row in rows)
+
     def resolve_receipt(self, reference: str) -> CommandRecord:
         """User-facing lookup. A command id can have several distinct outcomes."""
         if re.fullmatch(r"receipt:[1-9][0-9]*", reference):
             for record in self.records:
                 if record.evidence_ref == reference:
                     return record
+            if link := self.receipt_index.find(int(reference[8:]), self.outputs):
+                return self._historical_record(link)
         else:
             command_id = reference.removeprefix("#")
             matches = [r for r in self.records if r.id == command_id]
+            if self.archived_id(command_id, native=True):
+                matches.extend(self._historical_record(link)
+                               for link in self.receipt_index.by_id(command_id, self.outputs))
+                matches.sort(key=lambda record: int(record.evidence_ref[8:]))
             if len(matches) == 1:
                 return matches[0]
             if matches:
@@ -534,6 +563,7 @@ class ContextManager:
         self.next_receipt_ref = 1
         self.archived_records = 0
         self.archived_ids.clear()
+        self.receipt_index = ReceiptIndex()
         self.legacy_stamp = 0
         self._last_failure = None
         self._last_need_result = None
@@ -547,15 +577,19 @@ class ContextManager:
         """
         cutoff = max(0, len(self.records) - keep_records)
         if cutoff:
-            retained = []
+            retained, retired = [], []
             for record in self.records[:cutoff]:
                 if not record.injected or record.id in protected_ids:
                     retained.append(record)
-                    continue
+                else:
+                    retired.append(record)
+            if retired and self.outputs is not None:
+                self.receipt_index = self.receipt_index.extend(retired, self.outputs, self.redact_output)
+            for record in retired:
                 key, mask = self._archive_slot(record.id)
                 self.archived_ids[key] = self.archived_ids.get(key, 0) | mask
-            if len(retained) != cutoff:
-                self.archived_records += cutoff - len(retained)
+            if retired:
+                self.archived_records += len(retired)
                 self.records = retained + self.records[cutoff:]
                 self._index_receipts()
         for record in reversed(self.records):
@@ -568,16 +602,26 @@ class ContextManager:
                     continue
                 limit = min(8000, payload_budget)
                 if len(value) > limit:
-                    if self.outputs is not None and record.tool != "recall" and name not in record.output_refs:
+                    # After an archive failure the process preview may be the
+                    # last bytes alone. It can never become the original later.
+                    preview_only = (record.truncated and name in ("stdout", "stderr")
+                                    and (record.result_content is not None or record.tool in ("bash", "python")))
+                    if (self.outputs is not None and record.tool != "recall" and not preview_only
+                            and name not in record.output_refs):
                         ref = f"{record.evidence_ref}:{name}"
                         original = self.redact_output(value)
                         self.output_index[ref] = self.outputs.put_text(original)
                         record.output_refs[name] = ref
                         record.output_sizes[name] = len(original)
-                    self.has_archived_output = True
+                    self.has_archived_output |= name in record.output_refs
                     record.payload_clipped = True
-                    setattr(record, name, (CommandRecord._clip_text(value, limit) if limit > 120
-                                          else "[THINKFLOW ARCHIVED PAYLOAD — inspect the current file or original output]"))
+                    if limit > 120:
+                        value = CommandRecord._clip_text(value, limit)
+                    elif name in record.output_refs:
+                        value = "[THINKFLOW ARCHIVED PAYLOAD — inspect the current file or original output]"
+                    else:
+                        value = "[THINKFLOW CLIPPED — no original stored]"
+                    setattr(record, name, value)
                 payload_budget = max(0, payload_budget - min(len(value), limit))
 
     def to_dict(self) -> dict:
@@ -590,6 +634,8 @@ class ContextManager:
             "next_receipt_ref": self.next_receipt_ref,
             "archived_records": self.archived_records,
             "archived_ids": self.archived_ids.copy(),
+            **({"receipt_index": self.receipt_index.to_dict()}
+               if self.receipt_index.pages or self.receipt_index.tail else {}),
             **({"legacy_stamp": self.legacy_stamp} if self.legacy_stamp else {}),
             "last_failure_id": self._last_failure.id if self._last_failure else None,
             "last_need_result_id": self._last_need_result.id if self._last_need_result else None,
@@ -604,6 +650,8 @@ class ContextManager:
         ctx.has_archived_output = bool(data.get("has_archived_output", False))
         ctx.archived_records = int(data.get("archived_records", 0))
         ctx.archived_ids = dict(data.get("archived_ids", {}))
+        if "receipt_index" in data:
+            ctx.receipt_index = ReceiptIndex.from_dict(data["receipt_index"])
         # Older checkpoints have only the protocol's next text stamp. They
         # contain no information about discarded opaque provider IDs.
         ctx.legacy_stamp = (ctx.next_stamp if ctx.archived_records and "archived_ids" not in data
@@ -615,6 +663,7 @@ class ContextManager:
         counter = data.get("next_receipt_ref", 1)
         if type(counter) is not int or counter < 1:
             raise ValueError("Invalid receipt reference counter in context snapshot")
+        counter = max(counter, ctx.receipt_index.last_number + 1)
         ctx._index_receipts()
         used_refs = set()
         for record in ctx.records:
@@ -656,6 +705,8 @@ def _command_hash(command: Command) -> str:
         command.old_text or "",
         command.new_text or "",
     ]
+    if command.cwd is not None:
+        parts.extend(["cwd", command.cwd])
     if command.tool == 'recall':
         parts.extend([command.ref or '', str(command.offset if command.offset is not None else 0),
                       str(command.limit if command.limit is not None else 8000)])

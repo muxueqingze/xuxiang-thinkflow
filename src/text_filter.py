@@ -246,10 +246,17 @@ class MarkdownFenceCommandGate(_MarkdownCommandStream):
         super().__init__(allow_legacy_tags, visible=False, plugin_tools=plugin_tools, dsml_examples=dsml_examples)
 
 
+def visible_response(text: str, *, allow_legacy_tags: bool, plugin_tools: tuple[str, ...] = (),
+                     dsml_examples=False) -> str:
+    """Return the same characters as the stream, including code indentation."""
+    stream_filter = SafeTextStreamFilter(allow_legacy_tags, plugin_tools=plugin_tools, dsml_examples=dsml_examples)
+    return stream_filter.feed(text) + stream_filter.flush()
+
+
 def strip_command_blocks(text: str, *, allow_legacy_tags: bool, plugin_tools: tuple[str, ...] = (),
                          dsml_examples=False) -> str:
-    stream_filter = SafeTextStreamFilter(allow_legacy_tags, plugin_tools=plugin_tools, dsml_examples=dsml_examples)
-    visible = stream_filter.feed(text) + stream_filter.flush()
+    visible = visible_response(text, allow_legacy_tags=allow_legacy_tags, plugin_tools=plugin_tools,
+                               dsml_examples=dsml_examples)
     head = visible.lstrip()
     if code_indented(visible[:len(visible) - len(head)]) and calls_opening(head):
         return visible

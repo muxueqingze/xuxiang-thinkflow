@@ -212,6 +212,7 @@
                     ><button id="archive-current">归档会话</button>
                     <hr />
                     <button class="quiet-button" id="fork">创建分支</button
+                    ><button class="quiet-button" id="fork-cli" title="创建独立分支，复制到同一工作区的 ThinkFlow 命令行中继续">在命令行接续</button
                     ><button class="quiet-button" id="compact">压缩上下文</button
                     ><button class="quiet-button" id="export">导出会话</button>
                     <hr />
@@ -229,6 +230,9 @@
             <div class="error-banner" hidden="" id="error-banner" role="alert">
               <span id="error-text"></span
               ><button aria-label="关闭错误提示" id="dismiss-error">×</button>
+            </div>
+            <div class="toast-anchor">
+              <div class="toast" hidden="" id="toast" role="status"></div>
             </div>
             <div class="messages-scroll" id="messages-scroll">
               <section class="welcome" id="welcome">
@@ -1187,7 +1191,6 @@
         </div>
       </form>
     </dialog>
-    <div class="toast" hidden="" id="toast" role="status"></div>
     <div
       aria-labelledby="policy-popover-title"
       class="composer-popover"

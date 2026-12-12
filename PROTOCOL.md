@@ -1,7 +1,7 @@
 # ThinkFlow — 命令格式协议
 
-> 版本：1.16
-> 日期：2026-12-12
+> 版本 1.17
+> 日期 2026-12-13
 
 ---
 
@@ -81,6 +81,7 @@
 | `path` | read/write/append/mkdir/touch/copy/edit 必需 | — | 文件/目录路径。 |
 | `dest` | copy 必需 | — | 复制目标路径。 |
 | `cmd` | bash 必需 | — | Shell 命令。 |
+| `cwd` | bash、python 可选 | 当前工作区 | 仅指定本次命令的工作目录。相对路径从工作区根目录解析。 |
 | `ref` | recall 必需，python 可选 | — | recall 可读取用户原文、冻结输入及工具回执；python 接受完整用户原文 `request:N` 或冻结输入 `request:N:input`。 |
 | `offset` | read/recall 可选 | read省略；recall为`0` | read为从1开始的行号；recall为非负字符偏移。 |
 | `limit` | read/recall 可选 | read省略；recall为`8000` | read为正整数行数；recall为字符数，范围1至200000。 |
@@ -176,9 +177,10 @@ ThinkFlow 不把所有工具都旁路化。工具按执行语义分流：
 执行 Shell 命令。
 
 ```xml
-<tf-bash id="N" cmd="命令" [need_result="true"] />
+<tf-bash id="9" cwd="packages/web" cmd="npm test" />
 ```
 
+- `cwd` 必须指向已有且允许访问的目录。相同命令改用另一个目录需要新编号。审批、回执和重放核对都保留目录信息。
 - 无论是否带 `need_result`，均先等待之前的 FIFO 写入完成，再执行并返回 stdout/stderr/exit_code。
 - 普通调用在本批生成结束后统一返回结果；同批参数必须已知，不能依赖尚未返回的信息。
 - 显式`need_result=true`立即形成反馈边界，同一流块中其后的命令记skipped；模型拿到结果后用新id重新决定。
@@ -224,7 +226,7 @@ ThinkFlow 不把所有工具都旁路化。工具按执行语义分流：
 ### 4.8 python
 
 ```xml
-<tf-python id="N">
+<tf-python id="10" cwd="packages/worker">
 from pathlib import Path
 assert Path("main.py").exists()
 print("checked")
@@ -236,7 +238,7 @@ print("checked")
 Python 处理用户给定的大表或历史样本时，可把原文直接作为标准输入。例子会统计第一条用户请求的行数；只有脚本输出进入工具反馈。字符换行按原样传入，`sys.stdin.buffer` 可读取 UTF-8 字节。引用范围是当前会话，也适用于快照恢复。
 
 ```xml
-<tf-python id="10" ref="request:1">import sys
+<tf-python id="11" ref="request:1">import sys
 print(len(sys.stdin.read().splitlines()))</tf-python>
 ```
 
@@ -254,7 +256,9 @@ print(len(sys.stdin.read().splitlines()))</tf-python>
 
 ### 4.10 原生 tool_use
 
-传统tool_call通道由`ToolRegistry`动态注册。显式启用后，首批开放read/write/edit/bash/python/read_skill/load_tools；其余从同一registry按需load_tools，显式native_tools名单优先。完整工具能力包括：
+传统 tool_call 通道由 `ToolRegistry` 动态注册。启用后默认从 read、write、edit、bash、python、read_skill、load_tools、recall 中选取当前可用工具。其他工具可按需 load_tools。显式 `native_tools` 名单优先，禁用项和暂不可用项从中排除。bash 和 python 使用同名 `cwd` 参数。
+
+原生调用按序号拼接参数，在批次完整后核对名称和编号。分片更换身份、同批编号重复、块未闭合或终止原因不允许执行时，未确认的原生批次不执行。已结算的文本操作仍按原回执处理。模型端工具列表变化时以发出该请求时声明的工具和执行时的可用性为准。
 
 - 文件/命令：`read`、`list_files`、`glob`、`grep`、`bash`、`python`、`write`、`append`、`edit`、`mkdir`、`touch`、`copy`
 - 原始要求：`recall`，默认原生工具之一
@@ -385,7 +389,9 @@ EDIT_PAIR_RE = r'</new>\s*<old>'
 
 ## 七、注入格式
 
-记得关键词但不知道轮次时使用 `<tf-recall id="21" ref="requests" query="主办署名" />`。按字面量检索当前会话较早的用户原话，每条请求最多一段，最新在前。索引结果中的 offset 是该段对应的原文起点，可再读取 `request:N`。检索不展开冻结附件。用 `request:N:receipts` 查该次交办仍保留且有归属的工具操作，支持按原始路径检索。索引翻页按筛选后文本的字符计，保持 query 不变。原文回取仍按原有语义工作。查询本身不赋予编辑权限。
+记得关键词但不知道轮次时使用 `<tf-recall id="21" ref="requests" query="主办署名" />`。按字面量检索当前会话较早的用户原话，每条请求最多一段，最新在前。索引结果中的 offset 是该段对应的原文起点，可再读取 `request:N`。检索不展开冻结附件。
+
+用 `request:N:receipts` 按顺序查当时的操作、编号和输出引用，包括已建立索引的历史回执。可用 query 筛选路径、工具、状态、编号或输出引用。索引翻页按筛选后文本的字符计，保持 query 不变。要在某份已保存的日志中找原文，用它返回的引用直接搜索，例如 `<tf-recall id="22" ref="receipt:81:stderr" query="构建失败" />`。查询不会赋予编辑权限或重放操作。缺少来源的旧记录保持未关联。
 
 `[PREVIOUS TASK]` 表示上次运行的中断或停点，含请求引用、最近保留的成功写入和结果未知的引用。是否接续以新要求为准，不能凭旧回执认定当前磁盘仍满足要求。已完成的步骤更改验收标准时需要补充证据，保存计划本身不能证明步骤完成。
 
@@ -422,7 +428,7 @@ EDIT_PAIR_RE = r'</new>\s*<old>'
 
 压缩消息以`[THINKFLOW COMPACTED CONTEXT]`开头，包含累计压缩数量、角色、tool_call id、内容片段与可回取的request范围。原文、引用和摘要状态随snapshot恢复与fork保存；旧快照不从provider消息猜造原始要求。压缩边界保持OpenAI和Anthropic工具调用与结果配对。
 
-摘要遗漏的用户要求和工具原文可用recall按范围或关键词回取。已反馈账本最多保留4096条、正文/输出预算约200万字符；裁剪只改变账本视图，原始工具完整性与原文引用保留，未反馈结果不丢弃。桌面展示最近120条消息和500条回执，单条长消息显示末尾32000字符；导出含本地原文索引。实现与质量证据见[长程上下文记录](docs/long-context-20261110.md)和[输出留存](docs/output-recall-20261111.md)。
+摘要遗漏的用户要求和工具原文可用 recall 按范围或关键词回取。账本保留最近 4,096 条，另保留待反馈操作和计划引用的证据。正文与输出的预览预算约 200 万字符。移出窗口的已归属回执每 128 条保存一页摘要，沿用会话输出目录。未满一页的摘要随快照保存。索引只在查历史时读取，普通模型请求不携带这些页。旧版本已经移除的关联无法重建。桌面展示最近 120 条消息和 500 条回执，单条长消息显示末尾 32,000 字符。导出含本地原文索引。实现见[长程上下文记录](docs/long-context-20261110.md)和[输出留存](docs/output-recall-20261111.md)。
 
 ---
 
@@ -430,6 +436,7 @@ EDIT_PAIR_RE = r'</new>\s*<old>'
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.17 | 2026-12-13 | 单命令工作目录、历史回执按交办检索、原生批次与终止条件核对。 |
 | 1.16 | 2026-12-12 | 思考和正文共用回执，统一处理冲突，支持按已送达的唯一命中行精确编辑。撤回 1.15 的两个实验开关。 |
 | 1.15 | 2026-12-12 | 同一响应内的文件条件、read 唯一匹配、可选正文执行与冲突重读。 |
 | 1.14 | 2026-11-19 | Python 标准输入可绑定会话原文。恢复同工作区已确认的文件版本及已读范围，修改前继续按磁盘版本核对。 |

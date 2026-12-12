@@ -99,7 +99,9 @@ function applyState(next, { navigation = false } = {}) {
 function updateControls() {
   const active = running();
   for (const id of ['new-session', 'workspace', 'setup-workspace', 'settings-top', 'settings-side', 'setup-model']) $(id).disabled = busy || active || !connected;
-  for (const id of ['fork', 'compact', 'export']) $(id).disabled = busy || active || !connected || !state.session_id || (id === 'fork' && state.recovery_required);
+  for (const id of ['fork', 'fork-cli', 'compact', 'export']) {
+    $(id).disabled = busy || active || !connected || !state.session_id || (id.startsWith('fork') && state.recovery_required);
+  }
   $('send').disabled = busy || sending || !canRun() || !$('prompt').value.trim() || queue.filter(item => item.status !== 'running').length >= 20 || Boolean(pendingInput);
   $('send').hidden = active && !$('prompt').value.trim();
   const delivery = $('input-delivery');
@@ -406,6 +408,16 @@ $('settings-form').addEventListener('submit', async event => {
 });
 $('new-session').addEventListener('click', () => perform(() => api.request('new_session'), { navigation: true }));
 $('fork').addEventListener('click', () => perform(() => api.request('fork_session'), { notify: '已从当前会话创建分支', navigation: true }));
+$('fork-cli').addEventListener('click', () => perform(async () => {
+  $('more-menu').open = false;
+  const { command } = await api.request('fork_cli_session', { session_id: state.session_id });
+  try {
+    await api.copyText(command);
+    toast('已创建独立分支，请在同一工作区的 ThinkFlow 命令行粘贴 /resume 指令');
+  } catch {
+    showError('分支已创建，复制失败。请在 ThinkFlow 命令行输入 ' + command);
+  }
+}));
 $('compact').addEventListener('click', () => perform(() => api.request('compact'), { notify: '上下文压缩已处理' }));
 $('export').addEventListener('click', async () => { const result = await perform(() => api.exportDialog()); if (result?.saved) toast('会话已导出'); });
 function toggleLedger(force) {
@@ -498,7 +510,7 @@ function openCommand() {
 }
 function renderCommand() {
   const query = $('command-search').value.trim().toLowerCase(), list = $('command-results'); list.replaceChildren();
-  const actions = [['新建会话','new-session'],['设置','settings-top'],['选择工作区','workspace'],['最近工作区','recent-workspaces'],['查看文件','open-files'],['查看变更','open-changes'],['终端','toggle-terminal'],['查看执行账本','execution-summary'],['快捷键','show-shortcuts'],['创建分支','fork'],['压缩上下文','compact'],['导出会话','export']];
+  const actions = [['新建会话','new-session'],['设置','settings-top'],['选择工作区','workspace'],['最近工作区','recent-workspaces'],['查看文件','open-files'],['查看变更','open-changes'],['终端','toggle-terminal'],['查看执行账本','execution-summary'],['快捷键','show-shortcuts'],['创建分支','fork'],['在命令行接续','fork-cli'],['压缩上下文','compact'],['导出会话','export']];
   for (const [title,id] of actions.filter(([title]) => !query || title.includes(query))) {
     const button = element('button','command-result',title); button.disabled = $(id).disabled;
     button.addEventListener('click', () => { $('command-dialog').close(); $(id).click(); }); list.append(button);

@@ -111,7 +111,8 @@ def recall_text(
     if match < 0:
         return f"[No match for query={quoted} in {ref}; characters {offset}:{total} of {total}]"
 
-    start = max(0, match - min(200, limit // 4))
+    # Context before a hit must not displace the literal itself.
+    start = max(0, match - min(200, limit // 4, max(0, limit - len(query))))
     source.seek(0)
     _skip(source, start)
     prefix = source.read(match - start)
@@ -121,7 +122,7 @@ def recall_text(
     text = prefix + source.read(limit - len(prefix))
     line_end = len(text)
     for newline in ("\r", "\n"):
-        position = text.find(newline, len(prefix))
+        position = text.find(newline, len(prefix) + len(query))
         if position >= 0:
             line_end = min(line_end, position)
     text = text[:line_end]

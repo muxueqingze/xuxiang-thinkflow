@@ -1,10 +1,11 @@
 
 'use strict';
-let pendingInput = null, pendingReceiptStatus = '', legacyInputs = [], editingInput = null, attachments = [], receiptQueryBusy = false;
+let pendingInput = null, legacyInputs = [], editingInput = null, attachments = [];
+let receiptState = {}, receiptQuery = null;
 const inputStatusNames = { received: '已接收', queued: '待执行', running: '正在执行', awaiting_input: '等待您回复', completed: '已完成', failed: '执行失败', cancelled: '已取消', interrupted: '中断待核对' };
 function loadInputContext() {
   pendingInput = readLocal('v08-pending:' + draftKey, null);
-  pendingReceiptStatus = pendingInput ? '未确认接收结果，正在查询后端回执…' : '';
+  receiptState = {message: pendingInput ? '正在查询原提交的回执…' : ''};
   const savedAttachments = readLocal('v08-attachments:' + draftKey, []);
   attachments = Array.isArray(savedAttachments) ? savedAttachments.filter(item => typeof item?.path === 'string' && typeof item.revision === 'string') : [];
   const oldQueue = readLocal('queue:' + draftKey, []), oldOutbox = readLocal('outbox:' + draftKey, null);
@@ -14,6 +15,21 @@ function loadInputContext() {
   if (pendingInput) setTimeout(() => queryInputReceipt(), 0);
 }
 function saveAttachments() { return writeLocal('v08-attachments:' + draftKey, attachments); }
+function canTakeDraft() {
+  if (!$('prompt').value && !attachments.length) return true;
+  showError('输入框已有草稿或附件，请先保存或清空后再取回。');
+  return false;
+}
+function replaceInputDraft(prompt, files) {
+  const previousText = $('prompt').value, previousFiles = attachments;
+  $('prompt').value = prompt;
+  attachments = files;
+  if (saveDraft() && saveAttachments()) return true;
+  $('prompt').value = previousText;
+  attachments = previousFiles;
+  saveDraft();
+  return false;
+}
 function renderAttachments() {
   const list = $('attachment-chips'); list.replaceChildren(); list.hidden = !attachments.length;
   for (const item of attachments) {
@@ -34,54 +50,65 @@ function attachWorkspaceFile(file) {
   renderAttachments(); $('prompt').focus();
 }
 function renderInputReceipt() {
+  const checking = pendingInput && pendingInput === receiptQuery;
   $('input-receipt-panel').hidden = !pendingInput || sending;
-  $('input-receipt-status').textContent = pendingReceiptStatus;
-  $('query-input-receipt').disabled = receiptQueryBusy || !connected;
-  $('retry-input').hidden = !pendingInput || pendingReceiptStatus !== '后端未查到接收记录，内容已保留。可重试同一提交，或继续核对。';
-  $('retry-input').disabled = sending || !canRun();
+  $('input-receipt-status').textContent = [receiptState.error, receiptState.message].filter(Boolean).join(' ');
+  $('query-input-receipt').disabled = checking || !connected;
+  $('retry-input').hidden = !pendingInput || !receiptState.missing;
+  $('retry-input').disabled = sending || checking || !canRun();
   $('restore-unreceived-input').hidden = $('retry-input').hidden;
-  $('restore-unreceived-input').disabled = sending || receiptQueryBusy;
+  $('restore-unreceived-input').disabled = sending || checking;
 }
 async function acceptInputReceipt(receipt, key, commandId) {
   if (!receipt || key !== draftKey || pendingInput?.command_id !== commandId) return false;
   if (!writeLocal('v08-pending:' + key, null)) {
-    pendingReceiptStatus = `后端已确认：${inputStatusNames[receipt.status] || receipt.status}。本机待确认标记保存失败，请再次查询。`;
+    receiptState = {message:`后端已确认${inputStatusNames[receipt.status] || receipt.status}。本机待确认标记保存失败，请再次查询。`};
     renderInputReceipt(); return true;
   }
-  pendingInput = null; pendingReceiptStatus = ''; renderInputReceipt(); updateControls();
+  pendingInput = null; receiptState = {}; renderInputReceipt(); updateControls();
   scheduleRefresh(); return true;
 }
 async function queryInputReceipt() {
-  if (!pendingInput || receiptQueryBusy || !connected) return;
-  const candidate = pendingInput, key = draftKey; receiptQueryBusy = true; renderInputReceipt();
+  if (!pendingInput || pendingInput === receiptQuery || !connected) return;
+  const candidate = pendingInput, key = draftKey; receiptQuery = candidate; renderInputReceipt();
   try {
     const result = await api.request('get_input_receipt', { command_id: candidate.command_id, session_id: candidate.session_id });
-    if (key !== draftKey || pendingInput?.command_id !== candidate.command_id) return;
-    if (!(await acceptInputReceipt(result?.receipt, key, candidate.command_id))) pendingReceiptStatus = '后端未查到接收记录，内容已保留。可重试同一提交，或继续核对。';
+    if (pendingInput !== candidate) return;
+    if (result?.receipt === null) {
+      receiptState = {error:receiptState.error, missing:true, message:'未查到接收记录。内容已保留，可重试原提交或返回草稿。'};
+    } else if (!(await acceptInputReceipt(result?.receipt, key, candidate.command_id))) {
+      receiptState = {message:'回执不完整，内容已保留。请再次查询。'};
+    }
   } catch (error) {
-    if (key === draftKey) pendingReceiptStatus = `暂时无法查询回执：${error.message}。内容已保留，恢复连接后再查询。`;
-  } finally { receiptQueryBusy = false; renderInputReceipt(); updateControls(); }
+    if (pendingInput === candidate) receiptState = {message:`暂时无法查询回执。内容已保留，恢复连接后再查询。 ${error.message}`};
+  } finally {
+    if (receiptQuery === candidate) receiptQuery = null;
+    renderInputReceipt(); updateControls();
+  }
 }
 async function submitPrompt(prompt, { delivery, retry = false } = {}) {
-  if (sending || !canRun()) return;
+  if (sending || !canRun() || (retry && (!receiptState.missing || receiptQuery === pendingInput))) return;
   const key = draftKey;
   const candidate = retry ? pendingInput : { command_id: crypto.randomUUID(), prompt, session_id: state.session_id, attachments: attachments.map(item => ({ ...item })), delivery };
   if (!candidate) return;
   if (!retry) {
     if (!writeLocal('v08-pending:' + key, candidate)) return;
+    if (!replaceInputDraft('', [])) {
+      writeLocal('v08-pending:' + key, null);
+      return;
+    }
     pendingInput = candidate;
-    $('prompt').value = '';
-    if (!saveDraft()) { $('prompt').value = prompt; pendingInput = null; writeLocal('v08-pending:' + key, null); resizePrompt(); updateControls(); return; }
-    attachments = []; saveAttachments(); renderAttachments(); resizePrompt();
+    renderAttachments(); resizePrompt();
     $('input-delivery').value = 'steer';
   }
-  sending = true; pendingReceiptStatus = '正在提交，等待后端确认接收…'; renderInputReceipt(); updateControls();
+  sending = true; receiptState = {message:'正在提交，等待后端确认接收…'}; renderInputReceipt(); updateControls();
   try {
     const result = await api.request('submit_input', candidate);
     if (result?.state) applyState(result.state);
-    if (!(await acceptInputReceipt(result?.receipt, key, candidate.command_id)) && key === draftKey) pendingReceiptStatus = '没有收到完整回执；内容已保留，正在精确查询。';
+    if (!(await acceptInputReceipt(result?.receipt, key, candidate.command_id)) && key === draftKey)
+      receiptState = {message:'没有收到完整回执，正在查询原提交。'};
   } catch (error) {
-    if (key === draftKey) pendingReceiptStatus = `发送回执未确认：${error.message}。正在查询原提交，不会另建任务。`;
+    if (key === draftKey) receiptState = {error:error.message, message:'正在查询原提交。'};
   } finally {
     sending = false; renderInputReceipt(); updateControls();
     if (key === draftKey && pendingInput?.command_id === candidate.command_id) await queryInputReceipt();
@@ -116,14 +143,14 @@ function initializeInputController() {
   $('query-input-receipt').addEventListener('click', queryInputReceipt);
   $('retry-input').addEventListener('click', () => submitPrompt(pendingInput?.prompt, { retry: true }));
   $('restore-unreceived-input').addEventListener('click', () => {
-    if (!pendingInput || sending || receiptQueryBusy || $('restore-unreceived-input').hidden) return;
-    if ($('prompt').value.trim()) { showError('输入框已有草稿，请先保存或清空后再取回。'); return; }
-    const candidate = pendingInput; $('prompt').value = candidate.prompt;
-    if (!saveDraft()) { $('prompt').value = ''; return; }
-    attachments = candidate.attachments || []; saveAttachments();
-    if (!writeLocal('v08-pending:' + draftKey, null)) { $('prompt').value = ''; saveDraft(); return; }
+    if (!pendingInput || sending || receiptQuery === pendingInput || !receiptState.missing) return;
+    if (!canTakeDraft()) return;
+    const candidate = pendingInput;
+    // The durable pending entry is the only complete copy until both writes succeed.
+    if (!replaceInputDraft(candidate.prompt, candidate.attachments || [])) return;
+    if (!writeLocal('v08-pending:' + draftKey, null)) { replaceInputDraft('', []); return; }
     if (running()) $('input-delivery').value = candidate.delivery || 'follow_up';
-    pendingInput = null; pendingReceiptStatus = ''; renderInputReceipt(); renderAttachments(); resizePrompt(); updateControls(); $('prompt').focus();
+    pendingInput = null; receiptState = {}; renderInputReceipt(); renderAttachments(); resizePrompt(); updateControls(); $('prompt').focus();
   });
   $('edit-pending-input').addEventListener('click', () => {
     editingInput = null; $('queue-edit-title').textContent = '待确认提交内容'; $('queue-edit-prompt').value = pendingInput?.prompt || '';
@@ -143,7 +170,10 @@ function initializeInputController() {
     for (const item of legacyInputs) {
       const entry = element('section','legacy-input-entry'), body = element('pre','',item.prompt), copy = element('button','quiet-button','复制'), take = element('button','quiet-button','取回草稿');
       copy.addEventListener('click', () => api.copyText(item.prompt).then(() => toast('已复制旧版内容')).catch(error => showError(error.message)));
-      take.addEventListener('click', () => { if ($('prompt').value.trim()) { showError('输入框已有草稿，请先保存或清空后再取回。'); return; } $('prompt').value = item.prompt; saveDraft(); resizePrompt(); updateControls(); $('legacy-input-dialog').close(); $('prompt').focus(); });
+      take.addEventListener('click', () => {
+        if (!canTakeDraft() || !replaceInputDraft(item.prompt, [])) return;
+        resizePrompt(); updateControls(); $('legacy-input-dialog').close(); $('prompt').focus();
+      });
       entry.append(body,copy,take); list.append(entry);
     }
     $('legacy-input-dialog').showModal();

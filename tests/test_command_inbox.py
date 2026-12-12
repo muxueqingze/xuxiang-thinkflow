@@ -70,6 +70,30 @@ class CommandInboxTests(unittest.IsolatedAsyncioTestCase):
     async def finish(self):
         await asyncio.wait_for(self.service.task, 3)
 
+    async def test_lookup_waits_for_concurrent_attachment_admission(self):
+        await self.service.dispatch("pause_queue")
+        preparing, release = threading.Event(), threading.Event()
+
+        def freeze(files):
+            preparing.set()
+            if not release.wait(3):
+                raise TimeoutError("Attachment preparation was not released")
+            return "frozen input"
+
+        with patch("src.workspace.WorkspaceView.prepare_attachments", side_effect=freeze):
+            job = asyncio.create_task(self.submit("pending", "Use it",
+                                      attachments=[{"path":"note.txt", "revision":"v1"}]))
+            try:
+                self.assertTrue(await asyncio.to_thread(preparing.wait, 2))
+                query = asyncio.create_task(self.receipt("pending"))
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            accepted = await job
+            self.assertEqual(await query, accepted["receipt"])
+        self.assertEqual(len(self.service.store.load()["desktop"]["input_commands"]), 1)
+        self.assertEqual(self.calls, [])
+
     async def test_lost_ack_duplicate_query_and_payload_conflict(self):
         accepted = await self.submit("stable-id", "Only once")
         saved = self.service.store.load()["desktop"]["input_commands"]

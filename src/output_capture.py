@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import codecs
 import re
+from collections import deque
 
 from .output_store import OutputStore
 
@@ -12,8 +13,11 @@ class OutputCapture:
         self.writer = store.open_stream()
         self.max_chars = max_chars
         self.text = ""
+        self._tail = deque()
+        self._tail_chars = 0
         self.chars = 0
         self.ref = ""
+        self.archive_error = ""
         self.complete = False
         self._pending = ""
         keys = sorted(set(filter(None, secrets)), key=len, reverse=True)
@@ -22,7 +26,11 @@ class OutputCapture:
 
     @property
     def truncated(self):
-        return self.chars > self.max_chars
+        return self.chars > self.max_chars or bool(self.archive_error)
+
+    def _archive_failed(self, error: OSError):
+        detail = error.strerror or str(error)
+        self.archive_error = f"{self.archive_error}；{detail}" if self.archive_error else detail
 
     def _append(self, text: str, *, final=False):
         self._pending += text
@@ -37,9 +45,23 @@ class OutputCapture:
         ready, self._pending = self._pending[:stop], self._pending[stop:]
         if self._secrets:
             ready = self._secrets.sub("[REDACTED]", ready)
-        self.writer.write(ready)
-        self.chars += len(ready)
-        self.text = (self.text + ready)[-self.max_chars:]
+        if ready:
+            # Evict whole chunks while streaming. Slice the first retained
+            # chunk only once, after EOF or cancellation.
+            self._tail.append(ready)
+            self._tail_chars += len(ready)
+            self.chars += len(ready)
+            while self._tail_chars - len(self._tail[0]) >= self.max_chars:
+                self._tail_chars -= len(self._tail.popleft())
+            if not self.archive_error:
+                try:
+                    self.writer.write(ready)
+                except OSError as error:
+                    # An archive failure must not stop draining the child.
+                    self._archive_failed(error)
+        if final:
+            self.text = "".join(self._tail)[-self.max_chars:]
+            self._tail.clear()
 
     async def read(self, pipe):
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -49,5 +71,11 @@ class OutputCapture:
             self.complete = True
         finally:
             self._append(decoder.decode(b"", final=True), final=True)
-            self.ref = self.writer.finish()
+            try:
+                if self.archive_error:
+                    self.writer.discard()
+                else:
+                    self.ref = self.writer.finish()
+            except OSError as error:
+                self._archive_failed(error)
         return self.text, self.truncated

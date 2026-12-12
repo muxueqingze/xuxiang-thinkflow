@@ -144,7 +144,11 @@ asyncio.run(main())
 
 要把工具和技能交给其他 CLI 或桌面用户复用，可将包目录列在 `interfaces.plugins`。[插件清单和完整示例](plugins.md)
 
-运行中补充可传 `steering_source`：这是一个无参数异步函数，返回待补充输入列表，每项含 `prompt`（实际执行输入）与可选 `user_request`（用户原话，省略时与prompt一致）。宿主拥有队列；框架只在当前响应及全部工具结算后取出补充，原文进入历史和request引用，随后发出 `steering_applied` 事件。空列表不增加模型请求。取消、错误或预算停止前未取出的输入仍由宿主处理；当前任务与补充在压缩中一并保留原文。
+`ToolSpec.available` 可传无参数函数，返回当前实例能否使用这项能力。例如 `available=lambda: project.is_open`。工具目录和发给模型的声明都会检查它。等待批准时若处理函数被替换或工具已停用，原批准会失效。覆盖内置工具时，注册自己的参数结构和处理函数，审批、实际执行和会话记录各自持有独立的参数副本。
+
+工作区有多个子项目时，给 shell 或 Python 工具传 `cwd` 即可。例如 `<tf-bash id="9" cwd="packages/web" cmd="npm test" />`。这个目录只对当前调用有效，保存在审批信息、回执和调用指纹里。原生调用使用相同的参数名。
+
+`steering_source` 是无参数异步函数，返回待补充输入列表。每项含 `prompt`（实际执行输入）与可选 `user_request`（用户原话，省略时与 prompt 一致）。宿主拥有队列。框架在响应与工具批次结算后、构建步骤之间以及等待异步验收返回后检查补充。采纳后原文进入历史，随后发出 `steering_applied` 事件。空列表不增加模型请求。取消、错误或预算停止前未取出的输入仍由宿主处理。若最后一轮后有新的停止要求，下一条自动构建命令会让位于这条要求，已采纳的输入会写入停点。
 
 绑定 `session_store` 后，执行意图、已完成工具回执和运行终态会自动保存，原 `event_sink` 继续接收事件；载入已有快照仍由宿主显式调用。也可用 `store.bind(agent)` 为已有 agent 绑定或切换持久存储。执行日志位于快照旁的 `.execution.jsonl`，输出位于 `.outputs`。
 
@@ -177,9 +181,11 @@ if pending:
     records = agent.context.receipts_for_request(pending["request_ref"])
 ```
 
-正常完成时返回 None。运行中留下的快照使用 interrupted，其他停点保留原结束原因。两个引用列表各取最近 6 项，不含已归档或缺少请求归属的旧回执。若宿主验收失败，missing 可保留最近的检查说明，最多 1000 字符。模型不会自动收到未发送的检查说明。新任务须重新给出需要的检查和项目规则。插话后仍显示旧计划，但由新指令决定是否继续，旧计划不会强制续写或阻止取消。
+正常完成时返回 `None`。运行中留下的快照使用 `interrupted`，其他停点保留原结束原因。有中途补充时，`first_request_ref` 和 `request_ref` 分别指向这次运行的最初和最后一条交办。`recent_writes`、`unknown` 各取该范围内最近 6 项活跃回执。若宿主验收失败，`missing` 可保留最近的检查说明，最多 1,000 字符。模型不会自动收到未发送的检查说明。新任务须重新给出需要的检查和项目规则。插话后仍显示旧计划，由新指令决定是否继续。
 
-在当前会话通过 `agent.conversation.recall("requests", query="关键词")` 查看较早要求，或通过 `agent.context.recall("request:2:receipts")` 查看保留的操作。前者排除最新一条输入，方便模型检索时跳过问题自身。宿主要把最新一条也列入时，用 `agent.conversation.request_hits("关键词", include_current=True)` 迭代结果。
+在当前会话通过 `agent.conversation.recall("requests", query="关键词")` 查看较早要求。默认排除最新输入，方便模型跳过问题自身。宿主要包含最新一条时，用 `agent.conversation.request_hits("关键词", include_current=True)` 迭代结果。
+
+用 `agent.context.recall("request:2:receipts")` 找到输出引用，再用 `agent.context.recall("receipt:15:stderr", query="缺少文件")` 定位原文。SDK 的 `receipt_history("request:2")` 按回执号迭代近期操作和已索引摘要，`offset` 按条数跳过。这里只查历史，归档摘要不能作为新的写入依据。`receipts_for_request` 仍仅返回活跃账本中的记录。旧版本已丢弃的关联无法恢复。移动会话时一并带走 `.outputs` 目录，内含原文和已封存的索引页。
 
 ### 写入前检查完整候选文件
 
@@ -225,7 +231,25 @@ await agent.run("生成只含一行 ready 的 release.txt，使用 LF 换行。"
 
 有独立交付条件时可传 `check_completion=[check_files, check_reply]`。按列表顺序在第一处不满足时提示模型。每个位置最多反馈一次，仍受总轮数、时间和自动继续预算限制。每次修正后都从头检查，避免答复改好了却把已验收的文件改坏。建议先验收文件内容，最后验收答复。
 
-可选的 `delivery_verify` 逐一构建本次文件工具修改过的工作区 npm 包。构建沿用 shell 的权限、环境与取消处理；失败的包需要修复并通过复验。可选的 `auto_verify_runnable_artifacts` 跟踪已写入脚本的运行回执，例如用一条 bash 工具调用直接执行 `python report.py`。更改脚本后需要再次运行。两项默认关闭。
+检查也可以返回可等待对象。下面把已有的只读文件检查放到工作线程，保留事件循环处理取消和用户补充的能力。
+
+```python
+import asyncio
+
+async def check_file():
+    return await asyncio.to_thread(check_release)
+
+def check_reply():
+    if agent.last_answer != "READY":
+        return "请只回复 READY。"
+
+await agent.run("生成 release.txt，内容为 ready 和一个 LF。完成后只回复 READY。",
+                check_completion=[check_file, check_reply])
+```
+
+`max_run_seconds` 覆盖模型轮次、工具、等待补充和验收。同步检查会阻塞事件循环，返回后才会核对剩余时间。取消等待不会强制停止已在线程中运行的代码。需要停止编译进程时，让宿主在取消时负责终止并回收进程。宿主自己抛出的 `TimeoutError` 会原样传出。`run_finished.turns` 记录本次运行已返回的轮数，会话的 `turn_count` 同时计入开始后被取消的轮次。
+
+可选的 `delivery_verify` 逐一构建本次文件工具修改过的工作区 npm 包。构建经过注册的 shell 工具，沿用审批、取消、工作目录和回执机制。失败的包需要修复并通过复验。`auto_verify_runnable_artifacts` 跟踪已写入脚本的运行回执，例如用 bash 调用 `python report.py`。交付前再次核对脚本版本，若其他构建步骤重写了脚本，就要运行新版本。两项默认关闭。
 
 任务需要证据时可用 `agent.context.receipts_for_request(agent.conversation.current_ref)` 查看最近一次用户输入下仍保留的回执。插话合批时按最后一条输入归类，历史档案中缺失来源的记录保持未关联。可用 `event_sink` 收集完整工具事件。文件是否真正符合要求由宿主检查内容，不能只判断有写入或答复字段齐全。[跨模型示例](../bench/workflows/stage.py)
 

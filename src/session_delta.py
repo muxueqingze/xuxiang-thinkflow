@@ -46,11 +46,12 @@ def snapshot_changes(before, after, path=()):
         for key in before.keys() - after.keys():
             yield [list((*path, key)), 'delete']
         for key, value in after.items():
-            location = (*path, key)
             if key not in before:
-                yield [list(location), 'set', value]
-            else:
-                yield from snapshot_changes(before[key], value, location)
+                yield [list((*path, key)), 'set', value]
+            elif before[key] != value:
+                # Let container equality skip unchanged output maps and
+                # retained history in C, before allocating paths or generators.
+                yield from snapshot_changes(before[key], value, (*path, key))
     elif isinstance(before, list) and isinstance(after, list):
         if path in (("context", "records"), ("executed_ids",), ("desktop", "transcript")):
             identity = {("context", "records"): "evidence_ref", ("desktop", "transcript"): "id"}.get(path)

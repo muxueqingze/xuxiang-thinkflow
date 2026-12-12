@@ -357,14 +357,20 @@ def render_request_index(conversation, argument: str):
 
 def render_tool_details(context, argument: str):
     if not argument or re.fullmatch(r'request:[1-9][0-9]*', argument):
-        records = context.receipts_for_request(argument) if argument else context.records
-        if not records:
+        records = context.receipt_history(argument) if argument else context.records
+        shown = False
+        try:
+            for record in records:
+                style = "ok" if record.status == "success" else "fail"
+                detail = _record_detail(record)
+                console.print(Text(f"  {record.evidence_ref}  {record.status}  {record.tool}#{record.id}  {detail}".rstrip(), style=style))
+                shown = True
+        except (OSError, ValueError) as exc:
+            render_error(str(exc))
+            return
+        if not shown:
             render_info("暂无工具记录")
             return
-        for record in records:
-            style = "ok" if record.status == "success" else "fail"
-            detail = _record_detail(record)
-            console.print(Text(f"  {record.evidence_ref}  {record.status}  {record.tool}#{record.id}  {detail}".rstrip(), style=style))
         render_info("/cmds requests --find 关键词 搜交办，/cmds request:N 查操作，/cmds receipt:N 查详情。可用 /cmds receipt:N:stderr --find 错误信息")
         return
 
@@ -377,7 +383,7 @@ def render_tool_details(context, argument: str):
         if not args or args[0] == "--find" or query == "":
             raise ValueError(usage)
         key, *tail = args
-        if re.fullmatch(r"receipt:[1-9][0-9]*:\S+", key):
+        if re.fullmatch(r"(?:receipt:[1-9][0-9]*:\S+|request:[1-9][0-9]*:receipts)", key):
             # The immutable output can outlive the receipt window.
             ref = key
         else:

@@ -52,6 +52,7 @@ class Command:
     repeated_id: bool = False  # The FIFO must find the original receipt before proceeding.
     glob: str | None = None
     edits: list[dict[str, str]] | None = None
+    cwd: str | None = None
 
 
 PARSER_ERROR_KINDS = frozenset({
@@ -484,6 +485,8 @@ class StreamingParser:
 
         if tool == "read":
             command.glob = attrs.get("glob")
+        if tool in ("bash", "python"):
+            command.cwd = attrs.get("cwd")
         if tool == "python":
             command.ref = attrs.get("ref")
         if tool == "recall":

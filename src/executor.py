@@ -29,7 +29,7 @@ from .file_checks import CheckConflict, FileChecks
 from .workspace_search import iter_entries
 from .changes import (
     ChangeStore, MAX_GUARDED_FILE_BYTES, ReplacementSyncError, atomic_write_bytes, content_revision,
-    read_optional_bytes, reject_symbolic_path,
+    disk_spelling, read_optional_bytes, reject_symbolic_path,
 )
 
 # Bound work at a new user input, independently of the size of the workspace.
@@ -57,6 +57,7 @@ class ExecutionResult:
     output_sizes: dict[str, int] = field(default_factory=dict)
     read_note: str = ""
     stale_edit: bool = False
+    archive_error: str = ""
 
     @property
     def status_str(self) -> str:
@@ -277,7 +278,7 @@ class Executor:
         for path, revision in known.items():
             try:
                 resolved = self._resolve_path(path, "read")
-                relative = os.path.relpath(resolved, self.cwd)
+                relative = os.path.relpath(disk_spelling(resolved), self.cwd)
             except (PermissionError, ValueError):
                 continue  # The current workspace or read policy no longer admits this path.
             if relative == os.pardir or relative.startswith(os.pardir + os.sep):
@@ -826,6 +827,7 @@ class Executor:
             try:
                 path = self._resolve_path(path, "write")
                 reject_symbolic_path(path)
+                path = disk_spelling(path)
                 if command.tool == "mkdir":
                     if os.path.isdir(path):
                         return ExecutionResult(True, tool="mkdir", path=path)
@@ -879,19 +881,33 @@ class Executor:
                 self._resolve_path(path, "write")
                 reject_symbolic_path(path)
                 if command.tool == "mkdir":
+                    if receipt:
+                        self.file_checks.verify()
                     os.makedirs(path, exist_ok=True)
                 else:
-                    if content_revision(read_optional_bytes(path)) != content_revision(before):
+                    if receipt and read_optional_bytes(path) != before:
                         raise FileRevisionConflict("revision_conflict: file changed before write")
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    reject_symbolic_path(path)
-                    if content_revision(read_optional_bytes(path)) != content_revision(before):
-                        raise FileRevisionConflict("revision_conflict: file changed before replacement")
+                    parent = os.path.dirname(path)
+                    if before is None and not os.path.isdir(parent):
+                        if receipt:
+                            self.file_checks.verify()
+                        os.makedirs(parent, exist_ok=True)
+
+                    def verify_write():
+                        # Staging and flushing may take longer than the edit itself.
+                        # Compare the actual inputs again immediately before replacement.
+                        self.file_checks.verify()
+                        if command.tool == "copy" and source != path and read_optional_bytes(source) != after:
+                            raise FileRevisionConflict("revision_conflict: copy source changed before replacement")
+                        if read_optional_bytes(path) != before:
+                            raise FileRevisionConflict("revision_conflict: file changed before replacement")
+
                     if command.tool == "touch" and before is not None:
+                        verify_write()
                         os.utime(path, None)
                     else:
                         try:
-                            atomic_write_bytes(path, after)
+                            atomic_write_bytes(path, after, before_replace=verify_write)
                         except ReplacementSyncError:
                             applied = True
                             raise
@@ -943,8 +959,6 @@ class Executor:
             )
         try:
             self.security.check_bash(cmd)
-            if cwd is not None:
-                self._resolve_path(cwd, "bash")
         except PermissionError as e:
             return ExecutionResult(
                 success=False,
@@ -953,12 +967,12 @@ class Executor:
                 exit_code=126,
             )
 
-        return await self._run_process(cmd, shell=True, tool="bash", cwd=cwd)
+        return await self._run_process(cmd, shell=True, tool="bash", cwd=command.cwd if cwd is None else cwd)
 
     async def _python_command(self, command: Command) -> ExecutionResult:
-        return await self.python(command.cmd, ref=command.ref)
+        return await self.python(command.cmd, ref=command.ref, cwd=command.cwd)
 
-    async def python(self, code: str, *, ref: str | None = None) -> ExecutionResult:
+    async def python(self, code: str, *, ref: str | None = None, cwd: str | None = None) -> ExecutionResult:
         """Run a Python code block directly, without shell quoting or a script file."""
         try:
             self.security.check_bash(code)
@@ -974,7 +988,7 @@ class Executor:
         else:
             command = [sys.executable, "-X", "utf8", "-"]
         if ref is None:
-            return await self._run_process(command, shell=False, tool="python", stdin=code)
+            return await self._run_process(command, shell=False, tool="python", stdin=code, cwd=cwd)
         if self.request_text is None:
             return ExecutionResult(False, tool="python", error="A request reference needs a conversation.")
         try:
@@ -993,7 +1007,8 @@ class Executor:
             "exec(compile(source, __file__, 'exec'))"
         )
         framed = f"{len(code.encode('utf-8'))}\n{code}{data}"
-        return await self._run_process([*command[:3], "-c", bootstrap], shell=False, tool="python", stdin=framed)
+        return await self._run_process([*command[:3], "-c", bootstrap], shell=False, tool="python",
+                                       stdin=framed, cwd=cwd)
 
     async def run_command(self, command: list[str], *, tool: str, stdin: str,
                           timeout: float, env: dict[str, str]) -> ExecutionResult:
@@ -1004,6 +1019,16 @@ class Executor:
     async def _run_process(self, command, *, shell: bool, tool: str, stdin: Optional[str] = None,
                            timeout: Optional[float] = None, env: Optional[dict[str, str]] = None,
                            cwd: str | None = None) -> ExecutionResult:
+        if cwd is not None:
+            try:
+                if not isinstance(cwd, str) or not cwd:
+                    raise ValueError("cwd 须为工作目录路径。")
+                cwd = self._resolve_path(cwd, "bash")
+                reject_symbolic_path(cwd)
+                if not os.path.isdir(cwd):
+                    raise NotADirectoryError(f"工作目录不存在或不是目录：{cwd}")
+            except (OSError, ValueError) as exc:
+                return ExecutionResult(False, tool=tool, error=str(exc), exit_code=126)
         options = {"stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
                    "stdin": asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                    "cwd": self.cwd if cwd is None else cwd, "env": self.security.command_env() if env is None else env}
@@ -1034,47 +1059,50 @@ class Executor:
 
         transfer = asyncio.create_task(exchange())
         timed_out = False
-        cleanup_incomplete = False
+        cancelled = interrupted = False
+
+        async def finish_process():
+            # A completed root can still own descendants and their pipes.
+            await self._stop_process_tree(proc)
+            return await self._settle_output_capture(proc, transfer, readers, waiter)
+
         try:
-            outputs = await asyncio.wait_for(asyncio.shield(transfer), timeout=(
+            await asyncio.wait_for(asyncio.shield(transfer), timeout=(
                 self.security.bash_timeout_seconds if timeout is None else timeout))
         except asyncio.TimeoutError:
-            # Keep both readers alive while killing: blocked pipes must not prevent
-            # the owned process tree from terminating or its readers from settling.
-            await self._stop_process_tree(proc)
-            outputs = await self._settle_output_capture(proc, transfer, readers, waiter)
-            cleanup_incomplete = outputs is None
             timed_out = True
         except asyncio.CancelledError:
-            async def finish_cancelled_process():
-                await self._stop_process_tree(proc)
-                await self._settle_output_capture(proc, transfer, readers, waiter)
-
-            cleanup = asyncio.create_task(finish_cancelled_process())
+            cancelled = True
+            interrupted = not transfer.done()
+        finally:
+            # Cancellation during normal exit or timeout cleanup must not
+            # discard the settled exit code, captured output or its references.
+            cleanup = asyncio.create_task(finish_process())
             while not cleanup.done():
                 try:
                     await asyncio.shield(cleanup)
                 except asyncio.CancelledError:
-                    continue
-            cleanup.result()
-            raise ExecutionCancelled(self._captured_result(
-                captures, tool=tool, exit_code=proc.returncode, status="cancelled",
-                error="Execution cancelled; captured output is available for inspection.",
-            )) from None
-        except Exception:
-            await self._stop_process_tree(proc)
-            await self._settle_output_capture(proc, transfer, readers, waiter)
-            raise
-        else:
-            # Background descendants with closed output pipes are still owned.
-            await self._stop_process_tree(proc)
-        return self._captured_result(
-            captures, tool=tool, exit_code=proc.returncode,
-            error=("命令超时；后台输出管道未关闭，已停止读取。请核对仍在后台的进程。" if cleanup_incomplete
-                   else "命令超时" if timed_out else (captures["stderr"].text if proc.returncode != 0 else "")),
-            timed_out=timed_out,
-            status="unknown" if cleanup_incomplete else "",
-        )
+                    cancelled = True
+            cleanup_incomplete = cleanup.result() is None
+
+        status = ""
+        error = "命令超时" if timed_out else captures["stderr"].text if proc.returncode != 0 else ""
+        if cleanup_incomplete:
+            status = "unknown"
+            error = ("命令超时；" if timed_out else "") + "后台输出管道未关闭，已停止读取。请核对仍在后台的进程。"
+        elif interrupted:
+            status = "cancelled"
+            error = "Execution cancelled; captured output is available for inspection."
+        result = self._captured_result(captures, tool=tool, exit_code=proc.returncode, error=error,
+                                       timed_out=timed_out, status=status)
+        failures = [f"{name}：{capture.archive_error}" for name, capture in captures.items() if capture.archive_error]
+        if failures:
+            detail = self.redact_output("；".join(failures))
+            result.archive_error = result.read_note = (
+                f"输出归档失败（{detail}）。以上通道仅保留预览，请勿因归档失败重复执行命令。")
+        if cancelled:
+            raise ExecutionCancelled(result) from None
+        return result
 
     @staticmethod
     def _captured_result(captures, *, tool, exit_code, error="", timed_out=False, status=""):

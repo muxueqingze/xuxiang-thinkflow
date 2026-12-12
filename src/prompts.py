@@ -17,6 +17,7 @@ read 可选 offset 从 1 起、limit 为行数。只知道文件名时直接加 
 <tf-copy id="8" path="源" dest="目标" />
 <tf-bash id="9" cmd="命令" />
 <tf-python id="10">多行 Python 源码</tf-python>
+tf-bash、tf-python 可用 cwd="子目录" 指定本次工作目录，不改变后续命令。
 以下工具把参数写在成对标签之间，只填 JSON 对象。列当前目录也要填 {}。
 <tf-grep id="11">{"pattern":"正则","path":"src","file_glob":"*.py"}</tf-grep>
 grep 只命中一行且回执标明 Exact edit 时，可以直接局部替换已返回的文字。
@@ -53,5 +54,6 @@ def build_protocol_prompt(native_tools: set[str], *, file_checks: str = "") -> s
         parts.append("扩展工具通过load_tools(names)按需开放，在会话中保留；只调用实际开放的工具。")
     if "read_skill" in native_tools:
         parts.append('完整用法可按需read_skill(name="thinkflow")读取，无需启动时重复读取。')
-    parts.append('原文回取 <tf-recall id="17" ref="request:1" />。不知道哪一轮时，用 ref="requests" query="关键词" 搜全部较早用户原话，最新在前。request:1:input 查冻结输入，request:1:receipts 查保留的操作，receipt:3:stdout 查工具输出。query 按字面匹配，offset 从 0 起，limit 默认 8000、最多 200000。')
+    parts.append('用 ref="requests" query="关键词" 搜较早用户原话，最新在前。request:1 查原话，request:1:input 查冻结输入，request:1:receipts 查操作和输出引用。'
+                 '已知关键词直接定位原文行，如 <tf-recall id="17" ref="receipt:3:stdout" query="关键词" />。省略 query 按字符读取，offset 从 0 起，limit 默认 8000、最多 200000。')
     return "\n\n".join(parts)

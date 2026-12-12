@@ -8,6 +8,8 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > 可预测式工具调用不需要打断模型的推理与思考。
 
+**开发中的 0.13.0-rc.1**　桌面可从「更多会话操作」选择「在命令行接续」。长会话可沿旧交办找回已归档的操作和输出。多包项目能为单条 shell 或 Python 命令指定工作目录，SDK 可等待异步验收。见[候选版变化](docs/unreleased.md)和[多阶段实测](bench/workflows/README.md)。
+
 **0.12.0**　旧会话升级、长任务恢复和文件条件的用法见[版本说明](docs/release-0.12.0.md)。
 
 **长任务**　忘了第几次改过要求时，直接在桌面「执行」中搜原话，或在命令行输入 `/cmds requests --find 关键词`，再用 `/cmds request:2` 查对应操作。压缩后仍可检索早期要求。中断后保留已写入和待核对的回执，宿主可读取[任务停点](docs/configuration.md#恢复中断任务)。[十阶段接力实测](bench/workflows/README.md#十阶段接力与旧要求检索)

@@ -55,9 +55,15 @@ class _OutputWriter:
             self._store.entries[ref] = {"chars": self._chars, "bytes": self._bytes}
             return ref
         finally:
-            self._file.close()
-            if self._path.exists():
-                self._path.unlink()
+            self.discard()
+
+    def discard(self):
+        """Close an unfinished spool without registering a partial output."""
+        if self._file is not None:
+            try:
+                self._file.close()
+            finally:
+                self._path.unlink(missing_ok=True)
 
 
 class OutputStore:
@@ -140,15 +146,29 @@ class OutputStore:
                 if temporary is not None and temporary.exists():
                     temporary.unlink()
 
-    def load(self, data: dict, *, root: Path | str | None = None, verify=False):
-        destination = Path(root).expanduser().resolve() if root is not None else self._root
+    @staticmethod
+    def _validated_entries(data, previous=None):
         entries = {}
         for ref, metadata in data.get("entries", {}).items():
-            _filename(ref)
+            checked = previous.get(ref) if previous is not None else None
+            if checked is None:
+                _filename(ref)
             for key in ("chars", "bytes"):
                 if type(metadata[key]) is not int or metadata[key] < 0:
                     raise ValueError(f"Invalid output {key}: {ref}")
-            entries[ref] = {"chars": metadata["chars"], "bytes": metadata["bytes"]}
+            entries[ref] = checked if checked == metadata else {"chars": metadata["chars"], "bytes": metadata["bytes"]}
+        return entries
+
+    def session_entries(self, data: dict, previous: dict | None):
+        """Only a local incremental save can reuse names checked on the previous write."""
+        if self._root is not None and data.get("root") == str(self._root):
+            return self._validated_entries(data, previous)
+        self.load(data)
+        return self.entries
+
+    def load(self, data: dict, *, root: Path | str | None = None, verify=False):
+        destination = Path(root).expanduser().resolve() if root is not None else self._root
+        entries = self._validated_entries(data)
         if entries:
             source = Path(data["root"])
             if not source.is_absolute():

@@ -7,6 +7,7 @@ if/elif chain.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Awaitable, Callable
 import uuid
@@ -82,7 +83,9 @@ class ToolSpec:
         return {
             "name": self.name,
             "description": self.description() if callable(self.description) else self.description,
-            "parameters": self.parameters,
+            # Resolve the current instance schema on each export. A provider may
+            # adapt its own copy without changing dispatch or another agent.
+            "parameters": deepcopy(self.parameters),
         }
 
 
@@ -91,6 +94,7 @@ class ToolRegistry:
 
     def __init__(self):
         self._tools: dict[str, ToolSpec] = {}
+        self._overrides: set[str] = set()
 
     def register(self, spec: ToolSpec, handler: ToolHandler, *, pass_call_id: bool | None = None) -> None:
         if spec.write_target is not None:
@@ -100,16 +104,30 @@ class ToolRegistry:
             # approval, reply confirmation and failure barriers even by default.
             if spec.kind in (TOOL_KIND_INPUT, TOOL_KIND_STATE):
                 spec = replace(spec, kind=TOOL_KIND_OUTPUT)
+        if spec.name in self._tools:
+            self._overrides.add(spec.name)
         self._tools[spec.name] = replace(spec, handler=handler,
                                          pass_call_id=spec.pass_call_id if pass_call_id is None else pass_call_id)
 
     def has(self, name: str) -> bool:
         return name in self._tools
 
+    def registration(self, name: str) -> ToolSpec | None:
+        """Read-only registration identity. Compare with 'is' across an awaited approval."""
+        return self._tools.get(name)
+
+    def is_override(self, name: str) -> bool:
+        """A replacement handler owns its contract, even under a built-in name."""
+        return name in self._overrides
+
+    def is_available(self, name: str) -> bool:
+        """Resolve just this registration's live availability for a model call."""
+        spec = self._tools.get(name)
+        return spec is not None and (spec.available is None or spec.available())
+
     def available_names(self, *, allow=(), deny=()) -> set[str]:
-        return {name for name, spec in self._tools.items()
-                if (not allow or name in allow) and name not in deny
-                and (spec.available is None or spec.available())}
+        return {name for name in self._tools
+                if (not allow or name in allow) and name not in deny and self.is_available(name)}
 
     def schemas(self, *, names=None, exclude=()) -> list[dict]:
         return [tool.without_handler() for name, tool in self._tools.items()
@@ -178,8 +196,10 @@ class ToolRegistry:
         if not spec or not spec.handler:
             return ToolResult.failure(f"未知工具: {name}")
         try:
-            result = (await spec.handler(tool_input, call_id=call_id or uuid.uuid4().hex)
-                      if spec.pass_call_id else await spec.handler(tool_input))
+            # Keep the original arguments intact for provider history and replay.
+            arguments = deepcopy(tool_input)
+            result = (await spec.handler(arguments, call_id=call_id or uuid.uuid4().hex)
+                      if spec.pass_call_id else await spec.handler(arguments))
         except Exception as exc:
             return ToolResult.failure(f"{name} failed: {exc}")
         if isinstance(result, (ToolResult, ExecutionResult)):
@@ -275,7 +295,10 @@ BUILTIN_TOOL_SPECS = [
         risk=TOOL_RISK_HIGH,
         parameters={
             "type": "object",
-            "properties": {"cmd": {"type": "string", "description": "要执行的命令"}},
+            "properties": {
+                "cmd": {"type": "string", "description": "要执行的命令"},
+                "cwd": {"type": "string", "description": "可选，本次命令的工作目录。相对路径从工作区解析。"},
+            },
             "required": ["cmd"],
         },
     ),
@@ -289,6 +312,7 @@ BUILTIN_TOOL_SPECS = [
             "type": "object",
             "properties": {
                 "code": {"type": "string", "description": "多行Python源代码；print需要反馈的结果"},
+                "cwd": {"type": "string", "description": "可选，本次执行的工作目录。相对路径从工作区解析。"},
                 "ref": {"type": "string", "description": "可选，向 stdin 提供完整用户原文 request:N 或冻结附件输入 request:N:input"},
             },
             "required": ["code"],

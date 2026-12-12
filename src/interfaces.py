@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 
 from .tool_registry import ToolResult
-from .executor import Executor, ExecutionResult
+from .executor import ExecutionCancelled, Executor, ExecutionResult
 
 
 @dataclass
@@ -230,16 +230,32 @@ class ExternalInterfaces:
             return ToolResult.failure(f"custom tool 名称非法: {tool.name}")
         if not tool.command:
             return ToolResult.failure(f"custom tool {tool.name} 缺少 command")
+        return await self._run_json_command(tool.name, tool, tool_input)
+
+    async def _run_json_command(self, name: str, config: CustomToolConfig | ImageGenerationConfig,
+                                payload: dict, *, output_path: str | None = None) -> ExecutionResult:
+        def finish(result):
+            if result.success:
+                if not result.stdout:
+                    result.content = f"{name} ok"
+                if output_path and os.path.exists(output_path):
+                    path = self.executor.redact_output(output_path)
+                    result.content += ("\n" if result.content else "") + f"output_path: {path}"
+            return result
+
         try:
             result = await self.executor.run_command(
-                tool.command, tool=tool.name, stdin=json.dumps(tool_input, ensure_ascii=False),
-                timeout=tool.timeout_seconds, env=_safe_command_env(),
+                config.command, tool=name, stdin=json.dumps(payload, ensure_ascii=False),
+                timeout=config.timeout_seconds, env=_safe_command_env(),
             )
+        except ExecutionCancelled as exc:
+            # A cancellation during pipe cleanup can carry an already successful receipt.
+            finish(exc.result)
+            raise
         except Exception as exc:
-            return ExecutionResult(False, tool=tool.name, error=f"{tool.name} 启动失败: {exc}")
-        if result.success and not result.stdout:
-            result.content = f"{tool.name} ok"
-        return result
+            reason = "命令启动失败" if output_path else "启动失败"
+            return ExecutionResult(False, tool=name, error=self.executor.redact_output(f"{name} {reason}: {exc}"))
+        return finish(result)
 
     async def _get_text(self, url: str, *, max_chars: int, web: WebInterfaceConfig) -> tuple[str, bool]:
         from . import __version__
@@ -273,19 +289,7 @@ class ExternalInterfaces:
     async def _run_image_command(self, image: ImageGenerationConfig, payload: dict[str, Any]) -> str | ExecutionResult:
         if not image.command:
             return ToolResult.failure("image_generation.command 未配置")
-        try:
-            result = await self.executor.run_command(
-                image.command, tool="image_generate", stdin=json.dumps(payload, ensure_ascii=False),
-                timeout=image.timeout_seconds, env=_safe_command_env(),
-            )
-        except Exception as exc:
-            return ExecutionResult(False, tool="image_generate", error=f"image_generate 命令启动失败: {exc}")
-        if result.success:
-            if not result.stdout:
-                result.content = "image_generate ok"
-            if os.path.exists(payload["output_path"]):
-                result.content += ("\n" if result.content else "") + f"output_path: {payload['output_path']}"
-        return result
+        return await self._run_json_command("image_generate", image, payload, output_path=payload["output_path"])
 
     async def _call_image_webhook(self, image: ImageGenerationConfig, payload: dict[str, Any]) -> str:
         if not image.webhook_url:
@@ -426,7 +430,11 @@ def _safe_command_env() -> dict[str, str]:
         "SHELL",
         "TERM",
     }
-    return {key: value for key, value in os.environ.items() if key in keep}
+    env = {key: value for key, value in os.environ.items() if key in keep}
+    # Executor sends and receives UTF-8 on pipes, including when a plugin names
+    # its interpreter by absolute path and the platform defaults to a code page.
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
 
 
 def _valid_tool_name(name: str) -> bool:

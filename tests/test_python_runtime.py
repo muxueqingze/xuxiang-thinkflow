@@ -38,7 +38,7 @@ class PythonSelection(unittest.IsolatedAsyncioTestCase):
                     patch.object(executor, '_run_process', new_callable=AsyncMock) as run:
                 run.return_value = ExecutionResult(True)
                 await executor.python('print(42)')
-                run.assert_awaited_once_with(expected, shell=False, tool='python', stdin='print(42)')
+                run.assert_awaited_once_with(expected, shell=False, tool='python', stdin='print(42)', cwd=None)
 
     async def test_source_uses_current_environment_without_python_on_path(self):
         with tempfile.TemporaryDirectory() as workspace:

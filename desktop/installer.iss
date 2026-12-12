@@ -2,7 +2,7 @@
 AppId=ThinkFlow.Desktop
 AppName=续想 ThinkFlow
 AppVersion={#AppVersion}
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#FileVersion}
 AppPublisher=ThinkFlow Contributors
 DefaultDirName={localappdata}\Programs\ThinkFlow
 DisableDirPage=no

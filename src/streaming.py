@@ -5,6 +5,7 @@ ThinkFlow Streaming — SSE 流处理
 """
 
 import json
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import AsyncIterator
@@ -128,18 +129,73 @@ def _collect_block(data, content_blocks, open_blocks, block_inputs):
                  "text_delta": "text"}.get(delta["type"])
         if field:
             block[field] = block.get(field, "") + delta[field]
-        elif delta["type"] == "input_json_delta":
-            block_inputs[index] = block_inputs.get(index, "") + delta["partial_json"]
+        elif delta["type"] == "input_json_delta" and delta["partial_json"]:
+            block_inputs.setdefault(index, []).append(delta["partial_json"])
     elif kind == "content_block_stop" and data["index"] in open_blocks:
         index = data["index"]
         block = open_blocks.pop(index)
         if index in block_inputs:
             try:
-                block["input"] = json.loads(block_inputs.pop(index))
+                block["input"] = json.loads("".join(block_inputs.pop(index)))
             except json.JSONDecodeError:
                 # The raw deltas reach the native argument validator for a failed receipt.
                 block["input"] = {}
         content_blocks.append(block)
+
+
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _fragment(value, tails, key):
+    """Some gateways split an escaped UTF-16 pair across two JSON objects."""
+    if not value:
+        return ""
+    if tails and key in tails:
+        value = tails.pop(key) + value
+    if value.isascii() or not _SURROGATE.search(value):
+        return value
+    if "\ud800" <= value[-1] <= "\udbff":
+        tails[key] = value[-1]
+        value = value[:-1]
+    return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+
+
+async def _payloads(response):
+    """Split HTTP bytes on the three SSE line endings only. Unicode line
+    separators belong to the JSON string, even when split across reads."""
+    if not isinstance(response, httpx.Response):
+        # Line-based SDK transports already yield one complete frame per line.
+        async for line in response.aiter_lines():
+            if line.startswith("data:"):
+                yield line[5:].strip()
+        return
+
+    partial = bytearray()
+    data = []
+    after_cr = False
+    first = True
+    async for chunk in response.aiter_bytes():
+        if after_cr:
+            chunk = chunk.removeprefix(b"\n")
+        after_cr = chunk.endswith(b"\r")
+        lines = re.split(rb"\r\n?|\n", chunk)
+        if len(lines) == 1:
+            partial.extend(chunk)
+            continue
+        if partial:
+            lines[0] = bytes(partial) + lines[0]
+            partial.clear()
+        partial.extend(lines.pop())
+        for line in lines:
+            if first:
+                line = line.removeprefix(b"\xef\xbb\xbf")
+                first = False
+            if line.startswith(b"data:"):
+                data.append(line[5:].removeprefix(b" "))
+            elif not line and data:
+                payload = b"\n".join(data)
+                data.clear()
+                yield payload.decode("utf-8").strip()
 
 
 async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | None = None,
@@ -148,13 +204,10 @@ async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | 
     pending_finish = ""
     open_blocks = {}
     block_inputs = {}
-    lines = response.aiter_lines()
+    tails = {}
+    payloads = _payloads(response)
     try:
-        async for line in lines:
-            line = line.strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
+        async for payload in payloads:
             if not payload:
                 continue
             if payload == "[DONE]":
@@ -162,13 +215,30 @@ async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | 
                 break
             try:
                 data = json.loads(payload)
-            except json.JSONDecodeError:
-                yield StreamEvent(EventType.ERROR, error=f"SSE JSON decode error: {payload[:200]}")
+            except json.JSONDecodeError as exc:
+                yield StreamEvent(EventType.ERROR, error=f"SSE JSON decode error at offset {exc.pos}")
                 return
 
+            # Once choice zero has finished, only a usage trailer remains.
+            # Never merge a later choice, tool call or finish into this turn.
+            if pending_finish:
+                usage = data.get("usage")
+                if isinstance(usage, dict) and usage:
+                    if turn_usage is not None:
+                        turn_usage.observe_usage(usage, final=True)
+                    break
+                continue
+            kind = data.get("type")
+            if kind in ("content_block_start", "content_block_delta"):
+                source = data.get("content_block") if kind == "content_block_start" else data.get("delta")
+                for field in ("text", "thinking", "partial_json"):
+                    if source.get(field):
+                        source[field] = _fragment(source[field], tails, (data.get("index", 0), field))
+            elif kind == "content_block_stop" and any(index == data.get("index") for index, _ in tails):
+                yield StreamEvent(EventType.ERROR, error="Incomplete Unicode character in SSE content block.")
+                return
             if content_blocks is not None:
                 _collect_block(data, content_blocks, open_blocks, block_inputs)
-            kind = data.get("type")
             event = _anthropic_event(data)
             if kind in ("message_start", "message_delta") and turn_usage is not None:
                 usage = data.get("message", {}).get("usage") if kind == "message_start" else data.get("usage")
@@ -176,51 +246,59 @@ async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | 
                     turn_usage.observe_usage(usage, anthropic=True,
                                              final=event is not None and event.type == EventType.MESSAGE_STOP)
             if event is not None:
+                if tails and event.type == EventType.MESSAGE_STOP:
+                    yield StreamEvent(EventType.ERROR, error="Incomplete Unicode character in SSE data.")
+                    return
                 yield event
                 if event.type in (EventType.MESSAGE_STOP, EventType.ERROR):
                     return
 
-            choices = data.get("choices", [])
+            choices = data.get("choices") or ()
+            choice = next((c for c in choices if c.get("index", 0) == 0), None)
             usage = data.get("usage")
             if kind not in ("message_start", "message_delta") and isinstance(usage, dict) and usage:
                 if turn_usage is not None:
                     turn_usage.observe_usage(usage, final=bool(
-                        pending_finish or not choices or choices[0].get("finish_reason")))
-                if pending_finish:
-                    break
-            if not choices:
+                        not choices or (choice and choice.get("finish_reason"))))
+            if not choice:
                 continue
 
-            delta = choices[0].get("delta", {})
-            reasoning = delta.get("reasoning_content")
+            pending_finish = choice.get("finish_reason") or ""
+            if pending_finish == "content_filter":
+                continue
+            delta = choice.get("delta") or {}
+            reasoning = _fragment(delta.get("reasoning_content"), tails, (0, "reasoning_content"))
             if reasoning is not None and reasoning != "":
                 yield StreamEvent(EventType.THINKING_DELTA, thinking_text=reasoning)
-            text = delta.get("content")
+            text = _fragment(delta.get("content"), tails, (0, "content"))
             if text is not None and text != "":
                 yield StreamEvent(EventType.TEXT_DELTA, text=text)
             for call in delta.get("tool_calls") or ():
-                function = call.get("function", {})
+                function = call.get("function") or {}
                 identifier = call.get("id", "")
                 index = call.get("index", 0)
                 if function.get("name") or identifier:
                     yield StreamEvent(EventType.TOOL_USE_START, tool_name=function.get("name", ""),
                                       tool_id=identifier, tool_index=index)
-                if function.get("arguments"):
+                arguments = _fragment(function.get("arguments"), tails, (index, "arguments"))
+                if arguments:
                     yield StreamEvent(EventType.TOOL_USE_DELTA, tool_id=identifier, tool_index=index,
-                                      tool_input=function["arguments"])
+                                      tool_input=arguments)
 
-            # OpenAI-compatible providers may send a usage-only frame after the finish reason.
-            if choices[0].get("finish_reason"):
-                pending_finish = choices[0]["finish_reason"]
+    except UnicodeDecodeError:
+        yield StreamEvent(EventType.ERROR, error="Invalid Unicode in SSE data.")
+        return
     except httpx.TransportError:
         if not pending_finish:
             raise
     finally:
-        await lines.aclose()
+        await payloads.aclose()
         if isinstance(response, httpx.Response):
             await response.aclose()
 
-    if pending_finish:
+    if tails:
+        yield StreamEvent(EventType.ERROR, error="Incomplete Unicode character in SSE data.")
+    elif pending_finish:
         yield StreamEvent(EventType.MESSAGE_STOP, finish_reason=pending_finish)
     else:
         yield StreamEvent(EventType.ERROR,

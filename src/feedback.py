@@ -72,16 +72,17 @@ def project_read_results(messages: list[dict], complete_reads: dict[str, int], *
     command_text: list[str] = []
 
     def project_text(content, item, identifier=None):
-        header, separator, _ = content.partition('\n')
         spans = list(item.get('_thinkflow_reads', ()))
         if item.get('_thinkflow_writes'):
             spans.extend(item['_thinkflow_writes'])
             spans.sort(key=lambda s: s['start'])
-        if (identifier in complete_reads and separator
-                and header.startswith('[THINKFLOW RECEIPT ') and 'status="success"' in header):
-            start = len(header) + 1
-            spans.insert(0, {'id': identifier, 'start': start,
-                             'end': start + complete_reads[identifier]})
+        if identifier in complete_reads and content.startswith('[THINKFLOW RECEIPT '):
+            start = content.find('\n') + 1
+            if start and 'status="success"' in content[:start]:
+                spans.insert(0, {'id': identifier, 'start': start,
+                                 'end': start + complete_reads[identifier]})
+        if not spans:
+            return content
         chunks = []
         cursor = 0
         for span in spans:
@@ -95,7 +96,8 @@ def project_read_results(messages: list[dict], complete_reads: dict[str, int], *
                 tool = span['tool']
                 body = payload.removeprefix('>\n').removesuffix(f'\n</{tool}>')
                 command = f'<tf-{tool} id="{span["id"]}" path="{span["path"]}">{body}</tf-{tool}>'
-                omit = any(command in text for text in command_text)
+                # The matching call normally belongs to the most recent turn.
+                omit = any(command in text for text in reversed(command_text))
                 if omit and counts is not None:
                     counts["write_results"] += 1
                 chunks.append(' />' if omit else payload)

@@ -6,7 +6,11 @@ import re
 from .recall import output_page
 
 
-async def receipt_view(context, reference: str, output="", offset=0, query="", *, conversation=None) -> dict:
+_RELATED_PAGE = 48
+
+
+async def receipt_view(context, reference: str, output="", offset=0, query="", *,
+                       conversation=None, related_offset=0) -> dict:
     if not isinstance(reference, str) or not reference:
         raise ValueError("请输入命令编号或回执。")
     if reference == "requests":
@@ -16,17 +20,24 @@ async def receipt_view(context, reference: str, output="", offset=0, query="", *
         window = list(islice(hits, offset, offset + 13))
         return dict(hits=window[:12], more=len(window)>12)
     if re.fullmatch(r"request:[1-9][0-9]*", reference):
+        if type(related_offset) is not int or related_offset < 0:
+            raise ValueError("关联操作的起点须为非负整数。")
         text = conversation.original_text(reference)
         with io.StringIO(text, newline="") as source:
             page = output_page(source, len(text), offset, query)
+        window = islice(context.receipt_history(reference, offset=related_offset), _RELATED_PAGE + 1)
+        rows = await asyncio.to_thread(list, window) if context.receipt_index.pages else list(window)
         related = [dict(ref=r.evidence_ref, tool=r.tool, status=r.status,
-                        path=(r.dest or r.path or "")[-72:]) for r in context.receipts_for_request(reference)]
+                        path=(r.dest or r.path or "")[-72:]) for r in rows[:_RELATED_PAGE]]
         return dict(reference=reference, tool="request", summary="",
-                    outputs=[], selected="", page=page, related=related)
+                    outputs=[], selected="", page=page, related=related,
+                    related_prev=max(0, related_offset - _RELATED_PAGE) if related_offset else None,
+                    related_next=related_offset + _RELATED_PAGE if len(rows) > _RELATED_PAGE else None)
     if alias := re.fullmatch(r"(receipt:[1-9][0-9]*):([a-z_]+)", reference):
         reference, output = alias.groups()
     try:
-        record = context.resolve_receipt(reference)
+        record = (await asyncio.to_thread(context.resolve_receipt, reference)
+                  if context.receipt_index.pages else context.resolve_receipt(reference))
     except ValueError:
         # Older receipts may have been compacted out, but their indexed outputs survive.
         if not re.fullmatch(r"receipt:[1-9][0-9]*", reference):

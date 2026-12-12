@@ -34,7 +34,9 @@ class ConversationContext:
                        continuation: bool = False, attachment_paths=()) -> str:
         ref = f"request:{len(self.requests) + 1}"
         if continuation:
-            self.active_refs = [*(self.active_refs or [self.current_ref]), ref]
+            if not self.active_refs:
+                self.active_refs.append(self.current_ref)
+            self.active_refs.append(ref)
         else:
             self.active_refs = []
         entry = {"ref": ref, "text": text}

@@ -75,7 +75,7 @@ def client(name, dest, endpoint, token, reference=None):
 
 def result_for(name, stream):
     events=[]
-    for line in stream.decode('utf8','replace').splitlines():
+    for line in stream.decode('utf8','replace').split('\n'):
         try:
             events.append(json.loads(line))
         except ValueError:
@@ -96,8 +96,10 @@ def result_for(name, stream):
                     result['tool_errors'].append(m.get('toolName'))
         if name=='opencode':
             part=e.get('part',{})
+            if kind=='step_start':
+                result['answer']=''
             if kind=='text':
-                result['answer']=part.get('text','')
+                result['answer']+=part.get('text','')
             if kind=='tool_use':
                 result['tools'].append(part.get('tool'))
                 if part.get('state',{}).get('status')=='error':

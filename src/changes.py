@@ -6,8 +6,10 @@ not a filesystem transaction: an external writer can race the final check.
 """
 
 import base64
+from collections.abc import Callable
 import difflib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -35,6 +37,18 @@ def reject_symbolic_path(path: str | Path) -> None:
     for part in (current, *current.parents):
         if part.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(part):
             raise PermissionError("symbolic_path: file operations cannot follow links or junctions")
+
+
+def disk_spelling(path: str | Path) -> str:
+    """A Windows comparison key is not a filename to publish or replace.
+
+    Accept case differences only. Resolving a link must never redirect a write.
+    """
+    if os.name == "nt":
+        actual = os.path.realpath(path)
+        if os.path.normcase(actual) == os.path.normcase(path):
+            return actual
+    return os.fspath(path)
 
 
 def read_optional_bytes(path: str | Path) -> bytes | None:
@@ -68,8 +82,8 @@ def _sync_directory(path: Path) -> None:
         os.close(directory)
 
 
-def atomic_write_bytes(path: str | Path, data: bytes) -> None:
-    """Durable file data + atomic replacement; callers own precondition checks."""
+def atomic_write_bytes(path: str | Path, data: bytes, *, before_replace: Callable[[], None] | None = None) -> None:
+    """Stage and flush the data before checking the caller's final preconditions."""
     path = Path(path)
     reject_symbolic_path(path)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.tf-", dir=path.parent)
@@ -78,10 +92,14 @@ def atomic_write_bytes(path: str | Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        if path.exists():
+        # Windows chmod only copies the read-only flag, which would prevent
+        # cleanup of the staged file when replacement of a read-only target fails.
+        if os.name != "nt" and path.exists():
             os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
         reject_symbolic_path(path)
-        os.replace(temporary, path)
+        if before_replace is not None:
+            before_replace()
+        os.replace(temporary, disk_spelling(path))
     except BaseException:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -121,7 +139,7 @@ class ChangeStore:
         # Never let the model overwrite the receipts used to authorize rollback.
         if target == self.root or self.root in target.parents:
             raise PermissionError("change_store_path: private receipts cannot be tool targets")
-        return target
+        return Path(disk_spelling(target))
 
     def _entry_path(self, change_id: str) -> Path:
         if not isinstance(change_id, str) or len(change_id) != 32 or any(c not in "0123456789abcdef" for c in change_id):
@@ -254,10 +272,11 @@ class ChangeStore:
             if not meta["can_diff"]:
                 raise ValueError(meta["unavailable_reason"])
             before, after = self._snapshots(entry)
-            # Diff is the recorded operation, not an assertion about today's file.
+            # A unified diff uses LF only. splitlines() would introduce phantom
+            # unterminated lines at bare CR, form feeds and Unicode separators.
             lines = difflib.unified_diff(
-                (before or b"").decode("utf-8").splitlines(keepends=True),
-                (after or b"").decode("utf-8").splitlines(keepends=True),
+                io.StringIO((before or b"").decode("utf-8")).readlines(),
+                io.StringIO((after or b"").decode("utf-8")).readlines(),
                 fromfile=f"a/{entry['path']}" if before is not None else "/dev/null",
                 tofile=f"b/{entry['path']}",
             )
@@ -278,8 +297,10 @@ class ChangeStore:
             if content_revision(read_optional_bytes(target)) != expected_revision:
                 raise ValueError("revision_conflict: file changed since this operation")
             undo_id = self.begin(target, "revert", after, before, undo_of=change_id)
-            # Recheck after durable intent: never overwrite a known later edit.
-            if content_revision(read_optional_bytes(target)) != expected_revision:
-                raise ValueError("revision_conflict: file changed before restoration")
-            atomic_write_bytes(target, before)
+
+            def verify_restore():
+                if read_optional_bytes(target) != after:
+                    raise ValueError("revision_conflict: file changed before restoration")
+
+            atomic_write_bytes(target, before, before_replace=verify_restore)
             return self.complete(undo_id)

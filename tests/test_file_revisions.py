@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -36,6 +37,18 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return path
+
+    @staticmethod
+    def during_staging(target, external_save):
+        """Save a real file after the staged data reaches disk, before replacement."""
+        flush = os.fsync
+
+        def interleave(fd):
+            flush(fd)
+            if any(target.parent.glob(f".{target.name}.tf-*")):
+                external_save()
+
+        return patch("src.changes.os.fsync", interleave)
 
     async def test_existing_file_requires_full_read_for_every_mutator(self):
         self.seed()
@@ -167,11 +180,11 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
         from src import executor as executor_module
         original = executor_module.atomic_write_bytes
         observed = []
-        def checked(path, data):
+        def checked(path, data, **kwargs):
             entries = self.store.list_changes()
             observed.append(entries[0]["status"])
             self.assertFalse(Path(path).exists())
-            original(path, data)
+            original(path, data, **kwargs)
         with patch.object(executor_module, "atomic_write_bytes", side_effect=checked):
             self.assertTrue((await self.command("write", content="new")).success)
         self.assertEqual(observed, ["unknown"])
@@ -190,6 +203,143 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("revision_conflict", result.error)
         self.assertEqual(path.read_bytes(), b"external after intent")
         self.assertEqual(self.store.list_changes()[0]["status"], "unknown")
+
+    async def test_staging_cannot_erase_a_save_between_two_edit_ranges(self):
+        self.executor.set_change_store(None)
+        target = self.seed(data=b"\xef\xbb\xbfalpha\r\nkeep\r\nbeta\r\n")
+        for line in (1, 3):
+            await self.executor.read(target.name, offset=line, limit=1)
+        saved = target.read_bytes().replace(b"keep", b"USER")
+        with self.during_staging(target, lambda: target.write_bytes(saved)):
+            result = await self.command("edit", edits=[{"old_text": "alpha", "new_text": "开头"},
+                                                       {"old_text": "beta", "new_text": "结尾"}])
+        self.assertEqual(result.status, "conflict")
+        self.assertEqual(target.read_bytes(), saved)
+        self.assertFalse(list(self.cwd.glob(".*.tf-*")))
+        self.assertIn("revision_conflict", (await self.command("edit", old_text="beta", new_text="B")).error)
+
+    async def test_reloaded_workspace_notice_keeps_the_real_directory_and_source_case(self):
+        name = "Source/fees/Rates.java"
+        path = self.seed(name)
+        await self.executor.read(name)
+        restored = Executor(cwd=str(self.cwd))
+        self.addCleanup(restored.close)
+        restored.restore_read_baselines(self.executor.snapshot_read_baselines())
+        path.write_bytes(b"edited by colleague")
+        self.assertEqual([item["path"] for item in await restored.changed_inputs()], [name])
+
+    async def test_edit_cannot_turn_a_case_alias_into_a_rename(self):
+        path = self.seed("Source/Rates.java")
+        alias = path.with_name("rates.java")
+        if not alias.exists():
+            self.seed("Source/rates.java", data=b"other\n")
+            await self.executor.read("Source/Rates.java")
+            result = await self.command("edit", "Source/Rates.java", old_text="old", new_text="new")
+            self.assertTrue(result.success)
+            self.assertEqual(alias.read_bytes(), b"other\n")
+            return
+        await self.executor.read("Source/Rates.java")
+        result = await self.command("edit", "source/rates.java", old_text="old", new_text="new")
+        self.assertTrue(result.success, result.error)
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["Rates.java"])
+        self.assertEqual(self.store.list_changes()[0]["path"], "Source/Rates.java")
+        # Undo applies the earlier bytes, never an earlier spelling.
+        path.rename(path.with_name("RATES.java"))
+        self.store.revert(result.change_id, result.revision)
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["RATES.java"])
+        self.assertEqual(path.read_bytes(), b"old\n")
+
+    @unittest.skipUnless(os.name == "nt", "Windows preserves the destination spelling during replacement")
+    async def test_case_only_rename_during_staging_survives_append(self):
+        path = self.seed("Index.csv", b"head\n")
+        await self.executor.read("Index.csv")
+        with self.during_staging(path, lambda: path.rename(path.with_name("INDEX.csv"))):
+            result = await self.command("append", "Index.csv", content="second")
+        self.assertTrue(result.success, result.error)
+        self.assertEqual([p.name for p in self.cwd.iterdir()], ["INDEX.csv"])
+        self.assertEqual(path.read_bytes(), b"head\nsecond")
+
+    async def test_copy_detects_both_a_new_destination_and_a_changed_source_during_staging(self):
+        self.executor.set_change_store(None)
+        source = self.seed(data=b"initial")
+        for name in ("source", "destination"):
+            dest = self.cwd / name
+            external = source if name == "source" else dest
+            with self.during_staging(dest, lambda: external.write_bytes(b"external")):
+                result = await self.command("copy", dest=dest.name)
+            self.assertEqual(result.status, "conflict")
+            self.assertEqual(external.read_bytes(), b"external")
+            if external == source:
+                self.assertFalse(dest.exists())
+
+    async def test_conditions_are_pinned_through_staging_including_writes_to_the_input(self):
+        self.executor.set_change_store(None)
+        gate = self.seed("review", b"approved")
+        output = self.cwd / "release"
+        with self.executor.file_checks.scope():
+            self.assertTrue((await self.executor.check_file({"path": "review", "contains": "approved"})).success)
+            with self.during_staging(output, lambda: gate.write_bytes(b"approved with changes")):
+                result = await self.command("write", output.name, content="go")
+            self.assertEqual(result.status, "conflict")
+            self.assertFalse(output.exists())
+        with self.executor.file_checks.scope():
+            await self.executor.read("review")
+            self.assertTrue((await self.executor.check_file({"path": "review", "contains": "approved"})).success)
+            self.assertTrue((await self.command("write", "review", content="published")).success)
+            self.assertEqual((await self.command("write", output.name, content="go")).status, "conflict")
+            self.assertFalse(output.exists())
+
+    async def test_changed_approval_during_intent_does_not_create_a_directory(self):
+        gate = self.seed("review", b"approved")
+        begin = self.store.begin
+
+        def revoke(*args, **kwargs):
+            receipt = begin(*args, **kwargs)
+            gate.write_bytes(b"on hold")
+            return receipt
+
+        for tool, path in (("mkdir", "dist"), ("write", "dist/out")):
+            gate.write_bytes(b"approved")
+            with self.executor.file_checks.scope(), patch.object(self.store, "begin", revoke):
+                self.assertTrue((await self.executor.check_file({"path": gate.name, "equals": "approved"})).success)
+                result = await self.command(tool, path, content="go")
+            self.assertEqual(result.status, "unknown")
+            self.assertIn("revision_conflict", result.error)
+            self.assertFalse((self.cwd / "dist").exists())
+
+    async def test_revert_rechecks_after_staging_the_old_bytes(self):
+        target = self.seed()
+        await self.executor.read(target.name)
+        result = await self.command("write", content="v2")
+        with self.during_staging(target, lambda: target.write_bytes(b"user v3")):
+            with self.assertRaisesRegex(ValueError, "revision_conflict"):
+                self.store.revert(result.change_id, result.revision)
+        self.assertEqual(target.read_bytes(), b"user v3")
+        self.assertFalse(list(self.cwd.glob(".*.tf-*")))
+
+    async def test_diff_retains_non_lf_separators_within_one_physical_line(self):
+        original = "甲\u2028乙\r丙\f旧\r\n"
+        target = self.seed(data=original.encode())
+        await self.executor.read(target.name)
+        result = await self.command("edit", old_text="旧", new_text="新")
+        diff = self.store.diff(result.change_id)["diff"]
+        self.assertIn("-" + original + "+" + original.replace("旧", "新"), diff)
+        self.assertNotIn("No newline", diff)
+
+    @unittest.skipUnless(os.name == "nt", "Windows read-only attribute")
+    async def test_read_only_target_does_not_leave_a_staged_copy(self):
+        self.executor.set_change_store(None)
+        target = self.seed()
+        target.chmod(stat.S_IREAD)
+        try:
+            await self.executor.read(target.name)
+            result = await self.command("write", content="candidate")
+            self.assertEqual(result.status_str, "failed")
+            self.assertEqual(target.read_bytes(), b"old\n")
+            self.assertFalse(target.stat().st_mode & stat.S_IWRITE)
+            self.assertFalse(list(self.cwd.glob(".*.tf-*")))
+        finally:
+            target.chmod(stat.S_IWRITE)
 
     async def test_private_snapshots_restart_diff_and_guarded_revert(self):
         path = self.seed(data=b"old without newline")

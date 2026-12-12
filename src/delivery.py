@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .changes import content_revision, read_optional_bytes
 from .executor import ExecutionResult
 
 
@@ -117,13 +118,17 @@ class VerificationResult:
         return text[:head] + f"\n...[THINKFLOW DELIVERY FEEDBACK CLIPPED {len(text) - max_chars} CHARS]...\n" + text[-tail:]
 
 
-async def verify_delivery(project_dir: Path, run: Callable[[str, Path], Awaitable[ExecutionResult]]) -> VerificationResult:
+async def verify_delivery(project_dir: Path, run: Callable[[str, Path], Awaitable[ExecutionResult | None]]
+                          ) -> VerificationResult | None:
+    """Return None if the host superseded this verification between commands."""
     result = VerificationResult(project_dir)
     commands = ["npm run build"]
     if not (project_dir / "node_modules").is_dir():
         commands.insert(0, "npm install")
     for command in commands:
         step = await run(command, project_dir)
+        if step is None:
+            return None
         result.steps.append((command, step))
         if not step.success:
             break
@@ -136,6 +141,7 @@ class DeliveryChecks:
         self.changed_paths: set[Path] = set()
         self.failures: dict[Path, VerificationResult] = {}
         self.scripts: dict[Path, str] = {}
+        self.verified_scripts: dict[Path, str] = {}
         self.prompted_scripts: dict[Path, str] = {}
 
     def observe(self, name: str, arguments: dict, result: ExecutionResult, *, cwd: str, builds: bool, scripts: bool):
@@ -148,16 +154,27 @@ class DeliveryChecks:
                 if builds:
                     self.changed_paths.add(path)
             if scripts and name != "mkdir" and path.suffix.lower() in _SCRIPT_RUNNERS:
+                self.verified_scripts.pop(path, None)
                 if path not in self.scripts:
                     self.prompted_scripts.pop(path, None)
                 self.scripts[path] = result.revision
         elif scripts and self.scripts and name == "bash" and result.exit_code == 0:
-            path = executed_script(arguments["cmd"], cwd)
-            if path is not None:
-                self.scripts.pop(path, None)
+            base = Path(cwd) / arguments["cwd"] if "cwd" in arguments else cwd
+            path = executed_script(arguments["cmd"], base)
+            if path in self.scripts:
+                self.verified_scripts[path] = self.scripts.pop(path)
+
+    def changed_scripts(self) -> dict[Path, str]:
+        """Another generator or package build may have changed an already tested file."""
+        changed = {}
+        for path, verified in self.verified_scripts.items():
+            current = content_revision(read_optional_bytes(path))
+            if current != verified:
+                changed[path] = current
+        return changed
 
     def script_feedback(self) -> str:
         paths = "\n".join(f"- {path}" for path in self.scripts)
         return ("[THINKFLOW DELIVERY VERIFY REQUIRED — 可运行脚本等待验证]\n"
-                f"{paths}\n请用 bash 工具逐个直接运行以上文件，例如 python \"脚本路径\" 或 node \"脚本路径\"。"
+                f"{paths}\n请核对脚本当前版本。用 bash 工具逐个直接运行以上文件，例如 python \"脚本路径\" 或 node \"脚本路径\"。"
                 "每次调用只运行一个脚本；失败后根据回执修复并重新运行。")

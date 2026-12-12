@@ -181,7 +181,7 @@ def compact_messages(
     prefix = [{"role": "user", "content": summary}]
     prefix.extend({"role": "user", "content": active_inputs[ref]} for ref in pinned.values())
     compacted = prefix + list(recent)
-    after_chars = estimate_message_chars(compacted)
+    after_chars = estimate_message_chars(prefix) + sum(chars[split_at:])
 
     if compacted == messages or (not force and over_chars and not over_messages and not over_tokens
                                  and after_chars >= before_chars):
@@ -285,7 +285,7 @@ def _request_lines(history, visible, budget, max_item_chars):
     def line(request):
         ref = request['ref']
         attachment = f" ({ref}:input)" if 'execution_input' in request else ''
-        return f"{ref}{attachment} | " + " ".join(_clip(request['text'], cap).split())
+        return f"{ref}{attachment} | " + _clip(request['text'], cap)
 
     opening = line(first) if first['ref'] not in visible else ""
     if len(opening) + 1 > budget:
@@ -351,15 +351,34 @@ def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int
     elif isinstance(content, list):
         content = [strip_feedback_spans(block) for block in content]
     if content not in (None, ""):
-        parts.append(f"content={_clip(_content_to_text(content), max_chars)}")
+        parts.append(f"content={_content_excerpt(content, max_chars)}")
 
     return " | ".join(parts)
 
 
-def _content_to_text(content: Any) -> str:
+def _content_excerpt(content: Any, max_chars: int) -> str:
+    # Whitespace can be the entire difference between two file revisions.
     if isinstance(content, str):
-        return " ".join(content.split())
-    return " ".join(_stable_json(content).split())
+        return _clip(content, max_chars)
+    if isinstance(content, list) and len(content) > 1 and max_chars > 2 * len(content):
+        # A native batch can have a short failure between two large results.
+        # Allocate short blocks first, then share what remains in original order.
+        blocks = [_stable_json(block) for block in content]
+        room = max_chars - len(blocks) - 1  # JSON array brackets and commas
+        for i, index in enumerate(sorted(range(len(blocks)), key=lambda j: len(blocks[j]))):
+            share = room // (len(blocks) - i)
+            block = content[index]
+            if len(blocks[index]) > share:
+                # At small shares a clipped JSON prefix can hide every ID.
+                if block.get('type') == 'tool_result' and isinstance(block.get('content'), str):
+                    kind = 'error' if block.get('is_error') else 'result'
+                    blocks[index] = f"{kind} {block['tool_use_id']}: {block['content']}"
+                elif block.get('type') == 'tool_use':
+                    blocks[index] = f"{block['name']}:{block['id']} {_stable_json(block['input'])}"
+                blocks[index] = _clip(blocks[index], share)
+            room -= len(blocks[index])
+        return '[' + ','.join(blocks) + ']'
+    return _clip(_stable_json(content), max_chars)
 
 
 def _stable_json(value: Any) -> str:

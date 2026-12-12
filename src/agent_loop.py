@@ -19,7 +19,8 @@ import time
 import uuid
 from collections import deque
 from copy import deepcopy
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from inspect import isawaitable
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -32,6 +33,7 @@ from .context import ContextManager, _command_hash
 from .conversation import ConversationContext
 from .output_store import OutputStore
 from .streaming import CheckOrder, EventType, StreamEvent, process_sse
+from .native_calls import InvalidNativeBatch, NativeCalls
 from .deepseek_dsml import DeepSeekToolFallback, has_unexecuted_markup, is_reasoning_calls_batch
 from .provider import (ProviderConfig, anthropic_thinking_options, is_deepseek, request_path,
                        openai_thinking_options, output_budget_options, prompt_cache_options)
@@ -40,13 +42,16 @@ from .task_plan import PLAN_SCHEMA, validate_plan
 from .security import SecurityPolicy
 from .compaction import CompactionConfig, CompactionStats, compact_messages, estimate_message_chars, restore_summary
 from .context_budget import estimate_message_tokens, estimate_request_tokens
-from .text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter, strip_command_blocks
+from .text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter, visible_response
 from .interfaces import ExternalInterfaces, InterfaceConfig
 from .skills import SkillConfig, SkillManager
 from .plugins import load_plugins
 from .delivery import DeliveryChecks, package_projects, verify_delivery
 from .feedback import project_file_actions, project_read_results, with_observation
-from .message_projection import ANTHROPIC_THINKING_BLOCKS, ANTHROPIC_THINKING_SOURCE, project_messages
+from .message_projection import (
+    ANTHROPIC_THINKING_BLOCKS, ANTHROPIC_THINKING_SOURCE, OPENAI_REASONING_SOURCE,
+    project_messages, project_reasoning,
+)
 from .tool_registry import (
     BUILTIN_TOOL_SPECS,
     TOOL_FLOW_BLOCKING,
@@ -79,7 +84,7 @@ MAX_EXECUTED_IDS = 4096
 CORE_NATIVE_TOOLS = frozenset({"read", "write", "edit", "bash", "python", "read_skill", "load_tools", "recall"})
 
 # Wire order is independent of JSON object key order in a saved session.
-CompletionCheck = Callable[[], str | None]
+CompletionCheck = Callable[[], str | None | Awaitable[str | None]]
 
 _RUNTIME_HEADERS = {
     'cursor': '', 'input': '\n完整输入可直接用于数据处理：',
@@ -528,6 +533,7 @@ class AgentLoop:
                 id=call_id,
                 tool="bash",
                 cmd=str(tool_input.get("cmd", "")),
+                cwd=tool_input.get("cwd"),
                 need_result=True,
             ))
             return result
@@ -653,6 +659,7 @@ class AgentLoop:
                 or not custom_tool.valid_name()
                 or not custom_tool.command
                 or registry.has(custom_tool.name)
+                or custom_tool.name in ("load_tools", "update_plan")
             ):
                 continue
             registry.register(ToolSpec(
@@ -701,6 +708,9 @@ class AgentLoop:
         if isinstance(ref, str) and ref.endswith(':receipts'):
             self.conversation.original_text(ref.removesuffix(':receipts'))
         target = self.context if isinstance(ref, str) and (ref.startswith('receipt:') or ref.endswith(':receipts')) else self.conversation
+        if target is self.context and (ref.startswith('receipt:') or target.receipt_index.pages):
+            return await asyncio.to_thread(target.recall, ref, tool_input.get('offset', 0),
+                                           tool_input.get('limit', 8000), query=tool_input.get('query'))
         return target.recall(ref, tool_input.get('offset', 0), tool_input.get('limit', 8000),
                              query=tool_input.get('query'))
 
@@ -723,18 +733,36 @@ class AgentLoop:
             arguments = {name: fields[name] for name in properties if fields.get(name) is not None}
             if command.tool == 'python':
                 arguments['code'] = command.cmd
-        denial = await self._authorize_tool(command, arguments)
-        if denial:
-            return ExecutionResult(success=False, tool=command.tool, path=command.path or "",
-                                   error=denial, exit_code=126 if command.tool == "bash" else None)
-        return await self._execute_registered(command.tool, arguments, command.id)
+        return await self._execute_registered(command, arguments, native=False)
 
     def _conditions_for(self, target: str) -> list[dict]:
         path = Path(self.executor.write_key(target))
         return [rule for entry in (path, *path.parents)
                 for rule in self._write_conditions.get(str(entry), ())]
 
-    async def _execute_registered(self, name: str, arguments: dict, call_id: str) -> ExecutionResult:
+    def _access_error(self, name: str, *, native: bool) -> str:
+        provider = self.config.provider
+        plugin = name in self.plugin_tool_names
+        if native or plugin:
+            if ((native and plugin and not provider.enable_native_tools) or name in provider.disabled_native_tools
+                    or (provider.native_tools and name not in provider.native_tools)):
+                return f"Tool is disabled in the current provider profile: {name}"
+            if plugin and native and not provider.native_tools and name not in self.additional_native_tools:
+                return f"Plugin tool is unavailable on the current native channel: {name}"
+        if self.config.security.read_only and self.tool_registry.kind(name) in (
+                TOOL_KIND_OUTPUT, TOOL_KIND_EXEC, TOOL_KIND_GENERATE):
+            return f"read-only permission mode blocks side-effect operation: {name}"
+        if self.tool_registry.has(name) and not self.tool_registry.is_available(name):
+            return f"Tool is currently unavailable: {name}"
+        return ""
+
+    async def _execute_registered(self, command: Command, arguments: dict, *, native: bool) -> ExecutionResult:
+        name, call_id = command.tool, command.id
+        spec = self.tool_registry.registration(name)
+        denial = self._access_error(name, native=native) or await self._authorize_tool(command, arguments)
+        if denial:
+            return ExecutionResult(False, name, path=command.path or "", error=denial,
+                                   exit_code=126 if name == "bash" else None)
         field = self.tool_registry.write_target(name)
         if self._write_conditions and field:
             target = arguments.get(field)
@@ -751,19 +779,25 @@ class AgentLoop:
                         if not verdict.success:
                             return ExecutionResult(False, name, path=target, status=verdict.status_str,
                                                    error="write_condition: " + verdict.error)
-                    result = await self._invoke_registered(name, arguments, call_id)
+                    result = await self._invoke_registered(name, arguments, call_id, spec, native=native)
                     if result.success:
                         self._turn_checks.add(call_id)
                     return result
-        return await self._invoke_registered(name, arguments, call_id)
+        return await self._invoke_registered(name, arguments, call_id, spec, native=native)
 
-    async def _invoke_registered(self, name: str, arguments: dict, call_id: str) -> ExecutionResult:
+    async def _invoke_registered(self, name: str, arguments: dict, call_id: str,
+                                 spec: ToolSpec | None, *, native: bool) -> ExecutionResult:
         if self.file_checks.active and self.tool_registry.kind(name) in (
                 TOOL_KIND_OUTPUT, TOOL_KIND_EXEC, TOOL_KIND_GENERATE):
             try:
                 await asyncio.to_thread(self.file_checks.verify)
             except (ValueError, OSError) as exc:
                 return ExecutionResult(False, name, status="conflict", error=str(exc))
+        # Approval and file checks may have yielded to a host reconfiguration.
+        if self.tool_registry.registration(name) is not spec:
+            return ExecutionResult(False, name, status="conflict", error=f"Tool registration changed: {name}")
+        if denial := self._access_error(name, native=native):
+            return ExecutionResult(False, name, error=denial)
         # A direct SDK registry caller receives its result immediately. Only a
         # model-issued read must wait for the next accepted request.
         token = self._model_read_id.set(call_id) if name in ("read", "grep") else None
@@ -871,12 +905,28 @@ class AgentLoop:
             protocol += '\n最后一步是确定的操作时，闭合标签后在同一次生成中直接接上答复，无需另等回执。框架确认成功后才会显示答复。'
         return "\n\n".join(part for part in (protocol, self.config.system_prompt) if part)
 
+    def _run_checkpoint(self, reason: str) -> dict:
+        pending = {"request_ref": self.conversation.current_ref, "reason": reason}
+        if self.conversation.active_refs:
+            # Steering requests are consecutive. Two references describe the
+            # whole run without copying its instructions into every checkpoint.
+            pending["first_request_ref"] = self.conversation.active_refs[0]
+        if self._completion_gap:
+            pending["missing"] = self._completion_gap
+        return pending
+
     def unfinished_request(self) -> dict | None:
         """A handoff for the latest unsettled run. No callback or permission is carried over."""
         if not self._unfinished:
             return None
         ref = self._unfinished["request_ref"]
-        records = self.context.receipts_for_request(ref)
+        first = self._unfinished.get("first_request_ref")
+        if first:
+            start, stop = int(first.split(":")[1]) - 1, int(ref.split(":")[1])
+            refs = {r["ref"] for r in self.conversation.requests[start:stop]}
+            records = [r for r in self.context.records if r.request_ref in refs]
+        else:
+            records = self.context.receipts_for_request(ref)
         writes = [r.evidence_ref for r in records
                   if r.status == "success" and self.tool_registry.write_target(r.tool)]
         unknown = [r.evidence_ref for r in records if r.status == "unknown"]
@@ -950,6 +1000,9 @@ class AgentLoop:
         complete_reads = {record.id: record.output_chars for record in self.context.records
                           if record.tool == 'read' and record.status == 'success' and not record.truncated}
         history = self._attachment_view(self._messages_with_current_runtime())
+        # Strip foreign reasoning before deciding whether it can stand in for
+        # a file body. Only content actually sent can justify deduplication.
+        history = project_reasoning(history, self._reasoning_source() if self.config.provider.format == 'openai' else None)
         include_reasoning = bool(self.config.provider.format == 'openai' and is_deepseek(self.config.provider)
                                  and self._openai_provider_tools())
         actions = project_file_actions(
@@ -1017,8 +1070,8 @@ class AgentLoop:
             }
             body.update(openai_thinking_options(p))
             if is_deepseek(p):
-                # Old snapshots may predate reasoning retention. Preserve every
-                # available field and supply an empty field for legacy turns.
+                # The endpoint expects this field even for turns with no
+                # compatible reasoning or those from older snapshots.
                 body['messages'] = [({**message, 'reasoning_content': message.get('reasoning_content', '')}
                                      if message.get('role') == 'assistant' else message)
                                     for message in full_messages]
@@ -1036,8 +1089,11 @@ class AgentLoop:
         return request_path(self.config.provider)
 
     def _anthropic_thinking_source(self) -> str | None:
+        return self._reasoning_source() if self.config.provider.format == 'anthropic' else None
+
+    def _reasoning_source(self) -> str | None:
         p = self.config.provider
-        if p.format != 'anthropic' or not p.model:
+        if not p.model:
             return None
         url = self.client.build_request('POST', self.get_request_path()).url
         if not url.host:
@@ -1104,12 +1160,11 @@ class AgentLoop:
         self._delivery_fix_count = 0
         self._delivery = DeliveryChecks()
         cancelled = False
-        failures = 0
-        turns = 0
-        requested_fixes = set()
+        # The session counts attempts, including cancelled requests. A run's
+        # budget and its finished event both count turns that returned.
+        self._completed_run_turns = 0
         self._completion_gap = ""
-        deadline = (None if self.config.max_run_seconds is None
-                    else time.monotonic() + max(0.01, self.config.max_run_seconds))
+        budget = asyncio.timeout(self.config.max_run_seconds)
         self.usage.start_run()
         try:
             # Delayed receipts describe the previous request. Freeze them before
@@ -1119,93 +1174,20 @@ class AgentLoop:
                 len(self.messages), user_input if user_request is None else user_request,
                 user_input, attachment_paths=attachment_paths)
             self.messages.append({"role": "user", "content": user_input})
-            while self.config.max_run_turns is None or turns < max(1, self.config.max_run_turns):
-                remaining = None if deadline is None else deadline - time.monotonic()
-                if remaining is not None and remaining <= 0:
-                    self.stopped_reason = "max_run_seconds"
-                    break
-                try:
-                    should_continue = await asyncio.wait_for(self._run_one_turn(), remaining)
-                except asyncio.TimeoutError:
-                    self.stopped_reason = "max_run_seconds"
-                    break
-                turns += 1
-                if self.stopped_reason == 'unconfirmed_side_effect':
-                    break
-                failures = failures + 1 if self._last_turn_failed else 0
-                if (self.config.max_consecutive_failures is not None
-                        and failures >= max(1, self.config.max_consecutive_failures)):
-                    self.stopped_reason = "max_consecutive_failures"
-                    break
-                # Admit user steering only after this response and all its tools
-                # settle. No timer, cancelled stream, or acknowledgement request.
-                turns_left = self.config.max_run_turns is None or turns < self.config.max_run_turns
-                if (self.steering_source is not None
-                        and (should_continue or not self.last_error)
-                        and turns_left
-                        and (deadline is None or time.monotonic() < deadline)):
-                    incoming = await self.steering_source()
-                    if incoming:
-                        # A new user request can cancel the original acceptance condition.
-                        checks = ()
-                        self._completion_gap = ""
-                        self._plan_continuation_progress = None
-                        self._answer_parts.clear()
-                        self._stale_edit_path = None
-                        self._final_response_effects = None
-                        self._pending_final_feedback = ""
-                        self._append_pending_injection()
-                        for item in incoming:
-                            text = item['prompt']
-                            self._admitted_ref = self.conversation.record_request(
-                                len(self.messages), item.get('user_request', text), text, continuation=True,
-                                attachment_paths=item.get('attachment_paths', ()))
-                            self.messages.append({'role': 'user', 'content': text})
-                        self.events.emit('steering_applied', messages=incoming)
-                        should_continue = True
-                if should_continue:
-                    continue
-                if self.last_error and self.stopped_reason == 'completed':
-                    self.stopped_reason = "error"
-                if self.stopped_reason != 'completed':
-                    break
-                if self._plan_continuation_progress is not None and any(
-                        step['status'] == 'blocked' for step in self.task_plan['steps']):
-                    self.stopped_reason = 'awaiting_input'
-                    break
-                if not checks:
-                    break
-                # Recheck earlier obligations after every correction.
-                for index, check in enumerate(checks):
-                    missing = check()
-                    if missing:
-                        missing = self.config.security.redact_text(self.executor.redact_output(missing))
-                    self._completion_gap = missing[:1000] if missing else ""
-                    if deadline is not None and time.monotonic() >= deadline:
-                        self.stopped_reason = 'max_run_seconds'
-                        break
-                    if missing:
-                        break
-                else:
-                    break
-                if self.stopped_reason == 'max_run_seconds':
-                    break
-                self._delivered_answer = False
-                if index in requested_fixes or (self.config.max_auto_continues is not None
-                        and self._auto_continue_count >= self.config.max_auto_continues):
-                    self.stopped_reason = 'incomplete_response'
-                    self.last_error = missing
-                    self.view.render_error(missing)
-                    break
-                if not turns_left:
-                    self.stopped_reason = 'max_run_turns'
-                    break
-                self._append_pending_injection()
-                self._pending_final_feedback = f'[THINKFLOW CONTINUE] 任务验收仍缺：{missing}\n根据已有回执继续。'
-                requested_fixes.add(index)
-                self._auto_continue_count += 1
-            else:
-                self.stopped_reason = "max_run_turns"
+            try:
+                async with budget:
+                    try:
+                        await self._run_turns(checks, budget.when())
+                    except ExecutionCancelled as exc:
+                        # In Python 3.12 asyncio.timeout only translates the
+                        # exact CancelledError type. The tool receipt is saved.
+                        if not budget.expired():
+                            raise
+                        raise asyncio.CancelledError() from exc
+            except TimeoutError:
+                if not budget.expired():
+                    raise
+                self.stopped_reason = "max_run_seconds"
             if self.stopped_reason.startswith("max_"):
                 self.last_error = f"Run stopped at configured limit: {self.stopped_reason}"
                 self.view.render_error(self.last_error)
@@ -1227,14 +1209,115 @@ class AgentLoop:
             self._unfinished = None
             if self.stopped_reason != 'completed' or self.last_error:
                 self.last_answer = None
-                self._unfinished = {"request_ref": self.conversation.current_ref, "reason": self.stopped_reason}
-                if self._completion_gap:
-                    self._unfinished["missing"] = self._completion_gap
+                self._unfinished = self._run_checkpoint(self.stopped_reason)
             self._pending_final_feedback = self._completion_gap = ""
             self._run_active = False
             self.usage.finish_run()
             self.events.emit("run_finished", cancelled=cancelled, error=self.last_error,
-                             stopped_reason=self.stopped_reason, turns=turns)
+                             stopped_reason=self.stopped_reason, turns=self._completed_run_turns)
+
+    async def _admit_steering(self) -> bool:
+        """Incorporate user input only after a whole batch or an awaited host check."""
+        if not self.steering_source or not (incoming := await self.steering_source()):
+            return False
+        self._completion_gap = ""
+        self._plan_continuation_progress = None
+        self._answer_parts.clear()
+        self._delivery = DeliveryChecks()
+        self._stale_edit_path = None
+        self._final_response_effects = None
+        self._pending_final_feedback = ""
+        self._append_pending_injection()
+        for item in incoming:
+            text = item['prompt']
+            self._admitted_ref = self.conversation.record_request(
+                len(self.messages), item.get('user_request', text), text, continuation=True,
+                attachment_paths=item.get('attachment_paths', ()))
+            self.messages.append({'role': 'user', 'content': text})
+        self.events.emit('steering_applied', messages=incoming)
+        return True
+
+    async def _run_turns(self, checks, deadline):
+        clock = asyncio.get_running_loop().time
+        failures = 0
+        requested_fixes = set()
+        while self.config.max_run_turns is None or self._completed_run_turns < self.config.max_run_turns:
+            # Synchronous hosts can consume the remaining budget without yielding.
+            if deadline is not None and clock() >= deadline:
+                self.stopped_reason = "max_run_seconds"
+                return
+            should_continue = await self._run_one_turn()
+            self._completed_run_turns += 1
+            if self.stopped_reason == 'unconfirmed_side_effect':
+                return
+            failures = failures + 1 if self._last_turn_failed else 0
+            if (self.config.max_consecutive_failures is not None
+                    and failures >= max(1, self.config.max_consecutive_failures)):
+                self.stopped_reason = "max_consecutive_failures"
+                return
+
+            turns_left = self.config.max_run_turns is None or self._completed_run_turns < self.config.max_run_turns
+            if (turns_left and (should_continue or not self.last_error)
+                    and (deadline is None or clock() < deadline) and await self._admit_steering()):
+                checks = ()
+                continue
+            if should_continue:
+                continue
+            if self.last_error and self.stopped_reason == 'completed':
+                self.stopped_reason = "error"
+            if self.stopped_reason != 'completed':
+                return
+            if self._plan_continuation_progress is not None and any(
+                    step['status'] == 'blocked' for step in self.task_plan['steps']):
+                self.stopped_reason = 'awaiting_input'
+                return
+
+            # A build is a new operation. A user correction already waiting at
+            # the model boundary takes precedence over starting that operation.
+            if self.config.delivery_verify or self.config.auto_verify_runnable_artifacts:
+                decision = await self._check_delivery(turns_left=turns_left)
+                if decision is False:
+                    return
+                if decision is True:
+                    if self._admitted_ref:
+                        checks = ()
+                    continue
+
+            # Recheck earlier deliverables after each repair. User input arriving
+            # during a slow build takes priority over an obsolete repair request.
+            for index, check in enumerate(checks):
+                missing = check()
+                if isawaitable(missing):
+                    missing = await missing
+                    if turns_left and await self._admit_steering():
+                        checks = ()
+                        break
+                if missing:
+                    missing = self.config.security.redact_text(self.executor.redact_output(missing))
+                self._completion_gap = missing[:1000] if missing else ""
+                if deadline is not None and clock() >= deadline:
+                    self.stopped_reason = 'max_run_seconds'
+                    return
+                if missing:
+                    break
+            else:
+                return
+            if not checks:
+                continue
+            self._delivered_answer = False
+            if index in requested_fixes or (self.config.max_auto_continues is not None
+                    and self._auto_continue_count >= self.config.max_auto_continues):
+                self.stopped_reason = 'incomplete_response'
+                self.last_error = missing
+                self.view.render_error(missing)
+                return
+            if not turns_left:
+                break
+            self._append_pending_injection()
+            self._pending_final_feedback = f'[THINKFLOW CONTINUE] 任务验收仍缺：{missing}\n根据已有回执继续。'
+            requested_fixes.add(index)
+            self._auto_continue_count += 1
+        self.stopped_reason = "max_run_turns"
 
     def _attachment_view(self, messages):
         config = self.config.compaction
@@ -1324,7 +1407,8 @@ class AgentLoop:
         system = self.build_system_prompt()
         delivered_reads = set() if self.executor.has_pending_reads else None
         request_format = self.config.provider.format
-        anthropic_source = self._anthropic_thinking_source()
+        reasoning_source = self._reasoning_source()
+        anthropic_source = reasoning_source if request_format == 'anthropic' else None
         if admitted and len(self.conversation.requests) > 1:
             # A restored, unsent observation can already be stale. Include only
             # pending reads retained by this projection, without promoting them.
@@ -1389,7 +1473,8 @@ class AgentLoop:
         # 2. 处理流
         abort_reason = AbortReason.NONE
         finish_reason = ""
-        traditional_tools: dict[str, dict] = {}
+        traditional_tools = NativeCalls()
+        ready_calls = []
         command_queue = CommandExecutionQueue(
             self._execute_command,
             self.context,
@@ -1424,8 +1509,8 @@ class AgentLoop:
         native_effect = False
 
         def visible_history(text):
-            return strip_command_blocks(text, allow_legacy_tags=self.config.allow_legacy_tool_tags,
-                                        plugin_tools=self.plugin_tool_names, dsml_examples=dsml is not None)
+            return visible_response(text, allow_legacy_tags=self.config.allow_legacy_tool_tags,
+                                    plugin_tools=self.plugin_tool_names, dsml_examples=dsml is not None)
 
         async def dispatch_parsed(commands, errors, channel):
             nonlocal commands_this_turn, abort_reason, parser_error_message, text_before_delivery, assistant_text
@@ -1525,61 +1610,43 @@ class AgentLoop:
                 elif event.type == EventType.UNPARSED_TOOL_MARKUP:
                     unparsed_dsml = True
 
-                # tool_use → 收集（不立即 break，继续读完流拿参数）
-                elif event.type == EventType.TOOL_USE_START:
-                    reply.write(self.text_filter.flush())
-                    if not event.tool_name or not self.tool_registry.information_only(event.tool_name):
-                        native_effect = True
-                        reply.hold(len(assistant_text))
-                    self.view.flush_text()
-                    if abort_reason == AbortReason.NONE:
-                        abort_reason = AbortReason.TOOL_USE
-                    key = f"idx:{event.tool_index}"
-                    if key not in traditional_tools:
-                        traditional_tools[key] = {
-                            "name": event.tool_name,
-                            "id": event.tool_id,
-                            "index": event.tool_index,
-                            "input": "",
-                        }
-                        tools_this_turn += 1
-                    else:
-                        if event.tool_name:
-                            traditional_tools[key]["name"] = event.tool_name
-                        if event.tool_id:
-                            traditional_tools[key]["id"] = event.tool_id
-
-                elif event.type == EventType.TOOL_USE_DELTA:
-                    key = f"idx:{event.tool_index}"
-                    if key not in traditional_tools:
-                        traditional_tools[key] = {
-                            "name": event.tool_name,
-                            "id": event.tool_id,
-                            "index": event.tool_index,
-                            "input": "",
-                        }
-                    traditional_tools[key]["input"] += event.tool_input
+                elif event.type in (EventType.TOOL_USE_START, EventType.TOOL_USE_DELTA):
+                    if not body.get("tools"):
+                        raise InvalidNativeBatch("本轮请求未开放原生工具")
+                    traditional_tools.feed(event)
+                    if event.type == EventType.TOOL_USE_START or len(traditional_tools) > tools_this_turn:
+                        reply.write(self.text_filter.flush())
+                        if not event.tool_name or not self.tool_registry.information_only(event.tool_name):
+                            native_effect = True
+                            reply.hold(len(assistant_text))
+                        self.view.flush_text()
+                        tools_this_turn = len(traditional_tools)
+                        if abort_reason == AbortReason.NONE:
+                            abort_reason = AbortReason.TOOL_USE
 
                 # 消息结束
                 elif event.type == EventType.MESSAGE_STOP:
                     finish_reason = event.finish_reason or ""
+                    if finish_reason in ("content_filter", "refusal", "pause_turn"):
+                        self.last_error = f"供应商提前终止了当前响应（{finish_reason}），待处理的原生调用未执行。"
+                        self.view.render_error(self.last_error)
+                        abort_reason = AbortReason.ERROR
+                        break
                     await dispatch_channel(thinking_command_gate.flush(), self.parser, "thinking")
                     await dispatch_channel(self.text_command_gate.flush(), self.text_parser, "text")
                     # A native call start is not proof of complete arguments.
                     # Discard the unfinished native batch on length; text effects
                     # already executed still have their own durable receipts.
-                    if finish_reason in ('length', 'max_tokens') and abort_reason in (AbortReason.NONE, AbortReason.TOOL_USE):
+                    if (finish_reason in ('length', 'max_tokens', 'model_context_window_exceeded')
+                            and abort_reason in (AbortReason.NONE, AbortReason.TOOL_USE)):
                         abort_reason = AbortReason.LENGTH
+                    elif abort_reason == AbortReason.TOOL_USE:
+                        ready_calls = traditional_tools.finish(anthropic_content)
                     if abort_reason != AbortReason.NONE:
                         break
                     reply.write(self.text_filter.flush())
                     self.view.flush_text()
-                    if abort_reason == AbortReason.NONE:
-                        abort_reason = (
-                            AbortReason.LENGTH
-                            if finish_reason in ("length", "max_tokens")
-                            else AbortReason.END_TURN
-                        )
+                    abort_reason = AbortReason.END_TURN
                     break  # 流结束，跳出循环
 
                 elif event.type == EventType.ERROR:
@@ -1588,6 +1655,10 @@ class AgentLoop:
                     abort_reason = AbortReason.ERROR
                     break
 
+        except InvalidNativeBatch as exc:
+            parser_error_message = f"{exc}，整个原生批次未执行。请使用独立编号重新提交完整调用。"
+            self.events.emit('provider_protocol_error', kind='invalid_native_batch')
+            abort_reason = AbortReason.TOOL_FAILED
         except httpx.TransportError as e:
             self.last_error = f"stream interrupted: {e}"
             self.view.render_info(f"连接中断，将尝试续写: {e}")
@@ -1678,11 +1749,12 @@ class AgentLoop:
         if abort_reason == AbortReason.END_TURN:
             gate = MarkdownFenceCommandGate()
             plain_text = gate.feed(clean_text) + gate.flush()
+            candidate = clean_text.strip()
             # During recovery, a response made entirely of unprefixed tool
             # markup is an attempted action. It has produced no new receipt.
             if ((recovering or self._final_response_effects is not None) and not self.config.allow_legacy_tool_tags
-                    and clean_text.startswith('<') and plain_text.strip() == clean_text
-                    and self._CMD_TAG_RE.match(clean_text)):
+                    and candidate.startswith('<') and plain_text.strip() == candidate
+                    and self._CMD_TAG_RE.match(candidate)):
                 legacy_view = SafeTextStreamFilter(allow_legacy_tags=True)
                 unexecuted_tags = not (legacy_view.feed(clean_text) + legacy_view.flush()).strip()
             reasoning_batch = (dsml is not None and not commands_this_turn
@@ -1723,24 +1795,18 @@ class AgentLoop:
                 message = {"role": "assistant", "content": clean_text}
                 if refs:
                     message["_thinkflow_actions"] = refs
-                if self.config.provider.format == 'openai' and (assistant_reasoning or is_deepseek(self.config.provider)):
+                if assistant_reasoning or is_deepseek(self.config.provider):
                     message['reasoning_content'] = assistant_reasoning
+                    message[OPENAI_REASONING_SOURCE] = reasoning_source
                 self.messages.append(message)
 
         if abort_reason == AbortReason.TOOL_USE:
-            if anthropic_content is not None:
-                raw_inputs = {tool['id']: tool['input'] for tool in traditional_tools.values()}
-                traditional_tools = {block['id']: {
-                    'id': block['id'], 'name': block['name'],
-                    'input': raw_inputs[block['id']] or json.dumps(block['input'], ensure_ascii=False),
-                } for block in anthropic_content if block['type'] == 'tool_use'}
-            if traditional_tools:
-                await self._handle_traditional_tools(list(traditional_tools.values()),
-                                                     assistant_text=clean_text, reasoning=assistant_reasoning,
-                                                     assistant_content=anthropic_content,
-                                                     anthropic_source=anthropic_source,
-                                                     delivery=reply if native_effect else None,
-                                                     prefix=visible_history(assistant_text[:reply.cut]) if native_effect else "")
+            await self._handle_traditional_tools(ready_calls,
+                                                 assistant_text=clean_text, reasoning=assistant_reasoning,
+                                                 assistant_content=anthropic_content,
+                                                 reasoning_source=reasoning_source,
+                                                 delivery=reply if native_effect else None,
+                                                 prefix=visible_history(assistant_text[:reply.cut]) if native_effect else "")
             if parser_error_message:
                 self.messages.append({"role": "user", "content":
                     f"原生工具之后的文本命令格式错误，未执行：{parser_error_message}。请根据回执继续。"})
@@ -1807,6 +1873,12 @@ class AgentLoop:
                         "请从刚才中断的位置继续。不要重复已输出内容；如果命令标签被截断，"
                         "请重新输出完整的 canonical tf- 命令标签并使用新的 id。"
                     )
+                elif finish_reason == "model_context_window_exceeded":
+                    self.compact(force=True)
+                    continue_message = (
+                        "[THINKFLOW CONTINUE — 已到达模型上下文窗口上限]\n"
+                        "从未完成处继续。按需用 recall 查原文，保留已完成操作，截断的命令请用新编号完整提交。"
+                    )
                 else:
                     continue_message = (
                         "[THINKFLOW CONTINUE — 上一轮输出因为 max_tokens 被截断]\n"
@@ -1851,18 +1923,14 @@ class AgentLoop:
                 self.context.clear_flags()
                 return True
             turn_records = self.context.records[record_start_index:]
-            if self.config.delivery_verify or self.config.auto_verify_runnable_artifacts:
-                decision = await self._check_delivery()
-                if decision is not None:
-                    return decision
             if turn_records:
                 self.view.render_tool_summary(turn_records)
             self.context.clear_flags()
             if self._continue_open_plan(turn_records):
                 return True
-            has_answer = bool(clean_text)
+            has_answer = bool(clean_text.strip())
             if has_answer and text_before_delivery:
-                has_answer = bool(visible_history(assistant_text[text_before_delivery:]))
+                has_answer = bool(visible_history(assistant_text[text_before_delivery:]).strip())
             if (self.config.require_final_response and self.stopped_reason == 'completed'
                     and (unexecuted_tags or not has_answer)):
                 effects = self._completed_effects(turn_records)
@@ -1929,26 +1997,37 @@ class AgentLoop:
             "继续时请发出实际工具调用；需要用户决定或暂停时，将当前步骤标记为 blocked。")
         return True
 
-    async def _run_delivery_step(self, cmd: str, directory: Path) -> ExecutionResult:
-        command = Command(id=f"delivery-{uuid.uuid4().hex}", tool="bash", path=str(directory), cmd=cmd)
-        denial = await self._authorize_tool(command, {"cmd": cmd, "cwd": str(directory)})
-        if denial:
-            return ExecutionResult(False, tool="bash", error=denial, exit_code=126)
-        return await self.executor.execute(command, bash_cwd=str(directory))
+    async def _check_delivery(self, *, turns_left: bool) -> bool | None:
+        checked = False
 
-    async def _check_delivery(self) -> bool | None:
+        async def run_step(cmd: str, directory: Path):
+            nonlocal checked
+            # The first poll normally happened after the model turn. Even at
+            # the turn limit, stop before admitting another build command.
+            if (checked or not turns_left) and await self._admit_steering():
+                return None
+            checked = True
+            command = Command(id=f"delivery-{uuid.uuid4().hex}", tool="bash", cwd=str(directory), cmd=cmd)
+            return await self._execute_command(command, channel="delivery")
+
         checks = self._delivery
         projects = package_projects(self.executor.cwd, checks.changed_paths)
         checks.changed_paths.clear()
         failed_again = False
         for project in projects:
-            result = await verify_delivery(project, self._run_delivery_step)
+            result = await verify_delivery(project, run_step)
+            if result is None:
+                return True
+            if self._stop_for_uncertain_effect(self.context.records[-1:]):
+                return False
             if result.success:
                 checks.failures.pop(project, None)
             else:
                 checks.failures[project] = result
                 failed_again = True
 
+        if checked and turns_left and await self._admit_steering():
+            return True
         if checks.failures:
             if failed_again and self._delivery_fix_count < self.config.max_delivery_fix_attempts:
                 self._delivery_fix_count += 1
@@ -1964,6 +2043,17 @@ class AgentLoop:
             self.view.render_error(self.last_error)
             return False
 
+        if checks.verified_scripts:
+            try:
+                changed = await asyncio.to_thread(checks.changed_scripts)
+            except (ValueError, OSError) as exc:
+                self.stopped_reason = "delivery_verification_failed"
+                self.last_error = f"无法核对脚本最终版本：{exc}"
+                self.view.render_error(self.last_error)
+                return False
+            for path, revision in changed.items():
+                del checks.verified_scripts[path]
+                checks.scripts[path] = revision
         if checks.scripts:
             if (self.config.max_auto_continues is not None
                     and self._auto_continue_count >= self.config.max_auto_continues):
@@ -2126,6 +2216,8 @@ class AgentLoop:
     def _command_detail(command: Command) -> str:
         if command.tool == "copy" and command.path and command.dest:
             return f"{command.path} -> {command.dest}"
+        if command.cwd:
+            return f"[{command.cwd}] {command.cmd or ''}"
         return command.path or command.dest or command.cmd or command.ref or ""
 
     def _tool_event(self, kind: str, command: Command, channel: str, result=None, tool_input=None):
@@ -2138,7 +2230,7 @@ class AgentLoop:
             "flow": (TOOL_FLOW_BLOCKING if channel == 'native' and self.tool_registry.flow(command.tool) == TOOL_FLOW_DELAYED
                      else self.tool_registry.flow(command.tool)),
             "risk": self.tool_registry.risk(command.tool),
-            "path": command.path or "", "dest": command.dest or "",
+            "path": command.cwd or command.path or "", "dest": command.dest or "",
             "need_result": command.need_result,
             "input_hash": self._command_fingerprints.get(command.id, _command_hash(command)),
             "cmd": self.config.security.redact_text(command.cmd or "")[:2000],
@@ -2156,20 +2248,15 @@ class AgentLoop:
         self.events.emit(kind, **payload)
 
     async def _authorize_tool(self, command: Command, tool_input: dict) -> str:
-        if command.tool in self.plugin_tool_names:
-            if command.tool not in self._available_native_tools():
-                return f"Plugin tool is disabled in the current provider profile: {command.tool}"
-            if self.config.security.read_only:
-                return f"read-only permission mode blocks side-effect operation: {command.tool}"
         error = self._approval_error(command.tool)
         if not error:
             return ""
         self.events.emit("approval_required", id=command.id, tool=command.tool,
-                         path=command.path or "", risk=self.tool_registry.risk(command.tool),
+                         path=command.cwd or command.path or "", risk=self.tool_registry.risk(command.tool),
                          flow=self.tool_registry.flow(command.tool))
         if self.approval_handler is None:
             return error
-        if await self.approval_handler(command.tool, tool_input):
+        if await self.approval_handler(command.tool, deepcopy(tool_input)):
             return ""
         return f"[THINKFLOW APPROVAL DENIED] tool={command.tool}; no side effect was executed."
 
@@ -2260,6 +2347,11 @@ class AgentLoop:
             result.read_note = (result.read_note + "\n[冲突后已重新读取。请据此核对改动，不要重复读取已提供的范围。]").lstrip()
         self.context.record(command, result, flow=self.tool_registry.flow(command.tool),
                             risk=self.tool_registry.risk(command.tool))
+        if channel == "delivery":
+            # The host summarizes failures itself. Keep the original receipt
+            # queryable without injecting build logs into another generation.
+            self.context.records[-1].injected = 1
+            self.context.clear_flags()
         if command.tool == "check" and result.success:
             self._turn_checks.add(command.id)
         self._tool_event("tool_completed", command, channel, result)
@@ -2279,12 +2371,12 @@ class AgentLoop:
         return False
 
     async def _handle_traditional_tools(self, tool_calls: list[dict], *, assistant_text='', reasoning='',
-                                        assistant_content=None, anthropic_source=None, delivery=None, prefix=""):
+                                        assistant_content=None, reasoning_source=None, delivery=None, prefix=""):
         """处理传统 tool_use（read 等），支持分片参数和多工具并发返回。"""
         # Tool-event snapshots retain signed state before execution. Until all
         # results exist, omit tool_use blocks so interruption leaves no orphan calls.
         checkpoint = delivery.prefix_blocks(assistant_content) if delivery else assistant_content
-        assistant_message = self._append_anthropic_content(checkpoint, anthropic_source)
+        assistant_message = self._append_anthropic_content(checkpoint, reasoning_source)
         normalized = []
         results = []
         batch_failed = False
@@ -2297,12 +2389,16 @@ class AgentLoop:
             raw_input = tool_data.get("input", "")
             input_error = ""
             try:
-                if tool_name in ("check", "edit"):
+                if tool_name in ("check", "edit") and not self.tool_registry.is_override(tool_name):
                     tool_input = decode_file_arguments(raw_input or "{}")
                 else:
                     tool_input = json.loads(raw_input) if raw_input else {}
                 if not isinstance(tool_input, dict):
                     raise ValueError("tool input must be a JSON object")
+                if "\\u" in raw_input:
+                    # The inner JSON can itself escape a lone UTF-16 unit.
+                    # Reject it before computing an id or changing a file.
+                    json.dumps(tool_input, ensure_ascii=False).encode("utf-8")
             except (ValueError, TypeError) as exc:
                 tool_input = {}
                 input_error = f"Invalid tool arguments: {exc}"
@@ -2351,7 +2447,8 @@ class AgentLoop:
             self.messages.append({
                 "role": "assistant",
                 "content": assistant_text or None,
-                **({'reasoning_content': reasoning} if reasoning or is_deepseek(self.config.provider) else {}),
+                **({'reasoning_content': reasoning, OPENAI_REASONING_SOURCE: reasoning_source}
+                   if reasoning or is_deepseek(self.config.provider) else {}),
                 "tool_calls": [
                     {
                         "id": item["id"],
@@ -2440,21 +2537,27 @@ class AgentLoop:
         actual_flow = self.tool_registry.flow(tool_name)
         if actual_flow == TOOL_FLOW_DELAYED:
             actual_flow = TOOL_FLOW_BLOCKING
+        builtin = tool_name in TOOLS and not self.tool_registry.is_override(tool_name)
         fields = {}
         for key in ("path", "dest", "cmd", "content", "old_text", "new_text", "ref", "query"):
             value = tool_input.get(key)
             fields[key] = value if isinstance(value, str) else None
-            if tool_name in TOOLS and value is not None and not isinstance(value, str):
+            if builtin and value is not None and not isinstance(value, str):
                 input_error = input_error or f"Invalid tool arguments: {key} must be a string"
         command = Command(id=tool_id or f"native_{self._turn_count}_{len(self.context.records)}",
                           tool=tool_name, need_result=True, **fields)
-        if tool_name == 'edit':
+        if builtin and tool_name in ("bash", "python") and "cwd" in tool_input:
+            if isinstance(tool_input["cwd"], str):
+                command.cwd = tool_input["cwd"]
+            else:
+                input_error = input_error or "Invalid tool arguments: cwd must be a string"
+        if builtin and tool_name == 'edit':
             command.match = tool_input.get('match')
             command.edits = tool_input.get('edits')
-        if tool_name == 'recall':
+        if builtin and tool_name == 'recall':
             command.offset = tool_input.get('offset', 0)
             command.limit = tool_input.get('limit', 8000)
-        elif tool_name == 'read':
+        elif builtin and tool_name == 'read':
             if isinstance(tool_input.get('glob'), str):
                 command.glob = tool_input['glob']
             command.offset = tool_input.get('offset')
@@ -2462,7 +2565,7 @@ class AgentLoop:
             for key in ('offset', 'limit'):
                 if key in tool_input and (type(tool_input[key]) is not int or tool_input[key] < 1):
                     input_error = input_error or f"Invalid tool arguments: read {key} must be a positive integer"
-        if tool_name == "python":
+        if builtin and tool_name == "python":
             code = tool_input.get("code")
             command.cmd = code if isinstance(code, str) else None
             if not isinstance(code, str):
@@ -2485,21 +2588,11 @@ class AgentLoop:
         self._remember_command(command.id, fingerprint)
         self._tool_event("tool_started", command, "native", tool_input=tool_input)
         try:
-            read_only_denial = (
-                self.config.security.read_only and
-                self.tool_registry.kind(tool_name) in (TOOL_KIND_OUTPUT, TOOL_KIND_EXEC, TOOL_KIND_GENERATE)
-            )
-            protocol_error = self._native_protocol_error(tool_name)
-            if tool_name in self.plugin_tool_names and tool_name not in self._enabled_native_tool_names():
-                protocol_error = f"Plugin tool is unavailable on the current native channel: {tool_name}"
-            error = input_error or protocol_error or (
-                f"read-only permission mode blocks side-effect operation: {tool_name}" if read_only_denial
-                else await self._authorize_tool(command, tool_input)
-            )
+            error = input_error or self._native_protocol_error(tool_name)
             if error:
                 result = ExecutionResult(success=False, tool=tool_name, error=error)
             else:
-                result = await self._execute_registered(tool_name, tool_input, command.id)
+                result = await self._execute_registered(command, tool_input, native=True)
         except asyncio.CancelledError as exc:
             result = (exc.result if isinstance(exc, ExecutionCancelled) else
                       ExecutionResult(success=False, tool=tool_name, status="cancelled",
@@ -2550,6 +2643,8 @@ class AgentLoop:
                 parts.append(f"error: {result.error or 'bash failed'}")
             if result.truncated:
                 parts.append("[THINKFLOW TRUNCATED] 输出已截断。")
+            if result.archive_error or result.read_note:
+                parts.append(result.archive_error or result.read_note)
             if notice:
                 parts.append(notice)
             return "\n".join(parts)
@@ -2581,9 +2676,7 @@ class AgentLoop:
         """导出可恢复会话状态。"""
         pending = self._unfinished
         if self._run_active and self.conversation.current_ref:
-            pending = {"request_ref": self.conversation.current_ref, "reason": "interrupted"}
-            if self._completion_gap:
-                pending["missing"] = self._completion_gap
+            pending = self._run_checkpoint("interrupted")
         return {
             "version": 1,
             "session_id": self.session_id,
@@ -2616,6 +2709,8 @@ class AgentLoop:
             raise ValueError("会话消息格式损坏。")
         conversation = ConversationContext.from_dict(data.get('conversation', {}))
         unfinished = deepcopy(data.get("unfinished"))
+        if unfinished and conversation.active_refs and conversation.current_ref == unfinished['request_ref']:
+            unfinished.setdefault("first_request_ref", conversation.active_refs[0])
         stopped_reason = unfinished["reason"] if unfinished else ""
         restore_summary(messages, conversation, self.config.compaction)
         plan = validate_plan(data.get('task_plan', {'explanation': '', 'steps': []}))
@@ -2666,3 +2761,5 @@ class AgentLoop:
         self._turn_checks.clear()
         self.parser.reset()
         self.text_parser.reset()
+        if (store := getattr(self, "session_store", None)) is not None:
+            store.accept_snapshot(data)

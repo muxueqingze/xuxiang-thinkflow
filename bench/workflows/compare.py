@@ -14,37 +14,95 @@ from .run import Meter, PROJECTS, ROOT, SCOPE, stage_count, workflow
 
 
 def pi_workflow(folder, case, key):
+    cli_workflow(folder, case, key, "pi")
+
+
+def _installed_reply(path):
+    # Read the installed client's saved response, without terminal chrome.
+    from src.session import SessionStore, transcript_text
+    from src.text_filter import visible_response
+    saved = SessionStore(str(path)).load(settle_intents=False)
+    last = saved["messages"][-1]
+    requests = saved["conversation"]["requests"]
+    records = [r for r in saved["context"]["records"] if r.get("request_ref") == requests[-1]["ref"]]
+    text = transcript_text(last["content"]) if last["role"] == "assistant" else ""
+    raw = dict(answer=visible_response(text, allow_legacy_tags=False),
+               reason=saved.get("unfinished", {}).get("reason", "stop"),
+               tools=[r["tool"] for r in records], tool_errors=sum(r["status"] != "success" for r in records))
+    return saved["session_id"], len(requests), raw
+
+
+def cli_workflow(folder, case, key, name, *, installed=None):
+    if name not in ("pi", "opencode", "thinkflow") or (name == "thinkflow" and not installed):
+        raise ValueError(name)
     work = folder / "project"
     work.mkdir(parents=True)
     sessions = folder / "session"
     sessions.mkdir()
-    identity = str(uuid.uuid4())
+    identity = str(uuid.uuid4()) if name == "pi" else None
+    port = 0
     for number in range(1, stage_count(case) + 1):
         directory = folder / str(number)
         prompt = PROJECTS[case].prepare(work, number) + SCOPE
         meter = Meter(key, directory / "meter.json", model=MODEL, upstream=ENDPOINT, max_requests=12,
                       max_seconds=240, max_tokens=OUTPUT, thinking="enabled")
-        url = meter.start()
+        url = meter.start(port=port)
+        port = meter.server.server_port
         try:
-            command, env = client("pi", directory, url, meter.token)
-            i = command.index("--no-session")
-            command[i:i+1] = ["--session-dir", str(sessions), "--session-id", identity]
+            # OpenCode stores sessions under its profile. Pi supports a
+            # dedicated session directory independent of the transport profile.
+            command, env = client(name, sessions if name == "opencode" else directory, url, meter.token)
+            if name == "thinkflow":
+                env["THINKFLOW_API_KEY"] = meter.token
+                prompt_file = directory / "task.txt"
+                prompt_file.write_bytes(prompt.encode())
+                command = [str(Path(installed).resolve()), "--session", str(sessions / "live.json"),
+                           "--prompt-file", str(prompt_file), "--base-url", url, "--provider", "openai",
+                           "--model", MODEL, "--stream-usage", "--no-native-tools", "--no-context",
+                           "--bash-policy", "off", "--set", "interfaces.skills.enabled=false",
+                           "--set", "thinking_mode=enabled", "--set", "reasoning_effort=high",
+                           "--set", "max_run_turns=12", "--set", "max_run_seconds=240"]
+                if number > 1:
+                    command.append("--resume")
+            elif name == "pi":
+                i = command.index("--no-session")
+                command[i:i+1] = ["--session-dir", str(sessions), "--session-id", identity]
+            elif identity:
+                i = command.index("--title")
+                command[i:i+2] = ["--session", identity]
             start = time.monotonic()
-            process = subprocess.run(command, cwd=work, env=env, input=prompt.encode(), capture_output=True,
+            process = subprocess.run(command, cwd=work, env=env,
+                                     input=b"" if name == "thinkflow" else prompt.encode(), capture_output=True,
                                      timeout=260, creationflags=subprocess.CREATE_NO_WINDOW)
             elapsed = round(time.monotonic() - start, 3)
         finally:
             counts = meter.finish()
-        if process.returncode:
-            raise RuntimeError(f"Pi exited {process.returncode} at stage {number}")
-        paths = list(sessions.rglob("*.jsonl"))
-        if len(paths) != 1:
-            raise RuntimeError(f"Expected one Pi session, got {len(paths)}")
-        entries = [json.loads(line) for line in paths[0].read_text(encoding="utf-8").splitlines()]
-        users = sum(item.get("message",{}).get("role") == "user" for item in entries)
-        if users != number or entries[0].get("id") != identity:
-            raise RuntimeError("Pi session did not preserve the expected history.")
-        raw = result_for("pi", process.stdout)
+        if process.returncode and name != "thinkflow":
+            raise RuntimeError(f"{name} exited {process.returncode} at stage {number}")
+        if name == "thinkflow":
+            actual, users, raw = _installed_reply(sessions / "live.json")
+            identity = identity or actual
+            if process.returncode and raw["reason"] == "stop":
+                raise RuntimeError(f"ThinkFlow exited {process.returncode} at stage {number}")
+        elif name == "pi":
+            paths = list(sessions.rglob("*.jsonl"))
+            if len(paths) != 1:
+                raise RuntimeError(f"Expected one Pi session, got {len(paths)}")
+            with paths[0].open(encoding="utf-8") as log:
+                actual = json.loads(next(log))["id"]
+                users = sum(json.loads(line).get("message", {}).get("role") == "user" for line in log)
+        else:
+            ids = {e["sessionID"] for line in process.stdout.split(b"\n") if line.startswith(b"{")
+                   and "sessionID" in (e := json.loads(line))}
+            if len(ids) != 1 or not meter.requests:
+                raise RuntimeError(f"OpenCode session unavailable at stage {number}")
+            actual = ids.pop()
+            identity = identity or actual
+            users = meter.requests[0]["user_messages"]
+        if users != number or actual != identity:
+            raise RuntimeError(f"{name} session did not preserve the expected history at stage {number}.")
+        if name != "thinkflow":
+            raw = result_for(name, process.stdout)
         reply = raw.pop("answer")
         checks = PROJECTS[case].grade(work, number, reply)
         result = dict(stage=number, case=case, provider="glm", requested_model=MODEL, prior_requests=users-1,
@@ -53,20 +111,23 @@ def pi_workflow(folder, case, key):
                       models=sorted({r.get("response_model", "") for r in meter.requests}), **counts)
         result["passed"] = raw["reason"] == "stop" and all(checks.values())
         (directory/"result.json").write_text(json.dumps(result), encoding="utf-8")
-        print(case, "pi", number, result["passed"], checks["disk"], counts["api_requests"], flush=True)
+        print(case, name, number, result["passed"], checks["disk"], counts["api_requests"], flush=True)
         if not counts["usage_complete"] or result["models"] != [MODEL]:
-            raise RuntimeError("Pi usage or model mismatch.")
+            raise RuntimeError(f"{name} usage or model mismatch.")
 
 
 def paired(folder, key, cases=("handoff", "holdout", "transfer")):
     for case in cases:
-        if case not in ("handoff", "holdout", "transfer", "season", "maintenance"):
+        if case not in ("handoff", "holdout", "transfer", "season", "maintenance", "shipment", "reel"):
             raise ValueError(case)
         order = ("thinkflow", "pi") if case == "holdout" else ("pi", "thinkflow")
+        if case in ("shipment", "reel"):
+            order += ("opencode",)
         for harness in order:
             task = folder / f"{harness}-{case}-glm"
-            if harness == "pi":
-                pi_workflow(task, case, key)
+            installed = os.environ.get("TF_WORKFLOW_CLI") if harness == "thinkflow" else None
+            if harness != "thinkflow" or installed:
+                cli_workflow(task, case, key, harness, installed=installed)
             else:
                 workflow(task, case, ["glm"]*stage_count(case), {"glm": key}, ROOT, compact=False)
 

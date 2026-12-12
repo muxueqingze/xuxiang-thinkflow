@@ -24,6 +24,8 @@ from .provider import normalize_max_tokens, thinking_kind, thinking_setting, thi
 from .model_registry import merge_active_provider
 from .configuration import RUNTIME_CONFIG_FIELDS, validate_runtime_settings
 from .desktop_terminal import DesktopTerminals
+from .desktop_journal import pending_intents
+from .message_projection import project_reasoning
 from .desktop_receipts import receipt_view
 from .desktop_catalog import runtime_catalog, read_catalog_skill
 from .session import SessionStore
@@ -72,6 +74,8 @@ class DesktopService:
         self._last_event_state = 0.0
         self._shutdown = False
         self._secrets: set[str] = set()
+        self._receipt_cache: dict[str, dict] = {}
+        self._receipt_secrets = frozenset()
         self.terminals = DesktopTerminals(self.emit, self._clean, self._secrets.copy)
         self.stream_id = uuid.uuid4().hex
         self.seq = 0
@@ -85,17 +89,34 @@ class DesktopService:
         self._closing = False
         self._workspace_mutating = False
 
-    def _clean(self, value):
+    def _clean(self, value, secrets=None):
         # Exact configured secrets never enter events, persisted snapshots or exports.
+        if secrets is None:
+            secrets = sorted(self._secrets, key=len, reverse=True)
         if isinstance(value, str):
-            for key in sorted(self._secrets, key=len, reverse=True):
+            for key in secrets:
                 value = value.replace(key, "[REDACTED]")
             return value
         if isinstance(value, dict):
-            return {k: self._clean(v) for k, v in value.items() if k != "api_key"}
+            return {k: self._clean(v, secrets) for k, v in value.items() if k != "api_key"}
         if isinstance(value, list):
-            return [self._clean(v) for v in value]
+            return [self._clean(v, secrets) for v in value]
         return value
+
+    def _clean_checkpoint(self, snapshot):
+        # A live record can change after injection or clipping. Only reuse an
+        # exact match to the last detached, redacted value under the same keys.
+        records = snapshot["context"].pop("records")
+        clean = self._clean(snapshot)
+        previous = self._receipt_cache if self._receipt_secrets == self._secrets else {}
+        retained = []
+        for record in records:
+            prior = previous.get(record["evidence_ref"])
+            retained.append(prior if prior == record else self._clean(record))
+        clean["context"]["records"] = retained
+        self._receipt_cache = {record["evidence_ref"]: record for record in retained}
+        self._receipt_secrets = frozenset(self._secrets)
+        return clean
 
     def _emit(self, event):
         self.seq += 1
@@ -161,7 +182,7 @@ class DesktopService:
             "queue_pause_reason": self.queue_pause_reason,
             "stream_id": self.stream_id, "seq": self.seq,
         }
-        self.store.save(self._clean(snapshot), history=history, incremental=incremental)
+        self.store.save(self._clean_checkpoint(snapshot), history=history, incremental=incremental)
         self._durable_inputs = copy.deepcopy(self.input_commands)
         self._unsaved_result = False
 
@@ -187,13 +208,14 @@ class DesktopService:
                 # A syntactically valid snapshot can still contain unusable runtime
                 # state. Check presentation inputs before closing the current agent.
                 candidate.message_stats()
-                candidate.usage.to_dict()["totals"]
+                candidate.usage.totals()
         except Exception:
             await candidate.close()
             raise
         if self.agent and close_previous:
             await self.agent.close()
         self.agent = candidate
+        self._receipt_cache.clear()
 
     def _on_agent_event(self, event):
         kind = event.get("type")
@@ -295,7 +317,7 @@ class DesktopService:
         ledger = []
         context = {"messages": 0, "chars": 0, "compactions": 0}
         if self.agent:
-            totals = self.agent.usage.to_dict()["totals"]
+            totals = self.agent.usage.totals()
             usage = {**totals, "commands": len(self.agent.context.records) + self.agent.context.archived_records,
                      "reported": totals['usage_complete']}
             fields = ("id", "tool", "path", "dest", "status", "flow", "risk", "error",
@@ -450,31 +472,8 @@ class DesktopService:
         self._save()
 
     def _unresolved_intents(self, session_id=None, *, snapshot=None):
-        pending = {}
         journal_path = self._session_path(session_id).with_suffix(".jsonl") if session_id else self.journal_path
-        if not journal_path.exists():
-            return []
-        with journal_path.open("rb") as stream:
-            for line in stream:
-                if not line.endswith(b"\n"):
-                    break
-                try:
-                    event = json.loads(line)
-                    if not isinstance(event, dict):
-                        raise ValueError("执行日志条目不是对象")
-                except ValueError:
-                    pending["journal"] = {"tool": "unknown", "path": "执行日志尾部损坏，须核对工作区"}
-                    continue
-                key = f"{event.get('channel', 'stream')}:{event.get('id', '')}"
-                if event.get("type") == "tool_started":
-                    pending[key] = event
-                elif event.get("type") == "tool_completed":
-                    if event.get("status") in ("cancelled", "unknown"):
-                        pending[key] = {**pending.get(key, {}), **event}
-                    else:
-                        pending.pop(key, None)
-                elif event.get("type") == "recovery_acknowledged":
-                    pending.clear()
+        pending = pending_intents(journal_path)
         if pending and snapshot is None:
             snapshot = SessionStore(str(journal_path.with_suffix(".json")), cwd=self.cwd).load()
         if snapshot is not None:
@@ -487,7 +486,7 @@ class DesktopService:
                 receipt = receipts.get(event.get("id"), {})
                 # Agent receipts precede completion appends. UI reverts have no
                 # ledger receipt; cancelled/unknown results still need review.
-                if (event.get("type") == "tool_started" and event.get("channel") in ("text", "native", "refresh")
+                if (event.get("type") == "tool_started" and event.get("channel") in ("text", "native", "refresh", "delivery")
                         and receipt.get("status") in ("success", "failed", "conflict")
                         and fingerprints.get(event.get("id")) == event.get("input_hash")):
                     self._journal({**event, "type": "tool_completed", "status": receipt["status"]},
@@ -584,7 +583,8 @@ class DesktopService:
         path = Path(params.get("cwd", "")).expanduser()
         if not path.is_absolute() or not path.is_dir():
             raise ValueError("请选择存在的绝对目录。")
-        self._save()
+        if self._unsaved_result:
+            self._save()
         previous_cwd, previous_warning = self.cwd, self.navigation_warning
         self.cwd = str(path.resolve())
         changed = os.path.normcase(previous_cwd) != os.path.normcase(self.cwd)
@@ -635,7 +635,10 @@ class DesktopService:
         if meta.get("cwd") != self.cwd:
             raise ValueError("该会话不属于当前工作区。")
         snapshot["desktop"] = {**meta, **changes}
-        store.save(self._clean(snapshot), history=False)
+        # Reading the new title must not let a stale active agent adopt a
+        # different writer's history and overwrite it on its next turn.
+        writer = self.store if identifier == self.session_id else store
+        writer.save(self._clean(snapshot), history=False)
         if identifier == self.session_id:
             for name, value in changes.items():
                 setattr(self, name, value)
@@ -912,46 +915,62 @@ class DesktopService:
             self.last_error = str(exc)
             self._emit({"type": "error", "message": str(exc)})
         finally:
-            try:
-                self.recovery = self._unresolved_intents()
-            except (OSError, ValueError, TypeError, AttributeError):
-                self.recovery = [{"tool": "unknown", "path": "执行日志无法读取，请核对工作区与本机数据。"}]
-            if self.recovery:
-                self.last_error = "存在未确认的执行。请核对文件后继续。"
-            self._reply_index = None
-            if self.status == "awaiting_input" and not self.recovery:
-                self.queue_paused = True
-                self.queue_pause_reason = "等待您回答当前问题，回复后继续队列。"
-            elif self.status in ("error", "cancelled") or self.last_error or self.recovery:
-                self.queue_paused = True
-                self.queue_pause_reason = "上次输入未完成，请核对结果后手动继续队列。"
-            active_inputs = [item for item in self.input_commands if item['status'] == 'running']
+            self._finish_run(command_id)
+
+    async def _cancel_run(self):
+        task = self.task
+        if not task or task.done():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        # A cancelled task that never entered _run() has no finally block.
+        # A queue worker cancelled before admission still owns no input.
+        if task.cancelled() and self.status == "running":
+            self.status = "cancelled"
+            self._finish_run(None)
+
+    def _finish_run(self, command_id):
+        try:
+            self.recovery = self._unresolved_intents()
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.recovery = [{"tool": "unknown", "path": "执行日志无法读取，请核对工作区与本机数据。"}]
+        if self.recovery:
+            self.last_error = "存在未确认的执行。请核对文件后继续。"
+        self._reply_index = None
+        if self.status == "awaiting_input" and not self.recovery:
+            self.queue_paused = True
+            self.queue_pause_reason = "等待您回答当前问题，回复后继续队列。"
+        elif self.status in ("error", "cancelled") or self.last_error or self.recovery:
+            self.queue_paused = True
+            self.queue_pause_reason = "上次输入未完成，请核对结果后手动继续队列。"
+        active_inputs = [item for item in self.input_commands if item['status'] == 'running']
+        for item in active_inputs:
+            outcome = ("interrupted" if self.recovery else "failed" if self.last_error else
+                       self.status if self.status in ("cancelled", "awaiting_input") else "completed")
+            self._transition_input(item, outcome)
+            if self.last_error:
+                item["error"] = self.last_error
+        self._active_command = None
+        # An undelivered correction belongs to the run that just ended, not
+        # to some later task. Keep it at its original place in the queue.
+        for item in self.input_commands:
+            if item['status'] in INPUT_PENDING:
+                item.pop('delivery', None)
+        try:
+            self._save(history=True)
+        except Exception as exc:
+            self._unsaved_result = True
+            self.status = "error"
+            self.last_error = f"会话保存失败：{exc}"
+            self.queue_paused = True
+            self.queue_pause_reason = "执行结果未成功保存，请核对本机记录后继续。"
             for item in active_inputs:
-                outcome = ("interrupted" if self.recovery else "failed" if self.last_error else
-                           self.status if self.status in ("cancelled", "awaiting_input") else "completed")
-                self._transition_input(item, outcome)
-                if self.last_error:
-                    item["error"] = self.last_error
-            self._active_command = None
-            # An undelivered correction belongs to the run that just ended, not
-            # to some later task. Keep it at its original place in the queue.
-            for item in self.input_commands:
-                if item['status'] in INPUT_PENDING:
-                    item.pop('delivery', None)
-            try:
-                self._save(history=True)
-            except Exception as exc:
-                self._unsaved_result = True
-                self.status = "error"
-                self.last_error = f"会话保存失败：{exc}"
-                self.queue_paused = True
-                self.queue_pause_reason = "执行结果未成功保存，请核对本机记录后继续。"
-                for item in active_inputs:
-                    self._transition_input(item, "interrupted", error=self.last_error)
-            self._emit({"type": "state", "state": self.state()})
-            self._emit({"type": "run_finished", "status": self.status, "error": self.last_error})
-            if not command_id and not self.queue_paused:
-                asyncio.get_running_loop().call_soon(self._schedule_queue)
+                self._transition_input(item, "interrupted", error=self.last_error)
+        self._emit({"type": "state", "state": self.state()})
+        self._emit({"type": "run_finished", "status": self.status, "error": self.last_error})
+        if not command_id and not self.queue_paused:
+            asyncio.get_running_loop().call_soon(self._schedule_queue)
 
     async def dispatch(self, method, params=None):
         params = {} if params is None else params
@@ -983,7 +1002,7 @@ class DesktopService:
             agent = self.agent
             result = await receipt_view(agent.context, params.get("reference"), params.get("output", ""),
                                         params.get("offset", 0), params.get("query", ""),
-                                        conversation=agent.conversation)
+                                        conversation=agent.conversation, related_offset=params.get("related_offset", 0))
             if self.agent is not agent:
                 raise ValueError("当前会话已切换，请重新选择回执。")
             return self._clean(result)
@@ -995,7 +1014,10 @@ class DesktopService:
         if method == "submit_input":
             return await self.submit_input(params)
         if method == "get_input_receipt":
-            return self.get_input_receipt(params)
+            # A concurrent host can query while submit_input is still freezing
+            # attachments. Report absence only after admission has settled.
+            async with self._input_lock:
+                return self.get_input_receipt(params)
         if method == "update_input":
             return await self.update_input(params)
         if method in ("resume_queue", "pause_queue"):
@@ -1080,8 +1102,6 @@ class DesktopService:
         if method == "update_session":
             return self.update_session(params)
         if method == "new_session":
-            self._require_idle()
-            self._save()
             return await self._switch_session()
         if method == "resume_session":
             return await self._switch_session(resume_id=params.get("session_id") or "")
@@ -1090,6 +1110,20 @@ class DesktopService:
             if not self.agent or self.recovery:
                 raise ValueError("请先恢复会话并核对未确认执行。")
             return await self._switch_session(fork=True)
+        if method == "fork_cli_session":
+            self._require_idle()
+            self._require_input_target(params.get("session_id"), archived_allowed=True)
+            if self.recovery or pending_intents(self.journal_path):
+                raise ValueError("请先核对未确认的执行。")
+            # Even a pre-upgrade CLI may now autosave without touching the
+            # desktop session. Only the runtime snapshot crosses this boundary.
+            destination = SessionStore(cwd=self.cwd)
+            state = self._clean(self.agent.to_snapshot())
+            # The receiving CLI can predate source-bound reasoning.
+            state["messages"] = project_reasoning(state["messages"], None)
+            branch, snapshot = destination.fork_archive(state)
+            branch.save(snapshot, history=False)
+            return {"command": f"/resume {branch.path}"}
         if method == "acknowledge_recovery":
             self._require_idle()
             self._journal({"type": "recovery_acknowledged"})
@@ -1121,10 +1155,7 @@ class DesktopService:
         if method == "cancel":
             self.queue_paused = True
             self.queue_pause_reason = "用户已停止执行，请核对结果后手动继续队列。"
-            if self.task and not self.task.done():
-                self.task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self.task
+            await self._cancel_run()
             self._save()
             return self._publish_state()
         if method == "approve":
@@ -1168,13 +1199,15 @@ class DesktopService:
     async def close(self):
         self._closing = True
         await self.terminals.close_all()
-        if self.task and not self.task.done():
-            self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.task
-        self._save()
-        if self.agent:
-            await self.agent.close()
+        await self._cancel_run()
+        try:
+            # Persisted changes already have a checkpoint. Closing an idle
+            # reader must not rewrite the work of another desktop instance.
+            if self._unsaved_result:
+                self._save()
+        finally:
+            if self.agent:
+                await self.agent.close()
 
 
 async def serve():
