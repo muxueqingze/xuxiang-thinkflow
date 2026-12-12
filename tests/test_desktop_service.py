@@ -542,6 +542,60 @@ class DesktopServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(state["recovery_required"])
             await self.service.dispatch("shutdown")
 
+    async def test_completed_tool_progress_is_separate_but_survives_resume_and_export(self):
+        self.use_real_agent()
+        (self.workspace / 'value').write_bytes(b'117')
+        with LocalSSE([['正在核对来源。<tf-read id="1" path="value"/>'], ['117']]) as server:
+            await self.ready(base_url=server.url,security_profile='balanced')
+            identifier=self.service.session_id
+            await self.service.dispatch("run", {"prompt":"Look up the value."})
+            state=await self.finish()
+            self.assertEqual(state["messages"][-1]["content"],"117")
+            self.assertEqual(state["messages"][-1]["progress"],"正在核对来源。")
+            self.assertEqual(self.service.transcript[-1]["content"],"正在核对来源。117")
+            await self.service.dispatch("new_session")
+            restored=await self.service.dispatch("resume_session",{"session_id":identifier})
+            self.assertEqual(restored["messages"],state["messages"])
+            result=await self.service.dispatch("export_session")
+            self.assertIn("正在核对来源。",result["markdown"])
+            self.assertIn("117",result["markdown"])
+
+    async def test_redacted_progress_keeps_the_answer_boundary_after_resume(self):
+        from src.usage_tracker import TurnUsage
+        key = "FIXTURE_ONLY_REPLACED_BEFORE_PERSISTENCE"
+        await self.ready(api_key=key)
+        identifier = self.service.session_id
+        self.service._on_agent_event({"type":"text_delta", "text":"查阅 " + key})
+        self.service.agent.usage.add_turn(TurnUsage(turn=1, commands_executed=1, abort_reason="end_turn"))
+        self.service._on_agent_event({"type":"turn_started"})
+        self.service._on_agent_event({"type":"text_delta", "text":"117"})
+        self.service._on_agent_event({"type":"turn_finished"})
+        state = self.service.state()
+        self.assertEqual(state["messages"][-1]["progress"], "查阅 [REDACTED]")
+        await self.service.dispatch("new_session")
+        restored = await self.service.dispatch("resume_session", {"session_id": identifier})
+        self.assertEqual(restored["messages"], state["messages"])
+        self.assertEqual(restored["messages"][-1]["content"], "117")
+
+    async def test_reply_continuations_and_clipping_preserve_the_final_text(self):
+        await self.ready()
+        msg = {"id":"x","role":"assistant","content":"a"*33000}
+        self.service.transcript=[msg]
+        self.service._reply_index=0
+        from src.usage_tracker import TurnUsage
+        prior=TurnUsage(turn=1,commands_executed=1,abort_reason="length")
+        self.service.agent.usage.add_turn(prior)
+        self.service._on_agent_event({"type":"turn_started"})
+        self.assertNotIn("answer_start",msg)
+        prior.abort_reason="end_turn"
+        self.service._on_agent_event({"type":"turn_started"})
+        self.assertNotIn("progress",self.service.state()["messages"][-1])
+        msg["content"]+="本轮答复"
+        shown=self.service.state()["messages"][-1]
+        self.assertEqual(shown["content"],"本轮答复")
+        self.assertIn("32000",shown["progress"])
+        self.assertEqual(len(msg["content"]),33004)
+
     async def test_real_torn_completion_reopens_same_session_and_continues(self):
         self.use_real_agent()
         await self.ready(security_profile="open")

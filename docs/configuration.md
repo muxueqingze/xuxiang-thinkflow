@@ -154,7 +154,7 @@ asyncio.run(main())
 
 ### 同一响应中的判断和执行
 
-通过 `agent.file_checks.register("starts", "首行前缀", str.startswith)` 给当前实例增加条件。桌面设置和命令行共用 `tool_protocol.execute_thinking`（默认 true）与 `tool_protocol.refresh_on_conflict`（默认 false）。[完整示例与使用边界](conditional-execution.md)
+通过 `agent.file_checks.register("starts", "首行前缀", str.startswith)` 给当前实例增加条件。CLI、SDK 和桌面共用流式执行规则。局部编辑的全文版本冲突在下一次获准继续时按权限重读。[完整示例与使用边界](conditional-execution.md)
 
 CLI 和 SDK 持久存储在写入时校验快照版本。若原文件已由其他实例更新，CLI 用 `/resume` 重新载入，SDK 重新读取并装载快照后再继续。保留会话旁的 `.lock` 文件。
 

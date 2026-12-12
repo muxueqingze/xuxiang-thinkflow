@@ -665,6 +665,21 @@ kbd {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+.message-progress {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.message-progress > summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.message-progress > .message-body {
+  padding: 8px 0 0 12px;
+  border-left: 2px solid var(--line);
+  max-height: 36vh;
+  overflow: auto;
+}
 .message.user {
   margin: 8px 0 32px auto;
   max-width: 85%;

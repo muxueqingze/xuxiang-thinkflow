@@ -23,14 +23,12 @@ class ConflictRefresh(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name, "a")
 
-    async def scenario(self, *, enabled=True, protocol="openai", first=EDIT, second=REVIEW, partial=False,
+    async def scenario(self, *, protocol="openai", first=EDIT, second=REVIEW, partial=False,
                        prepare=None, limit=200_000, replacement=EXTERNAL):
         self.events, self.bodies = [], []
         self.path.write_bytes(b'draft\nold\n')
         config = {"model":"fixture", "provider":protocol, "base_url":"https://fixture.invalid", "max_tokens":4096,
                   "context":{"enabled":False}, "enable_native_tools":isinstance(first, Stream)}
-        if enabled is not None:
-            config["tool_protocol"] = {"refresh_on_conflict": enabled}
         agent = create_agent(config, cwd=str(self.path.parent), event_sink=self.events.append)
         self.addAsyncCleanup(agent.close)
         await agent.client.aclose()
@@ -73,8 +71,8 @@ class ConflictRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.injected for r in agent.context.records[:2]], [1,1])
         self.assertEqual(self.path.read_bytes(), b'# external\nready\n')
 
-    async def test_no_refresh_by_default_for_range_or_for_explicit_compare(self):
-        for options in ({"enabled":None}, {"partial":True}, {"first":EDIT.replace('path=', 'match="file" path=')}):
+    async def test_no_refresh_for_range_or_for_explicit_compare(self):
+        for options in ({"partial":True}, {"first":EDIT.replace('path=', 'match="file" path=')}):
             with self.subTest(options=options):
                 a = await self.scenario(second="Stopped.", **options)
                 self.assertEqual([r.status for r in a.context.records], ["conflict"])

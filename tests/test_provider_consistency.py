@@ -3,6 +3,7 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -104,6 +105,55 @@ class ProviderConsistencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(usage.usage_reported and stream.closed)
         self.assertEqual(json.loads(processor._parse_event('message_delta', frames[-2]).raw), frames[-2])
 
+    async def test_anthropic_thinking_start_and_deltas_execute_once_before_signature(self):
+        command = '<tf-append id="1" path="log">once</tf-append>'
+        signature = '<tf-touch id="2" path="signature"/>'
+        redacted = {'type': 'redacted_thinking', 'data': '<tf-touch id="3" path="redacted"/>'}
+        read = {'type': 'tool_use', 'name': 'read', 'id': 'r', 'input': {'path': 'log'}}
+        expected = [{'type': 'thinking', 'thinking': command, 'signature': signature}, redacted, read]
+        for cut in (0, 6, len(command)):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as directory:
+                requests, written = [], asyncio.Event()
+
+                def observe(event):
+                    if event['type'] == 'tool_completed' and event['id'] == '1':
+                        written.set()
+
+                class BeforeSignature(Stream):
+                    async def __aiter__(self):
+                        async for data in super().__aiter__():
+                            if b'signature_delta' in data:
+                                await asyncio.wait_for(written.wait(), 2)
+                            yield data
+
+                deltas = [{'type': 'thinking_delta', 'thinking': command[cut:]}] if cut < len(command) else []
+                deltas.append({'type': 'signature_delta', 'signature': signature})
+                frames = block_events(0, {'type': 'thinking', 'thinking': command[:cut]}, deltas)
+                frames += block_events(1, redacted) + block_events(2, read) + finish('tool_use')
+                replies = [BeforeSignature(*frames), Stream(*block_events(0, {'type': 'text', 'text': 'Done.'}), *finish())]
+
+                def receive(request):
+                    requests.append(json.loads(request.content))
+                    return httpx.Response(200, stream=replies[len(requests) - 1])
+
+                client = httpx.AsyncClient(base_url='https://fixture.invalid', trust_env=False,
+                                           transport=httpx.MockTransport(receive))
+                config = ProviderConfig(format='anthropic', model='fixture', max_tokens=2048)
+                with patch.object(AgentLoop, '_new_http_client', return_value=client):
+                    agent = AgentLoop(AgentConfig(cwd=directory, provider=config, max_retries=0), event_sink=observe)
+                try:
+                    await agent.run('Append once and read it back.')
+                    self.assertEqual([(r.tool, r.status) for r in agent.context.records],
+                                     [('append', 'success'), ('read', 'success')])
+                    self.assertEqual(Path(directory, 'log').read_bytes(), b'once')
+                    self.assertFalse(Path(directory, 'signature').exists())
+                    self.assertFalse(Path(directory, 'redacted').exists())
+                    self.assertEqual(len(requests), 2)
+                    sent = next(m for m in requests[1]['messages'] if m['role'] == 'assistant')
+                    self.assertEqual(sent['content'], expected)
+                finally:
+                    await agent.close()
+
     async def test_missing_finish_invalid_data_and_provider_error_are_terminal(self):
         for frames, error in [([choice({'content': 'partial'})], 'incomplete'),
                               (['{bad', '[DONE]'], 'JSON decode'),
@@ -131,6 +181,7 @@ class ProviderConsistencyTests(unittest.IsolatedAsyncioTestCase):
         blocks = []
         events = SSEStreamProcessor().process_stream(httpx.Response(200, stream=stream), content_blocks=blocks)
         self.assertEqual((await anext(events)).text, 'closed')
+        self.assertEqual((await anext(events)).thinking_text, 'unfinished')
         pending = asyncio.create_task(anext(events))
         await asyncio.wait_for(waiting.wait(), 2)
         pending.cancel()

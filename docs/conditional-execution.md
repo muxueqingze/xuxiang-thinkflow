@@ -49,18 +49,27 @@
 
 `path` 指定搜索目录。沿工作区现有搜索规则处理忽略项和可读路径。只匹配一份时，返回实际路径和所读内容。没有匹配时返回错误。发现第二份时返回两个候选并停止，不猜选文件。名称已知时仍可按原方式直接读取。只读过的局部范围仅用于同版本的精确编辑。
 
-## 按项目或模型选择行为
+## 搜索后直接局部编辑
 
-桌面入口为「设置 → 工程与权限 → 工具调用」。命令行临时启用两个选项的示例如下。
+搜索只命中一行时，框架核对同一版本上是否仍是唯一结果。完整 UTF-8 文件在受保护大小内、命中内容未截断、未脱敏，回执带 `Exact edit` 后，可直接编辑本次看见的文字。示例中两步属于相邻两次生成，第二步须等到实际收到第一步结果。
 
-```shell
-python run.py --set tool_protocol.execute_thinking=false --set tool_protocol.refresh_on_conflict=true
+```xml
+<tf-grep id="4">{"path":"src","pattern":"^FRAME_DELAY = "}</tf-grep>
 ```
 
-| 设置 | 默认 | 何时调整 |
-|---|---|---|
-| `tool_protocol.execute_thinking` | `true`，思考与回复正文均识别命令 | 模型在思考中试写、重复或留下半个命令时选「仅回复正文」。仍保留推理信息和签名，原生工具开关独立 |
-| `tool_protocol.refresh_on_conflict` | `false`，只报告冲突 | 常和编辑器或同事一起改文件时，可让最新内容跟随冲突回执返回。会多读一次本地文件，可能省一轮请求 |
+如果返回 `src/clock.py:7: FRAME_DELAY = 80` 且标明 `Exact edit`，可发出以下命令。
+
+```xml
+<tf-edit id="5" path="src/clock.py"><old>FRAME_DELAY = 80</old><new>FRAME_DELAY = 90</new></tf-edit>
+```
+
+只有实际返回的部分允许局部替换。路径、行号、省略掉的尾部空白、其他行都不算已读。旧文本仍须唯一。缺少标记时先读取所需范围。多处修改各自使用完整的 edit 标签，可以连续发送。
+
+## 一套执行规则
+
+思考中的命令从新行开头写出，可以连续发送。正文仍可直接发出完整指令。思考行内的试写标签会触发格式反馈，示例用反引号。两处共用编号，相同编号与输入引用原始回执。两次有意追加需要两个新编号。执行计数不重复计算被复用的命令。检查命令须在依赖的动作之前完整发出。
+
+早期试用版的 `tool_protocol.execute_thinking` 与 `tool_protocol.refresh_on_conflict` 已移除。升级前可从个人试用配置删去这两项。框架统一按上述规则处理两个通道。
 
 重读只适用于已有全文基线、文件仍存在且局部 edit 因版本变化失败的情况。下一轮获准继续时，框架按本次配置发起一次有独立回执的低风险 `read`，事件通道为 `refresh`。授权、脱敏、读取长度和实际反馈范围与普通读取相同。达到运行上限、收到新任务指令、仅有范围基线、检查不成立或整文件精确比较失败都不会自动重读。框架不重试修改。模型收到新内容后自己决定下一步。若插件返回 `unknown`，执行会暂停，先核对文件。
 
@@ -89,7 +98,7 @@ python -m unittest discover -s tests -p test_conflict_refresh.py
 node desktop/tests/electron-decision.cjs
 ```
 
-真实请求只在显式运行 [实验入口](../bench/decision_checks/run_cases.py) 时发生。通过环境提供 `THINKFLOW_API_KEY`、`THINKFLOW_BASE_URL`、`THINKFLOW_MODEL`，可选 `THINKFLOW_API_PATH`，使用 OpenAI 兼容协议。设置 `TF_BENCH_TEXT_ONLY=1` 或 `TF_BENCH_REFRESH=1` 分别启用仅正文与冲突重读。每次指定一个尚不存在的目录。测试仅使用生成的文件，关闭外部命令、原生工具和工作区指引。
+真实请求只在显式运行 [实验入口](../bench/decision_checks/run_cases.py) 时发生。通过环境提供 `THINKFLOW_API_KEY`、`THINKFLOW_BASE_URL`、`THINKFLOW_MODEL`，可选 `THINKFLOW_API_PATH`，使用 OpenAI 兼容协议。每次指定一个尚不存在的目录。测试仅使用生成的文件，关闭外部命令、原生工具和工作区指引。
 
 ```shell
 python -m bench.decision_checks.run_cases temp/my-trial locate clean hit edit resume

@@ -31,8 +31,6 @@ def fixture_config(credentials, path):
     return build_agent_config({
         **credentials, "provider": "openai", "stream_options_include_usage": True,
         "enable_native_tools": False, "thinking_mode": "disabled", "max_retries": 0,
-        "tool_protocol": {"execute_thinking": os.environ.get("TF_BENCH_TEXT_ONLY") != "1",
-                          "refresh_on_conflict": os.environ.get("TF_BENCH_REFRESH") == "1"},
         "max_run_seconds": 240, "max_run_turns": 5,
         "max_tokens": int(os.environ["TF_BENCH_MAX_TOKENS"]) if os.environ.get("TF_BENCH_MAX_TOKENS") else None,
         "security": {"profile": "balanced", "approval_mode": "request_all", "bash_policy": "off"},
@@ -95,7 +93,7 @@ async def run_one(credentials, path, case):
         observed = any((r.tool in ("read", "grep", "check") and r.status == "success")
                        or r.error.startswith("condition_unmet:") for r in agent.context.records)
         return dict(case=case, model=config.provider.model, status=agent.stopped_reason,
-                    text_only=not config.execute_thinking, output_limit=config.provider.max_tokens,
+                    output_limit=config.provider.max_tokens,
                     turns=[dict(stop=t.abort_reason, usage=t.usage_reported, tokens=t.total_tokens)
                            for t in agent.usage.turns],
                     http=statuses, requests=agent.usage.api_calls, seconds=round(wall, 2),
@@ -163,7 +161,6 @@ async def resume_case(credentials, base):
             observed = ({e["path"] for e in ops if e["tool"] == ("edit" if phase == 1 else "read")
                          and e["status"] == "success"} == {"model.py", "test.py"})
             result = dict(case=f"resume_{phase + 1}", model=config.provider.model, status=agent.stopped_reason,
-                          text_only=not config.execute_thinking, refresh=config.refresh_on_conflict,
                           output_limit=config.provider.max_tokens, stops=[t.abort_reason for t in turns],
                           http=statuses, requests=len(statuses),
                           seconds=round(wall, 2), tokens=sum(t.total_tokens for t in turns),

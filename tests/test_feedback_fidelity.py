@@ -99,7 +99,7 @@ class FeedbackFidelityTests(unittest.IsolatedAsyncioTestCase):
         (self.root / 'data.txt').write_bytes(b'fixture')
         for budget in (0, 4000):
             filename = f'answer-{budget}.py'
-            reasoning = ('Prior reasoning. ' * 1000 + f'<tf-write id="1" path="{filename}">{code}</tf-write>'
+            reasoning = ('Prior reasoning. ' * 1000 + f'\n<tf-write id="1" path="{filename}">{code}</tf-write>'
                          '\n<tf-read id="2" path="data.txt" />')
             agent, requests = await self.scripted(
                 SlowSSE([{'delta': {'reasoning_content': reasoning}, 'finish_reason': 'stop'}]),

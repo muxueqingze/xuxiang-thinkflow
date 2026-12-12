@@ -240,6 +240,18 @@ function renderMessages() {
     previous.delete(id); nextNodes.push(record);
     if (list.children[index] !== record.article) list.insertBefore(record.article, list.children[index] || null);
     record.message = message;
+    if (message.progress && !record.progress) {
+      record.progress = element('details', 'message-progress');
+      record.progress.append(element('summary', '', '查看处理过程'), element('div', 'message-body'));
+      record.body.before(record.progress);
+    }
+    if (record.progress) {
+      record.progress.hidden = !message.progress;
+      if (record.progressText !== message.progress) {
+        record.progressText = message.progress;
+        record.progress.lastChild.textContent = message.progress || '';
+      }
+    }
     const content = String(message.content || '');
     if (content !== record.content) {
       if (isUser) record.body.textContent = content;

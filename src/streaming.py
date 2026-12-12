@@ -21,6 +21,7 @@ class EventType(Enum):
     TOOL_USE_DELTA = "tool_use_delta"
     TOOL_USE_END = "tool_use_end"
     UNPARSED_TOOL_MARKUP = "unparsed_tool_markup"
+    INTERRUPTED_CHECK = "interrupted_check"
     MESSAGE_STOP = "message_stop"
     ERROR = "error"
 
@@ -41,6 +42,44 @@ class StreamEvent:
     literal: bool = False         # Provider markup retained for display/history only.
 
 
+class CheckOrder:
+    """Hold a channel switch only while the other channel could be starting a check."""
+
+    def __init__(self, reasoning, text):
+        self.parsers = ((EventType.THINKING_DELTA, reasoning), (EventType.TEXT_DELTA, text))
+        self.held = []
+
+    def feed(self, event):
+        if event.type == EventType.ERROR:
+            self.held.clear()
+            yield event
+            return
+        for channel, parser in self.parsers:
+            if not parser.possible_check():
+                continue
+            if event.type == EventType.MESSAGE_STOP:
+                if parser.only_check_possible():
+                    yield StreamEvent(EventType.INTERRUPTED_CHECK)
+                    return
+                break
+            if event.type != channel:
+                self.held.append(event)
+                return
+            if self.held:
+                suffix = event.thinking_text or event.text
+                if parser.opens_check(suffix):
+                    yield StreamEvent(EventType.INTERRUPTED_CHECK)
+                    return
+                if parser.possible_check(suffix):
+                    yield event
+                    return
+            break
+        if self.held:
+            yield from self.held
+            self.held.clear()
+        yield event
+
+
 def _anthropic_event(data: dict) -> StreamEvent | None:
     kind = data.get("type")
     if kind == "content_block_delta":
@@ -54,6 +93,8 @@ def _anthropic_event(data: dict) -> StreamEvent | None:
                                tool_input=delta.get("partial_json", ""))
     elif kind == "content_block_start":
         block = data.get("content_block", {})
+        if block.get("type") == "thinking" and block.get("thinking"):
+            return StreamEvent(EventType.THINKING_DELTA, thinking_text=block["thinking"])
         if block.get("type") == "text" and block.get("text"):
             return StreamEvent(EventType.TEXT_DELTA, text=block["text"])
         if block.get("type") == "tool_use":

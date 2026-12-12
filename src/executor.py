@@ -9,6 +9,7 @@ import asyncio
 import codecs
 from contextvars import copy_context
 import fnmatch
+import io
 import os
 import re
 import stat
@@ -512,6 +513,34 @@ class Executor:
 
         return await self._search("glob", path, max_results, collect)
 
+    def _grep_observation(self, path: str, regex: re.Pattern[str], number: int, line: str, stopped: threading.Event):
+        """Verify one search hit against a bounded, byte-exact version of its source."""
+        try:
+            self._resolve_path(path, "read")
+            data = read_optional_bytes(path)
+            if data is None or b"\x00" in data:
+                return None
+            text = data.decode("utf-8")
+        except (OSError, ValueError):
+            # Unreadable, linked, oversized or non-UTF-8 files remain search results only.
+            return None
+        # Match universal-newline grep output, but count offsets in the original text.
+        start = 0
+        matched_at = None
+        with io.StringIO(text, newline="") as source:
+            for index, original in enumerate(source, start=1):
+                if stopped.is_set():
+                    return None
+                normalized = original.replace("\r\n", "\n").replace("\r", "\n")
+                if regex.search(normalized):
+                    if index != number or normalized != line:
+                        return None
+                    matched_at = start
+                start += len(original)
+        if matched_at is None:
+            return None
+        return path, content_revision(data), matched_at, matched_at + len(line.rstrip())
+
     async def grep(
         self,
         pattern: str,
@@ -519,10 +548,15 @@ class Executor:
         file_glob: str = "*",
         case_sensitive: bool = False,
         max_results: int = 100,
+        *,
+        defer_until_feedback: str | None = None,
     ) -> ExecutionResult:
-        """Search text files with a Python regex pattern."""
+        """A single complete, unredacted result can establish a local edit range."""
+        hits = 0
+        candidate = None
 
         def collect(root, stopped):
+            nonlocal hits, candidate
             flags = 0 if case_sensitive else re.IGNORECASE
             regex = re.compile(pattern, flags)
             mode = os.stat(root).st_mode
@@ -541,17 +575,33 @@ class Executor:
                 raise ValueError(f"不是普通文件或目录: {root}")
 
             for file_path, relative in paths:
+                hit = None
                 with open(file_path, encoding="utf-8", errors="replace") as source:
                     for line_no, line in enumerate(source, start=1):
                         if stopped.is_set():
                             return
                         if regex.search(line):
-                            safe_line = line.rstrip()
+                            hits += 1
+                            visible = safe_line = line.rstrip()
                             if not self.security.allow_sensitive_paths:
                                 safe_line = self.security.redact_text(safe_line)
-                            yield f"{relative}:{line_no}: {safe_line}"
+                            row = f"{relative}:{line_no}: {safe_line}"
+                            if (hits == 1 and visible and visible == safe_line
+                                    and (self.max_read_chars <= 0 or len(visible) <= self.max_read_chars)
+                                    and self.redact_output(row) == row):
+                                hit = line_no, line
+                            yield row
+                # Bind the version before moving on to other files. A later hit voids it.
+                if hit and hits == 1:
+                    candidate = self._grep_observation(file_path, regex, *hit, stopped)
 
-        return await self._search("grep", path, max_results, collect)
+        result = await self._search("grep", path, max_results, collect)
+        if result.success and not result.truncated and hits == 1 and candidate:
+            target, revision, start, end = candidate
+            self._observe_read(target, revision, start, end, full=False,
+                               defer_until_feedback=defer_until_feedback)
+            result.read_note = "[Exact edit: visible text only]"
+        return result
 
     @staticmethod
     def _read_file(path: str) -> str:

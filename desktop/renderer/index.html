@@ -954,20 +954,6 @@
               </div>
               <div class="form-section">
                 <h3>工具调用</h3>
-                <label>流式命令来源
-                  <select data-runtime-path="tool_protocol.execute_thinking" data-kind="boolean" data-default="true">
-                    <option value="true">思考和回复正文（默认）</option>
-                    <option value="false">仅回复正文</option>
-                  </select>
-                </label>
-                <p class="field-hint">模型常在思考中试写或重复工具命令时，可选「仅回复正文」。这不会关闭模型思考。</p>
-                  <label>局部编辑遇到版本冲突
-                    <select data-runtime-path="tool_protocol.refresh_on_conflict" data-kind="boolean" data-default="false">
-                      <option value="false">只报告冲突（默认）</option>
-                      <option value="true">重新读取，随冲突一起反馈</option>
-                    </select>
-                  </label>
-                  <p class="field-hint">仅适用于已知全文版本的文件。按当前读取权限与长度限制返回最新内容，交给模型重新判断。</p>
                 <label class="checkbox-label"
                   ><input name="enable_native_tools" type="checkbox" /> 启用原生工具调用</label
                 >

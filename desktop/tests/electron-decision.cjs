@@ -19,7 +19,7 @@ async function main() {
     check(1) + '<tf-write id="2" path="ready">OK</tf-write>检查已通过。',
     check(3) + '<tf-write id="4" path="oops">wrong</tf-write>错误的成功断言',
     '检查未通过。',
-    '<tf-read id="5" path="build.log"/>',
+    '先读取新日志。<tf-read id="5" path="build.log"/>',
     '已经读取。',
     '<tf-edit id="6" path="build.log"><old>ERROR</old><new>INFO</new></tf-edit>错误的成功断言',
     '<tf-edit id="7" path="build.log"><old>ERROR</old><new>INFO</new></tf-edit>已保留外部修改。'
@@ -30,7 +30,7 @@ async function main() {
     request.on('end', () => {
       requests.push(JSON.parse(body));
       response.writeHead(200, { 'content-type':'text/event-stream' });
-      const delta = { reasoning_content: '<tf-touch id="9" path="thought"/>', content:bodies[requests.length - 1] || 'stop' };
+      const delta = {reasoning_content:requests.length===1 ? check(1) : '',content:bodies[requests.length-1] || 'stop'};
       response.end('data: '+JSON.stringify({choices:[{delta, finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
     });
   });
@@ -53,24 +53,16 @@ async function main() {
     await page.locator('[name=model]').fill('offline-harness');
     await page.locator('[name=base_url]').fill('http://127.0.0.1:'+server.address().port);
     await page.locator('#settings-nav-tools').click();
-    const selector = page.locator('[data-runtime-path="tool_protocol.execute_thinking"]');
-    assert.equal(await selector.inputValue(),'true');
-    await selector.selectOption('false');
-    const refresh = page.locator('[data-runtime-path="tool_protocol.refresh_on_conflict"]');
-    assert.equal(await refresh.inputValue(),'false');
-    await refresh.selectOption('true');
+    const selector = page.locator('[name=enable_native_tools]');
+    assert.equal(await page.getByText('流式命令来源',{exact:true}).count(),0);
+    assert.equal(await page.locator('[data-runtime-path="tool_protocol.execute_thinking"],[data-runtime-path="tool_protocol.refresh_on_conflict"]').count(),0);
+    assert.equal(await selector.isChecked(),false);
     await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(1000,700));
-    await refresh.evaluate(el=>el.scrollIntoView({block:'center'}));
     await page.screenshot({path:path.join(work,'settings.png')});
     const box = await selector.boundingBox();
-    assert.ok(box.width>120 && box.x>=0 && box.x+box.width<=1000 && box.y>0 && box.y+box.height<=700);
+    assert.ok(box.width>0 && box.x>=0 && box.x+box.width<=1000 && box.y>0 && box.y+box.height<=700);
     await page.locator('#save-settings').click();
     await page.waitForFunction(()=>!document.querySelector('#settings-dialog').open);
-    await page.locator('#settings-side').click();
-    await page.locator('#settings-nav-tools').click();
-    assert.equal(await selector.inputValue(),'false');
-    assert.equal(await refresh.inputValue(),'true');
-    await page.locator('#cancel-settings').click();
     await page.evaluate(()=>{
       window.observedReplies = [];
       new MutationObserver(records=>{
@@ -99,7 +91,7 @@ async function main() {
     await run('把这份新日志也核对一下',4);
     const state=await page.evaluate(()=>window.thinkflow.request('get_state'));
     assert.equal(requests.length,3);
-    assert.equal(fs.existsSync(path.join(cwd,'thought')),false);
+    assert.deepEqual(requests.slice(0,1).map(r=>r.tools||[]),[[]]);
     assert.equal(fs.existsSync(path.join(cwd,'oops')),false);
     assert.equal(JSON.stringify(state.messages).includes('错误的成功断言'),false);
     assert.equal(JSON.stringify(requests[2].messages).includes('错误的成功断言'),false);
@@ -107,6 +99,23 @@ async function main() {
     await page.getByText('成功 2 · 失败 1 · 已跳过 1',{exact:true}).waitFor({timeout:5000});
     await page.screenshot({path:path.join(work,'reply.png')});
     await run('读取这份新日志',6);
+    const progress = page.locator('.message-progress');
+    await progress.waitFor({state:'visible',timeout:5000});
+    assert.equal(await progress.evaluate(el=>el.open),false);
+    assert.equal(await progress.locator('..').locator(':scope > .message-body').innerText(),'已经读取。');
+    await progress.locator('summary').click();
+    assert.match(await progress.innerText(),/先读取新日志。/);
+    // Capture the actual IPC payload without replacing the user's clipboard.
+    await app.evaluate(({clipboard})=>{
+      const capture = text => { globalThis.copiedReply = text; };
+      clipboard.writeText = capture;
+      if (clipboard.writeText !== capture) throw new Error('Unable to isolate clipboard');
+    });
+    await progress.locator('..').locator('.message-copy').click();
+    await page.getByText('已复制消息',{exact:true}).waitFor({timeout:5000});
+    assert.equal(await app.evaluate(()=>globalThis.copiedReply),'已经读取。');
+    await progress.locator('summary').click();
+    await page.screenshot({path:path.join(work,'progress.png')});
     fs.writeFileSync(path.join(cwd,'build.log'),'external line\nERROR in fixture');
     await run('保持其他内容不变，把 ERROR 改为 INFO',8);
     assert.equal(requests.length,7);
@@ -114,6 +123,8 @@ async function main() {
     assert.equal(fs.readFileSync(path.join(cwd,'build.log'),'utf8'),'external line\nINFO in fixture');
     assert.equal(await page.evaluate(()=>window.observedReplies.join('').includes('错误的成功断言')),false);
     const last = await page.evaluate(()=>window.thinkflow.request('get_state'));
+    assert.equal(last.messages[5].content,'已经读取。');
+    assert.equal(last.messages[5].progress,'先读取新日志。');
     assert.deepEqual(last.ledger.slice(-4).map(x=>x.status),['success','conflict','success','success']);
     assert.deepEqual(errors,[]);
     await page.screenshot({path:path.join(work,'conflict.png')});

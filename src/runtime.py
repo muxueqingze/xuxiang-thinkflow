@@ -236,8 +236,6 @@ def build_agent_config(config: dict, system_prompt: str | None = None, cwd: str 
         interfaces=InterfaceConfig.from_config(config),
         skills=SkillConfig.from_config(config),
         allow_legacy_tool_tags=bool((config.get("tool_protocol", {}) or {}).get("allow_legacy_tags", False)),
-        execute_thinking=(config.get("tool_protocol") or {}).get("execute_thinking", True),
-        refresh_on_conflict=(config.get("tool_protocol") or {}).get("refresh_on_conflict", False),
         max_retries=int(config.get("max_retries", 2)),
         retry_backoff_seconds=float(config.get("retry_backoff_seconds", 1.0)),
         max_auto_continues=(None if config.get("max_auto_continues", 8) is None else int(config.get("max_auto_continues", 8))),
@@ -283,8 +281,6 @@ def effective_config(config: dict, cwd: str = None) -> dict:
     result['compaction'] = asdict(runtime.compaction)
     result['interfaces'] = {**asdict(runtime.interfaces), 'skills': asdict(runtime.skills)}
     result['tool_protocol'] = {'allow_legacy_tags': runtime.allow_legacy_tool_tags,
-                               'execute_thinking': runtime.execute_thinking,
-                               'refresh_on_conflict': runtime.refresh_on_conflict,
                                'require_final_response': runtime.require_final_response}
     result['context'] = {'enabled': True, 'files': [], 'max_chars': 80000, **(config.get('context') or {})}
     result.setdefault('system_prompt', '')

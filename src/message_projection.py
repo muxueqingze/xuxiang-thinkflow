@@ -31,7 +31,8 @@ def project_messages(messages: list[dict], target_format: str, *, anthropic_sour
                 text = result.get('content')
                 if native_id and isinstance(text, str):
                     header = text.partition('\n')[0]
-                    if header.startswith('[THINKFLOW RECEIPT ') and 'tool="read" status="success"' in header:
+                    if header.startswith('[THINKFLOW RECEIPT ') and any(
+                            f'tool="{name}" status="success"' in header for name in ('read', 'grep')):
                         delivered_reads.add(native_id)
         message = strip_feedback_spans(original)
         content = message.get('content')

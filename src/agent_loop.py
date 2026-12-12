@@ -30,7 +30,7 @@ from .executor import Executor, ExecutionResult, ExecutionCancelled
 from .context import ContextManager, _command_hash
 from .conversation import ConversationContext
 from .output_store import OutputStore
-from .streaming import EventType, StreamEvent, process_sse
+from .streaming import CheckOrder, EventType, StreamEvent, process_sse
 from .deepseek_dsml import DeepSeekToolFallback, has_unexecuted_markup, is_reasoning_calls_batch
 from .provider import (ProviderConfig, anthropic_thinking_options, is_deepseek, request_path,
                        openai_thinking_options, output_budget_options, prompt_cache_options)
@@ -142,8 +142,6 @@ class AgentConfig:
     max_auto_continues: Optional[int] = 8  # None disables the continuation budget; 0 disables continuation.
     delivery_verify: bool = False
     require_final_response: bool = field(default=False, kw_only=True)  # Raw hosts may finish on receipts.
-    execute_thinking: bool = field(default=True, kw_only=True)
-    refresh_on_conflict: bool = field(default=False, kw_only=True)
     auto_verify_runnable_artifacts: bool = False
     max_delivery_fix_attempts: int = 3
     max_run_turns: Optional[int] = 40  # None disables the turn budget.
@@ -344,11 +342,13 @@ class AgentLoop:
             renderer.set_tool_risk_map(self.tool_registry.risk_map())
         self.context = ContextManager(output_store=self.outputs, redact_output=self.executor.redact_output)
         def check_receipt(tool):
-            return self.tool_registry.flow(tool) == TOOL_FLOW_DELAYED
+            # The FIFO owns identity and replay for complete commands in either channel.
+            return (self.tool_registry.flow(tool) == TOOL_FLOW_DELAYED
+                    or self.tool_registry.information_only(tool))
 
         tags = dict(allow_legacy_tags=config.allow_legacy_tool_tags, plugin_tools=self.plugin_tool_names)
         self.view = RuntimeView(self.events, **tags)
-        self.parser = StreamingParser(**tags, check_receipt=check_receipt)
+        self.parser = StreamingParser(**tags, check_receipt=check_receipt, reasoning=True)
         self.text_parser = StreamingParser(**tags, check_receipt=check_receipt)
         self.text_filter = SafeTextStreamFilter(**tags)
         self.text_command_gate = MarkdownFenceCommandGate(**tags)
@@ -499,6 +499,7 @@ class AgentLoop:
                 file_glob=str(tool_input.get("file_glob", "*") or "*"),
                 case_sensitive=bool(tool_input.get("case_sensitive", False)),
                 max_results=_as_int(tool_input.get("max_results"), 100),
+                defer_until_feedback=self._model_read_id.get(),
             )
             return result
 
@@ -683,7 +684,8 @@ class AgentLoop:
                 if not isinstance(arguments, dict):
                     raise ValueError('JSON正文必须是参数对象。')
             except (ValueError, TypeError) as error:
-                return ExecutionResult(success=False, tool=command.tool, error=f'无效的工具JSON正文：{error}')
+                return ExecutionResult(success=False, tool=command.tool,
+                    error=f'无效的工具JSON正文：{error}。请在 <tf-{command.tool} id="N"> 和 </tf-{command.tool}> 之间填写完整的 JSON 参数对象。')
         else:
             properties = next(schema['parameters']['properties'] for schema in TOOL_SCHEMAS
                               if schema['name'] == command.tool)
@@ -706,14 +708,14 @@ class AgentLoop:
                 return ExecutionResult(False, name, status="conflict", error=str(exc))
         # A direct SDK registry caller receives its result immediately. Only a
         # model-issued read must wait for the next accepted request.
-        token = self._model_read_id.set(call_id) if name == 'read' else None
+        token = self._model_read_id.set(call_id) if name in ("read", "grep") else None
         try:
             result = await self.tool_registry.execute(name, arguments, call_id=call_id)
         finally:
             if token is not None:
                 self._model_read_id.reset(token)
         if isinstance(result, ExecutionResult):
-            if name == "edit" and result.stale_edit and self.config.refresh_on_conflict:
+            if name == "edit" and result.stale_edit:
                 self._stale_edit_path = arguments["path"]
             if self.config.delivery_verify or self.config.auto_verify_runnable_artifacts:
                 self._delivery.observe(name, arguments, result, cwd=self.executor.cwd,
@@ -799,8 +801,7 @@ class AgentLoop:
         the first message every turn prevents provider-side prompt cache hits.
         """
         names = self._enabled_native_tool_names()
-        protocol = build_protocol_prompt(names, file_checks=self.file_checks.describe(),
-                                         execute_thinking=self.config.execute_thinking)
+        protocol = build_protocol_prompt(names, file_checks=self.file_checks.describe())
         if self.plugin_tool_names and 'load_tools' not in names:
             text_only = self._available_native_tools().intersection(self.plugin_tool_names) - names
             if text_only:
@@ -809,7 +810,7 @@ class AgentLoop:
                     parameters = json.dumps(schema['parameters'], ensure_ascii=False, separators=(',', ':'))
                     protocol += f'\n{schema["name"]} — {schema["description"]} {parameters}'
         if self.config.require_final_response:
-            protocol += '\n若最后一步是可预测写入，成功后无需等待回执。完成全部要求时在闭合标签后直接接交付正文，例如：</tf-write>已写入目标文件。还有文件、检查或待回答的问题就继续处理。'
+            protocol += '\n最后一步是确定的操作时，闭合标签后在同一次生成中直接接上答复，无需另等回执。框架确认成功后才会显示答复。'
         return "\n\n".join(part for part in (protocol, self.config.system_prompt) if part)
 
     def _runtime_fields(self) -> dict:
@@ -1312,12 +1313,16 @@ class AgentLoop:
         event_stream = self._events_until_failure(response, command_queue, anthropic_content, dsml)
         try:
             async for event in event_stream:
+                if event.type == EventType.INTERRUPTED_CHECK:
+                    parser_error_message = "检查命令被其他通道打断，后续操作未执行。请在同一处先发完整检查，再接依赖操作。"
+                    self.events.emit('provider_protocol_error', kind='interrupted_check')
+                    abort_reason = AbortReason.TOOL_FAILED
+                    break
                 if not native_effect and not command_queue.unsettled and command_queue.failed_result is None:
                     reply.confirm()
                 if not traditional_tools and (
                         (event.type == EventType.TEXT_DELTA and self.parser.pending_check)
-                        or (event.type == EventType.THINKING_DELTA and self.config.execute_thinking
-                            and self.text_parser.pending_check)
+                        or (event.type == EventType.THINKING_DELTA and self.text_parser.pending_check)
                         or (event.type in (EventType.TOOL_USE_START, EventType.TOOL_USE_DELTA)
                             and (self.parser.pending_check or self.text_parser.pending_check))):
                     # Do not let a second channel commit a dependent action first.
@@ -1328,7 +1333,7 @@ class AgentLoop:
                     self.events.emit('reasoning_activity', chars=len(event.thinking_text))
                     if self.config.verbose:
                         self.view.render_thinking_snapshot(event.thinking_text)
-                    if event.literal or not self.config.execute_thinking:
+                    if event.literal:
                         continue
                     commands_text = thinking_command_gate.feed(event.thinking_text)
                     self.note_text_tool_stream(commands_text)
@@ -1491,7 +1496,6 @@ class AgentLoop:
         self.text_command_gate.reset()
 
         # 记录 usage（turn_usage 已在开头 add，这里更新字段）
-        turn_usage.commands_executed = commands_this_turn
         turn_usage.delayed_successes = sum(
             record.status == "success" and record.flow == TOOL_FLOW_DELAYED and not record.need_result
             for record in self.context.records[record_start_index:]
@@ -1515,7 +1519,7 @@ class AgentLoop:
                     and self._CMD_TAG_RE.match(clean_text)):
                 legacy_view = SafeTextStreamFilter(allow_legacy_tags=True)
                 unexecuted_tags = not (legacy_view.feed(clean_text) + legacy_view.flush()).strip()
-            reasoning_batch = (self.config.execute_thinking and dsml is not None and not commands_this_turn
+            reasoning_batch = (dsml is not None and not commands_this_turn
                                and is_reasoning_calls_batch(assistant_reasoning))
             if (unparsed_dsml or reasoning_batch or
                     (is_deepseek(self.config.provider) and not (dsml and dsml.content_is_example)
@@ -1857,6 +1861,7 @@ class AgentLoop:
         stream = (self._process_stream(response) if content_blocks is None else
                   self._process_stream(response, content_blocks=content_blocks))
         iterator = stream.__aiter__()
+        order = CheckOrder(self.parser, self.text_parser)
         failed = asyncio.create_task(queue.failed.wait())
         pending = None
         try:
@@ -1870,11 +1875,9 @@ class AgentLoop:
                 except StopAsyncIteration:
                     return
                 pending = None
-                if dsml is None:
-                    yield event
-                else:
-                    for normalized in dsml.feed(event):
-                        yield normalized
+                for normalized in ((event,) if dsml is None else dsml.feed(event)):
+                    for ready in order.feed(normalized):
+                        yield ready
         finally:
             for task in (pending, failed):
                 if task and not task.done():
@@ -1954,6 +1957,9 @@ class AgentLoop:
         return command.path or command.dest or command.cmd or command.ref or ""
 
     def _tool_event(self, kind: str, command: Command, channel: str, result=None, tool_input=None):
+        if kind == "tool_started" and channel != "native" and self._run_active:
+            # Replayed IDs and skipped commands never reach the handler.
+            self.usage.turns[-1].commands_executed += 1
         payload = {
             "id": command.id, "tool": command.tool, "channel": channel,
             "flow": (TOOL_FLOW_BLOCKING if channel == 'native' and self.tool_registry.flow(command.tool) == TOOL_FLOW_DELAYED

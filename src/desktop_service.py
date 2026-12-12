@@ -197,6 +197,16 @@ class DesktopService:
         if kind in ("run_finished", "approval_required"):
             # The service emits these only after its own lifecycle state is ready.
             return
+        if kind == "turn_started" and self._reply_index is not None and self.agent.usage.turns:
+            # The next turn starts before its usage entry is allocated. Keep a
+            # length continuation together, even if a tool preceded the cut.
+            previous = self.agent.usage.turns[-1]
+            if previous.abort_reason != "length" and (previous.commands_executed or previous.tool_calls_traditional):
+                message = self.transcript[self._reply_index]
+                # The persisted transcript is redacted. Count the same text on
+                # both sides of a save/resume, even when a replacement shrinks it.
+                message["content"] = self._clean(message["content"])
+                message["answer_start"] = len(message["content"])
         if kind == "text_delta":
             if self._reply_index is None:
                 self._reply_index = len(self.transcript)
@@ -293,9 +303,19 @@ class DesktopService:
         visible_messages = []
         for message in self.transcript[-120:]:
             content = message.get("content", "")
+            boundary = message.get("answer_start", 0)
             if len(content) > 32000:
-                content = "[此条内容较长，界面仅显示末尾32000字符；完整内容保留在本机，导出上限1600万字符。]\n\n" + content[-32000:]
+                notice = "[此条内容较长，界面仅显示末尾32000字符；完整内容保留在本机，导出上限1600万字符。]\n\n"
+                boundary = max(0, boundary - (len(content) - 32000))
+                if boundary:
+                    boundary += len(notice)
+                content = notice + content[-32000:]
+            progress = {}
+            if boundary and content[boundary:].strip() and content[:boundary].strip():
+                progress = {"progress": content[:boundary]}
+                content = content[boundary:]
             visible_messages.append({"id": message["id"], "role": message["role"], "content": content,
+                                     **progress,
                                      **({"attachments": message["attachments"]} if message.get("attachments") else {})})
         provider = self.agent.config.provider if self.agent else build_agent_config(self._config_for_agent(), system_prompt='', cwd=self.cwd or '.').provider
         return self._clean({
@@ -476,7 +496,9 @@ class DesktopService:
         if (not isinstance(meta.get("title", "恢复的会话"), str)
                 or not isinstance(transcript, list)
                 or any(not isinstance(item, dict) or item.get("role") not in ("user", "assistant")
-                       or not isinstance(item.get("content"), str) for item in transcript)):
+                       or not isinstance(item.get("content"), str)
+                       or type(item.get("answer_start", 0)) is not int
+                       or not 0 <= item.get("answer_start", 0) <= len(item["content"]) for item in transcript)):
             raise ValueError("会话显示记录损坏；原文件仍保留在本机。")
         recovery = self._unresolved_intents(session_id, snapshot=data)
         inputs = self._load_inputs(meta)

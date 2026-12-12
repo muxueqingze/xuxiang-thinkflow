@@ -58,6 +58,7 @@ PARSER_ERROR_KINDS = frozenset({
     "invalid_id", "duplicate_id", "invalid_injected", "missing_path",
     "missing_dest", "missing_cmd", "missing_edit_sections", "missing_edit_body",
     "missing_ref", "invalid_offset", "invalid_limit", "invalid_query", "invalid_match", "mixed_tool_markup",
+    "inline_thought",
 })
 
 
@@ -143,8 +144,11 @@ class StreamingParser:
     """
 
     def __init__(self, allow_legacy_tags: bool = True, *, check_receipt: Callable[[str], bool] | None = None,
-                 plugin_tools: tuple[str, ...] = ()):
+                 plugin_tools: tuple[str, ...] = (), reasoning: bool = False):
         self.buffer: str = ""
+        self._reasoning = reasoning
+        self._line_start = True
+        self._check_names = ("<tf-check", "<check") if allow_legacy_tags else ("<tf-check",)
         self.errors: list[ParseError] = []
         self._seen_ids: set[str] = set()
         self._seen_ids_order: deque[str] = deque()
@@ -158,7 +162,21 @@ class StreamingParser:
     @property
     def pending_check(self) -> bool:
         """Once a condition opens, other channels may not overtake its verdict."""
-        return self.buffer.startswith("<tf-check") or (self.allow_legacy_tags and self.buffer.startswith("<check"))
+        return self.buffer.startswith(self._check_names)
+
+    def possible_check(self, suffix: str = "") -> bool:
+        """A partial name is still ambiguous, e.g. <tf-c may start copy."""
+        if not self.buffer or len(self.buffer) >= len("<tf-check"):
+            return False
+        fragment = self.buffer + suffix[:len("<tf-check")]
+        return any(name.startswith(fragment) and name != fragment for name in self._check_names)
+
+    def opens_check(self, suffix: str) -> bool:
+        return (self.buffer + suffix[:len("<tf-check")]).startswith(self._check_names)
+
+    def only_check_possible(self) -> bool:
+        return self.possible_check() and not any(
+            tag.startswith(self.buffer) and tag not in self._check_names for tag in self.tag_prefixes)
 
     def feed(self, text: str) -> list[Command]:
         """
@@ -194,6 +212,7 @@ class StreamingParser:
 
         返回 None 表示干净。返回 ParseError 表示有残缺命令。
         """
+        self._line_start = True
         if not self.buffer.strip():
             self.buffer = ""
             return None
@@ -235,12 +254,22 @@ class StreamingParser:
             return None
 
         if start > 0:
-            self.buffer = self.buffer[start:]
+            self._consume_prose(start)
             start = 0
 
+        if self.buffer in self.tag_prefixes:
+            return None  # The tool name may still be growing across chunks.
+        if not self._line_start:
+            # A complete command may start a reasoning line or follow a real
+            # command. A tag embedded in prose may just describe a future action.
+            self.errors.append(ParseError(
+                message="思考行内的标签未执行。讨论写法用反引号，实际操作请从新行开头或回复正文发出。条件成立才执行时，先检查再写入。",
+                kind="inline_thought",
+            ))
+            self.buffer = ""
+            return None
+
         if self.buffer.startswith(MIXED_TOOL_PREFIX):
-            if self.buffer in self.tag_prefixes:
-                return None  # The tool name may still be growing across chunks.
             self.errors.append(ParseError(
                 message='混用了 tool_call 包装和 tf-* 命令，未执行。请直接发完整标签，例如 <tf-read id="N" path="文件名" />，用新戳记替换 N。',
                 kind="mixed_tool_markup",
@@ -286,13 +315,18 @@ class StreamingParser:
         match = self.tag_start_re.search(self.buffer)
         return match.start() if match else None
 
+    def _consume_prose(self, count: int) -> None:
+        if self._reasoning:
+            _, newline, last = self.buffer[:count].rpartition("\n")
+            if newline or last.strip():
+                self._line_start = not last.strip()
+        self.buffer = self.buffer[count:]
+
     def _keep_possible_tag_tail(self) -> None:
-        last_lt = self.buffer.rfind("<")
-        if last_lt < 0:
-            self.buffer = ""
-            return
-        tail = self.buffer[last_lt:]
-        self.buffer = tail if self._is_potential_tag_prefix(tail) else ""
+        start = self.buffer.rfind("<")
+        if start < 0 or not self._is_potential_tag_prefix(self.buffer[start:]):
+            start = len(self.buffer)
+        self._consume_prose(start)
 
     def _is_potential_tag_prefix(self, tail: str) -> bool:
         if not tail or tail == "<":
@@ -485,7 +519,10 @@ class StreamingParser:
                 sections = EDIT_DIVIDER_RE.split(body[len('<old>'):-len('</new>')], maxsplit=2)
                 if not body.startswith('<old>') or not body.endswith('</new>') or len(sections) != 2:
                     self.errors.append(ParseError(
-                        message=f"<edit id={cmd_id}> 需要一对明确的 <old>/<new> 段；正文含分隔符时使用原生 edit",
+                        message=(f"edit id={cmd_id} 没有执行。每处修改单独发一条，先用 </old> 结束旧文本，"
+                                 "再写 <new>。严格按这个格式替换示例中的值："
+                                 '<tf-edit id="N" path="文件"><old>原文</old><new>新文</new></tf-edit>。'
+                                 "只重发未完成的修改，保留已成功的操作。"),
                         kind="missing_edit_sections",
                         raw=raw[:200],
                     ))
@@ -516,6 +553,7 @@ class StreamingParser:
     def reset(self):
         """重置解析器（新会话时调用）。"""
         self.buffer = ""
+        self._line_start = True
         self.errors.clear()
         self._seen_ids.clear()
         self._seen_ids_order.clear()

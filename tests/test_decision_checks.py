@@ -101,6 +101,34 @@ class DecisionChecks(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.answer(), FIXED)
                 self.assertIn("PARSER ERROR", json.dumps(self.bodies[1]))
 
+    async def test_every_guard_name_split_blocks_overtaking_on_each_wire(self):
+        self.log.write_bytes(b"ERROR: fixture")
+        for cut in range(1, len('<tf-check')+1):
+            for owner, foreign in (('reasoning_content',choice({'content':WRITE+SUCCESS})),
+                                   ('content',choice({'reasoning_content':WRITE})),
+                                   ('content',native_write(None))):
+                with self.subTest(cut=cut,owner=owner,foreign=foreign):
+                    reply=Stream(choice({owner:CHECK[:cut]}),foreign,choice({owner:CHECK[cut:]}),
+                                 choice({'content':SUCCESS},'stop'),'[DONE]')
+                    a=await self.setup_agent(reply, [FIXED], enable_native_tools=True)
+                    await a.run("Guard.")
+                    self.assertEqual(self.answer(),FIXED)
+                    self.assertFalse(self.out.exists())
+                    self.assertFalse((self.root/"result.txt").exists())
+                    self.assertIn("PARSER ERROR", json.dumps(self.bodies[1]))
+
+    async def test_less_than_and_unrelated_prefix_do_not_swallow_following_action(self):
+        for before,after in [('a <',' b'), ('a <',''), ('<tf-c','ategory>')]:
+            with self.subTest(before=before,after=after):
+                target = f'file{len(before)}{len(after)}'
+                response=Stream(choice({'reasoning_content':before}),choice({'content':
+                    '<tf-write id="1" path="'+target+'">done</tf-write>'+SUCCESS}),
+                    choice({'reasoning_content':after}),choice({},'stop'),'[DONE]')
+                a=await self.setup_agent(response)
+                await a.run("Write.")
+                self.assertEqual((self.root/target).read_bytes(),b"done")
+                self.assertEqual(self.answer(),SUCCESS)
+
     async def test_native_failure_drops_unsettled_prose_in_ui_and_model_history(self):
         def drift(event):
             if event["type"] == "tool_completed" and event["tool"] == "check":
@@ -147,15 +175,64 @@ class DecisionChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a.context.records[-1].status, "conflict")
         self.assertEqual(self.answer(), FIXED)
 
-    async def test_optional_text_only_execution_keeps_reasoning_and_runs_only_visible_command(self):
-        a = await self.setup_agent({"reasoning_content": CHECK + WRITE, "content": '<tf-touch id="1" path="real"/>Done.'},
-                                   tool_protocol={"execute_thinking": False})
-        await a.run("Only the visible action.")
-        self.assertEqual([r.tool for r in a.context.records], ["touch"])
+    async def test_reasoning_and_reply_report_one_action_for_same_id(self):
+        append = '<tf-append id="1" path="ok.txt">x</tf-append>'
+        a = await self.setup_agent({"reasoning_content": append, "content": append + "Done."})
+        await a.run("Append once.")
+        self.assertEqual(self.out.read_bytes(), b"x")
+        self.assertEqual(self.answer(), "Done.")
+        self.assertEqual(len(a.context.records), 1)
+        self.assertEqual(a.usage.turns[0].commands_executed, 1)
+        self.assertEqual(a.messages[-1]["reasoning_content"], append)
+
+    async def test_prose_in_reasoning_cannot_write_before_check(self):
+        self.log.write_bytes(b"ERROR: missing asset\n")
+        draft = "如果检查成功可以这样写 " + WRITE + "\n" + CHECK
+        for parts in ([draft], list(draft)):
+            with self.subTest(parts=len(parts)):
+                frames = [choice({"reasoning_content":x}) for x in parts]
+                a = await self.setup_agent(Stream(*frames, choice({"content": SUCCESS}, "stop"), "[DONE]"),
+                                           [CHECK + WRITE + SUCCESS], [FIXED])
+                await a.run("Create the marker only on success.")
+                self.assertFalse(self.out.exists())
+                self.assertEqual(self.answer(), FIXED)
+                self.assertIn("inline_thought", [e["error_kind"] for e in self.events if e["type"]=="parser_error"])
+                self.assertEqual([r.status for r in a.context.records], ["failed","skipped"])
+
+    async def test_reasoning_line_restarts_after_prose_and_across_requests(self):
+        content = 'Some prose.\r\n  ' + CHECK + WRITE
+        frames = [choice({"reasoning_content":s}) for s in content]
+        a = await self.setup_agent(Stream(*frames,choice({"content":SUCCESS},"stop"),"[DONE]"))
+        await a.run("Create the marker.")
+        self.assertEqual(self.answer(), SUCCESS)
+        self.assertEqual(self.out.read_bytes(), b"passed")
+        self.assertEqual(len(self.bodies), 1)
+
+    async def test_distinct_ids_preserve_intentional_duplicate_writes(self):
+        first = '<tf-append id="1" path="ok.txt">x</tf-append>'
+        a = await self.setup_agent({"reasoning_content": first, "content": first.replace('"1"', '"2"') + "Done."})
+        await a.run("Append twice.")
+        self.assertEqual(self.out.read_bytes(), b"xx")
+        self.assertEqual(a.usage.turns[0].commands_executed, 2)
+
+    async def test_same_read_id_in_either_channel_uses_one_real_receipt(self):
+        read = '<tf-read id="1" path="build.log" />'
+        for think, text in [(read + read, ''), (read, read), ('', read + read)]:
+            a = await self.setup_agent({"reasoning_content":think, "content":text}, ["Done."])
+            await a.run("Read the log.")
+            self.assertEqual(len(self.bodies), 2)
+            self.assertEqual(len(a.context.records), 1)
+            self.assertEqual(a.usage.turns[0].commands_executed, 1)
+            self.assertFalse(any(e["type"] == "parser_error" for e in self.events))
+            self.assertEqual(self.bodies[1]["messages"][-1]["content"].count("INFO: done"), 1)
+
+    async def test_changed_arguments_on_replayed_read_stop_dependent_write(self):
+        read = '<tf-read id="1" path="build.log" />'
+        a = await self.setup_agent([read + read.replace('build.log', 'other.txt') + WRITE], [FIXED])
+        await a.run("Read.")
         self.assertFalse(self.out.exists())
-        self.assertTrue((self.root / "real").exists())
-        self.assertEqual(a.messages[-1]["reasoning_content"], CHECK + WRITE)
-        self.assertIn("仅在回复正文", a.build_system_prompt())
+        self.assertEqual([r.status for r in a.context.records], ["success","failed","skipped"])
+        self.assertIn("conflicts", json.dumps(self.bodies[1]))
 
     async def test_pass_one_request_no_read_grant_and_no_early_success(self):
         a = await self.setup_agent(["Starting." + CHECK[:8], CHECK[8:] + WRITE + SUCCESS])

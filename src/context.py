@@ -174,10 +174,12 @@ class CommandRecord:
             if self.truncated or self.payload_clipped or self.output_sizes[name] > 8000:
                 lines.append(f'  original {name}: {ref} ({self.output_sizes[name]} characters; use recall)')
 
-        if (read_spans is not None and self.tool == 'read' and self.status == 'success'
+        if (read_spans is not None and (self.tool == 'read' or (self.tool == 'grep' and self.read_note))
+                and self.status == 'success'
                 and include_payload and not self.payload_clipped
                 and (max_content_chars <= 0 or len(self.stdout) <= max_content_chars)):
-            start = len(lines[0]) + (len('\n  stdout: ') if self.stdout else 0)
+            prefix = '\n  stdout: ' if self.tool == 'read' else '\n'
+            start = len(lines[0]) + (len(prefix) if self.stdout else 0)
             read_spans.append({'id': self.id, 'start': start, 'end': start + len(self.stdout)})
         return "\n".join(lines)
 
