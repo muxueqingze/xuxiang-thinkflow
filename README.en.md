@@ -10,7 +10,7 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > Predictable tool calls do not have to interrupt model reasoning.
 
-**Development build** · A file check can guard subsequent actions within one response. Reads can resolve a unique glob match. A verified search hit supports exact edits of the delivered text. Stale local edits can return a fresh observation along with the conflict. [Examples and SDK extensions (Chinese)](docs/conditional-execution.md)
+**Development build** · Apply multiple replacements to one file in a single edit. Each match must be unique, observed and disjoint in the original version. A verified search hit supports an exact edit. SDK hosts can bind file conditions to a destination for a single run and check the final reply via `agent.last_answer`. [Examples and SDK extensions (Chinese)](docs/conditional-execution.md)
 
 Xuxiang ThinkFlow is an experimental streaming tool-call agent harness. It explores one technical claim: not every tool call should become a model-turn boundary.
 

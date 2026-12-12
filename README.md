@@ -8,7 +8,7 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > 可预测式工具调用不需要打断模型的推理与思考。
 
-**开发版**　文件条件和后续动作可以在一次生成中完成。只知道文件名时可以读取唯一匹配文件。搜索只命中一行并收到精确位置后，可以直接局部编辑。遇到已有全文版本过期时，续想按权限重读并保留外部改动，等待模型重新判断。[示例与 SDK 扩展](docs/conditional-execution.md)
+**开发版**　唯一搜索命中可直接局部编辑。同一文件的多处替换能一次提交，任何一处不匹配就保持原文。已有全文版本过期时，续想按权限重读。SDK 宿主可把文件条件绑定到本次任务的写入目标，并用 `agent.last_answer` 验收答复。[用法和扩展](docs/conditional-execution.md)
 
 **安装 0.11.1：** [Windows 桌面安装版](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.1/ThinkFlow-0.11.1-Windows-x64-Setup.exe) · [便携 ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.1/ThinkFlow-0.11.1-Windows-x64.zip) · CLI：`npm install -g xuxiang-agent`。桌面自带运行时，npm 只安装 CLI。[版本说明](docs/release-0.11.1.md)
 

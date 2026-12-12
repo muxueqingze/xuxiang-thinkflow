@@ -19,7 +19,7 @@ SUCCESS = "ARTIFACT_CREATED"
 FIXED = "Correction."
 
 
-class DecisionChecks(unittest.IsolatedAsyncioTestCase):
+class DecisionFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -61,6 +61,8 @@ class DecisionChecks(unittest.IsolatedAsyncioTestCase):
     def answer(self):
         return "".join(e["text"] for e in self.events if e["type"] == "text_delta")
 
+
+class DecisionChecks(DecisionFixture):
     async def test_mixed_tool_markup_never_becomes_answer_or_action(self):
         # A real provider returned this instead of the requested read-back.
         bad = '<tool_call>tf-read id="6" path="model.py" /><tool_call>tf-read id="7" path="test.py" />'

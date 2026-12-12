@@ -11,7 +11,7 @@ import time
 
 from bench.harness_benchmark_20260929.adapters import configuration, write_configs
 from bench.harness_benchmark_20260929.meter import Meter
-from .cases import CASES, create, grade
+from .cases import CASES, HOST_CASES, create, grade
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "glm-5.4"
@@ -112,6 +112,8 @@ def result_for(name, stream):
 def one(name, case, directory, key, reference=None):
     if case not in CASES:
         raise ValueError(case)
+    if case in HOST_CASES and name != 'thinkflow':
+        raise ValueError('The host condition probes require the current ThinkFlow SDK.')
     directory.mkdir(parents=True)
     work=directory/'project'
     work.mkdir()
@@ -121,6 +123,8 @@ def one(name, case, directory, key, reference=None):
     url=meter.start()
     try:
         command,env=client(name,directory,url,meter.token,reference)
+        if case in HOST_CASES:
+            env['BENCH_WRITE_CONDITIONS']=json.dumps({'release':[{'path':'review.txt','equals':'approved'}]})
         began=time.monotonic()
         p=subprocess.Popen(command,cwd=work,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW)
@@ -138,6 +142,10 @@ def one(name, case, directory, key, reference=None):
     result=result_for(name,out)
     reply=result.pop('answer')
     checks=grade(case,work,reply)
+    if case in HOST_CASES:
+        verdict='success' if case=='approved' else 'failed'
+        checks['verdict']=result.get('conditions')==[verdict]
+        checks['one_write']=[step[1:] for step in result.get('tools',[])]==[['write',verdict]]
     models=sorted({r.get('response_model','') for r in meter.requests})
     normal=result['reason'] in ('stop','completed') and not result.get('last_error') and p.returncode==0
     result.update(harness=name, case=case, passed=normal and all(checks.values()), checks=checks,

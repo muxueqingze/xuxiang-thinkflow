@@ -156,9 +156,13 @@ asyncio.run(main())
 
 通过 `agent.file_checks.register("starts", "首行前缀", str.startswith)` 给当前实例增加条件。CLI、SDK 和桌面共用流式执行规则。局部编辑的全文版本冲突在下一次获准继续时按权限重读。[完整示例与使用边界](conditional-execution.md)
 
+要保证模型直接发出写入时也核对条件，可在一次 `agent.run` 上传入 `write_conditions={"release": [{"path": "review.txt", "equals": "approved"}]}`。自定义工具用 `ToolSpec(write_target="output", ...)` 声明目标参数，框架按有副作用的工具调度。[目录匹配、条件时效与扩展边界](conditional-execution.md#宿主在写入之前做决定)
+
 CLI 和 SDK 持久存储在写入时校验快照版本。若原文件已由其他实例更新，CLI 用 `/resume` 重新载入，SDK 重新读取并装载快照后再继续。保留会话旁的 `.lock` 文件。
 
 ### 固定任务的收尾验收
+
+`agent.last_answer` 直接提供最后一轮已确认的可见答复，保留长度续写。收尾检查可读取它来核对格式。运行未通过验收、加载快照、重置会话或开始下一任务时清空。它不写入快照。
 
 SDK 宿主知道具体交付条件时，可以给本次 `run` 传入一个快速、只读的本地检查。返回 `None` 表示通过，返回非空字符串说明还缺什么。例如下面的任务要求精确的文件内容。
 

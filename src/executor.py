@@ -70,6 +70,38 @@ class StaleFullRead(FileRevisionConflict):
     """An observed file still exists, but its bytes have changed."""
 
 
+def _apply_edits(content: str, command: Command, observed: ReadObservation | None):
+    """Resolve every replacement on the original version before touching disk."""
+    edits = command.edits
+    if edits is None:
+        edits = [{"old_text": command.old_text, "new_text": command.new_text}]
+    elif (not isinstance(edits, list) or not edits or command.old_text is not None
+          or command.new_text is not None or command.match is not None):
+        raise ValueError("edits 需要非空替换列表，不能同时使用 old_text、new_text 或 match。")
+    spans = []
+    for index, pair in enumerate(edits, 1):
+        if (not isinstance(pair, dict) or pair.keys() != {"old_text", "new_text"}
+                or not all(isinstance(value, str) for value in pair.values())):
+            raise ValueError(f"第 {index} 处需要字符串 old_text 和 new_text。")
+        old = pair["old_text"]
+        start = content.find(old)
+        if not old or start < 0 or content.find(old, start + 1) >= 0:
+            raise ValueError(f"第 {index} 处 oldText 必须唯一且非空（包括重叠匹配）")
+        end = start + len(old)
+        if observed is not None and not observed.covers(start, end):
+            raise FileRevisionConflict(f"read_required: edit {index} extends beyond the observed range; read that range first")
+        spans.append((start, end, pair["new_text"], index))
+    spans.sort(key=lambda span: span[0])
+    parts, cursor = [], 0
+    for start, end, new, index in spans:
+        if start < cursor:
+            raise ValueError(f"第 {index} 处与另一处替换重叠。请合并为一处。")
+        parts.extend((content[cursor:start], new))
+        cursor = end
+    parts.append(content[cursor:])
+    return "".join(parts).encode("utf-8"), spans
+
+
 class ExecutionCancelled(asyncio.CancelledError):
     def __init__(self, result: ExecutionResult):
         super().__init__(result.error)
@@ -263,6 +295,30 @@ class Executor:
             if stop is None and isinstance(result, ExecutionResult):
                 raise ExecutionCancelled(result) from None
             raise
+
+    def write_key(self, target: str) -> str:
+        """Match SDK rules using the same workspace and case rules as writes."""
+        if not isinstance(target, str) or not target:
+            raise ValueError("write_conditions 的目标须为非空文件路径。")
+        return self._revision_key(self._normalize_path(target))
+
+    def prepare_write_conditions(self, conditions: dict | None) -> dict[str, list[dict]]:
+        """Validate and freeze the host's rules before recording a user request."""
+        if conditions is None:
+            return {}
+        if not isinstance(conditions, dict):
+            raise ValueError("write_conditions 需要目标路径到条件列表的映射。")
+        prepared = {}
+        for target, checks in conditions.items():
+            key = self.write_key(target)
+            if not isinstance(checks, list) or not checks:
+                raise ValueError("write_conditions 每个目标需要非空条件列表。")
+            for check in checks:
+                if not isinstance(check, dict) or not isinstance(check.get('path'), str) or not check['path']:
+                    raise ValueError("write_conditions 每项需要非空 path。")
+                self.file_checks.condition(check)
+                prepared.setdefault(key, []).append(dict(check))
+        return prepared
 
     async def check_file(self, arguments: dict) -> ExecutionResult:
         """Compare a complete version without granting any read/edit coverage."""
@@ -666,7 +722,9 @@ class Executor:
         if command.tool == "copy" and command.dest is None:
             return ExecutionResult(False, tool="copy", error="缺少 dest")
         if command.tool == "edit":
-            if not isinstance(command.old_text, str) or not isinstance(command.new_text, str):
+            if command.edits is not None and command.match is not None:
+                return ExecutionResult(False, tool="edit", error="edits 不能同时使用 match。")
+            if command.edits is None and (not isinstance(command.old_text, str) or not isinstance(command.new_text, str)):
                 return ExecutionResult(False, tool="edit", error="old_text / new_text 必须是字符串")
             if command.match not in (None, "file"):
                 return ExecutionResult(False, tool="edit", error='edit 的 match 仅支持 "file"')
@@ -720,15 +778,7 @@ class Executor:
                     elif command.tool == "edit":
                         if before is None:
                             raise FileNotFoundError("文件不存在")
-                        content = before.decode("utf-8")
-                        edit_start = content.find(command.old_text)
-                        if (not command.old_text or edit_start < 0
-                                or content.find(command.old_text, edit_start + 1) >= 0):
-                            raise ValueError("oldText 必须唯一且非空（包括重叠匹配）")
-                        edit_end = edit_start + len(command.old_text)
-                        if observed is not None and not observed.covers(edit_start, edit_end):
-                            raise FileRevisionConflict("read_required: old_text extends beyond the observed range; read that range first")
-                        after = content.replace(command.old_text, command.new_text, 1).encode("utf-8")
+                        after, spans = _apply_edits(before.decode("utf-8"), command, observed)
                     else:
                         raise ValueError("unsupported file mutation")
                     if len(after) > MAX_GUARDED_FILE_BYTES:
@@ -770,7 +820,10 @@ class Executor:
                     key = self._revision_key(path)
                     if observed is not None:
                         self._discard_pending_reads(key)
-                        observed.after_edit(edit_start, edit_end, len(command.new_text), revision)
+                        # Reverse offsets keep all yet-to-be-updated spans in
+                        # the coordinates of the observed original.
+                        for start, end, new, _ in reversed(spans):
+                            observed.after_edit(start, end, len(new), revision)
                     elif command.tool == "copy":
                         self._inherit_copy_baseline(source, key, revision)
                     else:

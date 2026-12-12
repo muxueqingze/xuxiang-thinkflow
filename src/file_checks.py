@@ -14,12 +14,13 @@ class CheckConflict(ValueError):
     """An earlier successful check no longer describes the input on disk."""
 
 
-def decode_check(raw: str) -> dict:
+def decode_file_arguments(raw: str) -> dict:
+    """A duplicate key must never silently discard a predicate or replacement."""
     def unique_fields(items):
         data = {}
         for key, value in items:
             if key in data:
-                raise ValueError(f"check 字段重复：{key}")
+                raise ValueError(f"文件工具字段重复：{key}")
             data[key] = value
         return data
     return json.loads(raw, object_pairs_hook=unique_fields)
@@ -47,14 +48,16 @@ class FileChecks:
         return "、".join(f"{k}（{self.schema['properties'][k]['description']}）" for k in self._rules)
 
     @contextmanager
-    def response(self):
-        token = self._versions.set({})
+    def scope(self):
+        """A response pins its inputs. A guarded action inherits them without
+        binding unrelated actions to the host's additional input versions."""
+        token = self._versions.set(dict(self._versions.get() or {}))
         try:
             yield
         finally:
             self._versions.reset(token)
 
-    def evaluate(self, path: str, arguments: dict, text: str, revision: str) -> str:
+    def condition(self, arguments: dict) -> tuple[str, str]:
         names = set(arguments) - {"path"}
         if len(names) != 1 or not names <= self._rules.keys():
             raise ValueError("check 需要 path 和一个条件：" + self.describe())
@@ -62,6 +65,10 @@ class FileChecks:
         value = arguments[name]
         if not isinstance(value, str) or (not value and name in ("contains", "not_contains")):
             raise ValueError(f"check 参数 {name} 必须是字符串，查找内容不能为空。")
+        return name, value
+
+    def evaluate(self, path: str, arguments: dict, text: str, revision: str) -> str:
+        name, value = self.condition(arguments)
         result = self._rules[name](text, value)
         if type(result) is not bool:
             raise TypeError(f"check {name} must return a bool")

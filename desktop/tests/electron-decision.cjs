@@ -22,7 +22,12 @@ async function main() {
     '先读取新日志。<tf-read id="5" path="build.log"/>',
     '已经读取。',
     '<tf-edit id="6" path="build.log"><old>ERROR</old><new>INFO</new></tf-edit>错误的成功断言',
-    '<tf-edit id="7" path="build.log"><old>ERROR</old><new>INFO</new></tf-edit>已保留外部修改。'
+    '<tf-edit id="7" path="build.log"><old>ERROR</old><new>INFO</new></tf-edit>已保留外部修改。',
+    '<tf-edit id="8" path="build.log"><old>external line</old><new>INFO in fixture</new>' +
+      '<old>INFO in fixture</old><new>external line</new></tf-edit>两行已互换。',
+    '<tf-edit id="9" path="build.log"><old>external line</old><new>partial</new>' +
+      '<old>absent line</old><new>missing</new></tf-edit>错误的成功断言',
+    '其中一处没有匹配，保留原文件。'
   ];
   const server = http.createServer((request, response) => {
     let body = '';
@@ -128,7 +133,36 @@ async function main() {
     assert.deepEqual(last.ledger.slice(-4).map(x=>x.status),['success','conflict','success','success']);
     assert.deepEqual(errors,[]);
     await page.screenshot({path:path.join(work,'conflict.png')});
-    console.log(JSON.stringify({info,work,settings:box,requests:requests.length,statuses:last.ledger.map(x=>x.status)}));
+    const changes = () => page.evaluate(async ()=>(await window.thinkflow.request('workspace_changes')).changes);
+    const before = await changes();
+    await run('互换这两行，一次修改。',10);
+    assert.equal(requests.length,8);
+    assert.equal(fs.readFileSync(path.join(cwd,'build.log'),'utf8'),'INFO in fixture\nexternal line');
+    const added = (await changes()).filter(x=>!before.some(y=>y.id===x.id));
+    assert.equal(added.length,1);
+    assert.equal(added[0].can_revert,true);
+    await run('再试两处修改，任一处不匹配就都不改。',12);
+    assert.equal(requests.length,10);
+    assert.equal((await changes()).length,before.length+1);
+    assert.equal(fs.readFileSync(path.join(cwd,'build.log'),'utf8'),'INFO in fixture\nexternal line');
+    assert.equal(await page.evaluate(()=>window.observedReplies.join('').includes('错误的成功断言')),false);
+    const after = await page.evaluate(()=>window.thinkflow.request('get_state'));
+    assert.deepEqual(after.ledger.slice(-2).map(r=>r.status),['success','failed']);
+    await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(1230,810));
+    await page.locator('#open-changes').click();
+    await page.locator('#source-agent').click();
+    await page.locator('[data-change-id="'+added[0].id+'"]').click();
+    await page.locator('#change-preview').waitFor({state:'visible',timeout:5000});
+    assert.match(await page.locator('#change-diff').innerText(),/external line/);
+    await page.screenshot({path:path.join(work,'batch.png')});
+    await page.locator('#open-revert').click();
+    await page.locator('#confirm-revert').click();
+    await page.locator('#revert-dialog').waitFor({state:'hidden',timeout:5000});
+    assert.equal(fs.readFileSync(path.join(cwd,'build.log'),'utf8'),'external line\nINFO in fixture');
+    assert.ok((await changes()).some(x=>x.undo_of===added[0].id));
+    assert.deepEqual(errors,[]);
+    console.log(JSON.stringify({info,work,settings:box,requests:requests.length,
+      statuses:after.ledger.map(x=>x.status),batchChanges:added.length,reverted:true}));
   } finally {
     if (app) await app.close();
     server.closeAllConnections();

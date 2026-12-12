@@ -6,6 +6,8 @@
 
 开发版会将前面工具轮次的说明折叠在「查看处理过程」中。点击复制只取最后的答复。展开仍可阅读前文，保存与导出保留原文。流式续写同一段答复时不会拆开。
 
+同一文件多处修改需要一起回退时，可以要求“用一次 edit 同时替换这几处”。如果任一处定位失败，文件保持原样。打开“变更 → 本会话”，选择有快照的修改，预览后点击“回退这次变更”。模型分开发出的多次命令仍有各自的变更记录。
+
 在 [GitHub Releases](https://github.com/muxueqingze/xuxiang-thinkflow/releases) 下载 Windows x64 的 `ThinkFlow-版本-Windows-x64-Setup.exe`，双击安装。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\ThinkFlow`，可以在向导里更改目录。安装后从开始菜单打开「续想 ThinkFlow」。可在 Windows「设置 → 应用」卸载，配置和会话会保留。
 
 便携版下载 `ThinkFlow-版本-Windows-x64.zip`，完整解压后双击 `ThinkFlow.exe`。两种桌面包都自带应用所需的 Node.js 和 Python 运行时。具体项目的编译器和运行时按项目配置。首次打开时选择工作区，再在「设置 → 模型连接」填写兼容端点和模型。

@@ -76,6 +76,7 @@ class ToolSpec:
     handler: ToolHandler | None = None
     pass_call_id: bool = False
     available: Callable[[], bool] | None = None
+    write_target: str | None = None  # Path argument for task-scoped file conditions.
 
     def without_handler(self) -> dict:
         return {
@@ -92,6 +93,13 @@ class ToolRegistry:
         self._tools: dict[str, ToolSpec] = {}
 
     def register(self, spec: ToolSpec, handler: ToolHandler, *, pass_call_id: bool | None = None) -> None:
+        if spec.write_target is not None:
+            if not spec.write_target or spec.write_target not in spec.parameters.get("properties", {}):
+                raise ValueError(f"{spec.name} needs a declared write_target argument")
+            # A file-producing extension must participate in effect ordering,
+            # approval, reply confirmation and failure barriers even by default.
+            if spec.kind in (TOOL_KIND_INPUT, TOOL_KIND_STATE):
+                spec = replace(spec, kind=TOOL_KIND_OUTPUT)
         self._tools[spec.name] = replace(spec, handler=handler,
                                          pass_call_id=spec.pass_call_id if pass_call_id is None else pass_call_id)
 
@@ -115,6 +123,10 @@ class ToolRegistry:
 
     def kind_map(self) -> dict[str, str]:
         return {name: spec.kind for name, spec in self._tools.items()}
+
+    def write_target(self, name: str) -> str | None:
+        spec = self._tools.get(name)
+        return spec.write_target if spec else None
 
     def information_only(self, name: str) -> bool:
         return (self.kind(name) == TOOL_KIND_INPUT and self.flow(name) == TOOL_FLOW_BLOCKING
@@ -284,6 +296,7 @@ BUILTIN_TOOL_SPECS = [
     ),
     ToolSpec(
         name="write",
+        write_target="path",
         description="覆盖写入文件。输出式写文件优先用 tf-write 流式协议；此工具用于兼容传统 tool_call。",
         kind=TOOL_KIND_OUTPUT,
         flow=TOOL_FLOW_DELAYED,
@@ -299,6 +312,7 @@ BUILTIN_TOOL_SPECS = [
     ),
     ToolSpec(
         name="append",
+        write_target="path",
         description="追加写入文件。输出式追加优先用 tf-append 流式协议；此工具用于兼容传统 tool_call。",
         kind=TOOL_KIND_OUTPUT,
         flow=TOOL_FLOW_DELAYED,
@@ -314,7 +328,8 @@ BUILTIN_TOOL_SPECS = [
     ),
     ToolSpec(
         name="edit",
-        description="按已知完整旧正文逐字节校验并替换整文件（match=file），或替换已读范围内的唯一文本片段。",
+        write_target="path",
+        description="单处使用 old_text 和 new_text，整文件逐字节比较可加 match=file。多处只传 edits，按同一原文中已读、唯一且互不重叠的片段一次替换。",
         kind=TOOL_KIND_OUTPUT,
         flow=TOOL_FLOW_DELAYED,
         risk=TOOL_RISK_MEDIUM,
@@ -325,12 +340,18 @@ BUILTIN_TOOL_SPECS = [
                 "old_text": {"type": "string", "description": "要替换的唯一旧文本"},
                 "match": {"type": "string", "enum": ["file"], "description": "已知完整旧正文时可指定 file，逐字节相同才替换整份文件"},
                 "new_text": {"type": "string", "description": "替换后的新文本"},
+                "edits": {"type": "array", "minItems": 1, "items": {
+                    "type": "object", "properties": {
+                        "old_text": {"type": "string", "minLength": 1},
+                        "new_text": {"type": "string"},
+                    }, "required": ["old_text", "new_text"], "additionalProperties": False}},
             },
-            "required": ["path", "old_text", "new_text"],
+            "required": ["path"],
         },
     ),
     ToolSpec(
         name="mkdir",
+        write_target="path",
         description="创建目录，包括父目录。",
         kind=TOOL_KIND_OUTPUT,
         flow=TOOL_FLOW_DELAYED,
@@ -343,6 +364,7 @@ BUILTIN_TOOL_SPECS = [
     ),
     ToolSpec(
         name="touch",
+        write_target="path",
         description="创建空文件或更新文件时间戳。",
         kind=TOOL_KIND_OUTPUT,
         flow=TOOL_FLOW_DELAYED,
@@ -355,6 +377,7 @@ BUILTIN_TOOL_SPECS = [
     ),
     ToolSpec(
         name="copy",
+        write_target="dest",
         description="复制文件到目标路径。",
         kind=TOOL_KIND_OUTPUT,
         flow=TOOL_FLOW_DELAYED,

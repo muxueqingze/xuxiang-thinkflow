@@ -15,7 +15,7 @@ class LiveTaskTests(unittest.TestCase):
         self.work = Path(self.enterContext(TemporaryDirectory(prefix="thinkflow-live-task-")))
 
     def test_exact_tasks_detect_unwanted_changes_and_wrong_reply(self):
-        for name in ("pass","fail","locate","bundle","search"):
+        for name in ("pass","fail","locate","bundle","search","approved","pending","rates"):
             work=self.work/name
             create(name,work)
             _, expected, reply, _ = fixture(name)

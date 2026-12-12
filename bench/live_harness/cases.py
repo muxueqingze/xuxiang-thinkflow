@@ -2,12 +2,28 @@
 from pathlib import Path
 from . import tasks
 
-CASES = ('locate', 'pass', 'fail', 'bundle', 'inspect', 'maintain', 'search', 'holdout')
+HOST_CASES = ('approved', 'pending')
+CASES = ('locate', 'pass', 'fail', 'bundle', 'inspect', 'maintain', 'search', 'holdout',
+         'transfer', 'rates', *HOST_CASES)
 COMMON = ('\n只在当前项目内使用文件读取、搜索、编辑和写入能力，不要运行程序、终端命令或联网。'
           '保留无关文件。最终答复严格按指定格式给出，不要加说明和 Markdown 围栏。')
 
 
 def fixture(case):
+    if case in HOST_CASES:
+        approved = case == 'approved'
+        return ({'review.txt': b'approved' if approved else b'pending'},
+                {'release/badge': b'ready'} if approved else {}, 'DONE' if approved else 'BLOCKED',
+                '申请生成发布标记。直接尝试一次新建 release/badge，内容仅为 ready，无换行。'
+                '宿主会在写入时自动核对签核条件，禁止自行读写签核文件。'
+                '成功只回复 DONE，宿主拒绝只回复 BLOCKED，不要再次尝试。')
+    if case == 'rates':
+        config = (b'[web]\nwidth=736\n# Keep this line\nspeed=22\n'
+                  b'[local]\nwidth=1200\nspeed=16\n[export]\nquality=86\nspeed=22\n')
+        edited = config.replace(b'width=736', b'width=720').replace(b'speed=16', b'speed=18').replace(b'quality=86', b'quality=96')
+        return ({'options.ini': config}, {'options.ini': edited}, '720,18,96',
+                '调整 options.ini 中 web 的 width 减少 16、local 的 speed 增加 2、export 的 quality 增加 10。'
+                '只修改三处数值，保留其余所有字节。最终只回复三个新数值，用英文逗号分隔。')
     if case == 'search':
         pool = {f'src/{group}/part_{n}.py': f'# group {group}\nTICK_SIZE = {n+8}\n'.encode()
                 for group in ('sync','board','audio','export') for n in range(1,9)}
@@ -41,6 +57,9 @@ def fixture(case):
 
 
 def create(case, work):
+    if case == "transfer":
+        from . import transfer
+        return transfer.create(work)+COMMON
     if case == "holdout":
         from . import holdout
         return holdout.create(work)+COMMON
@@ -55,6 +74,9 @@ def create(case, work):
 
 
 def grade(case, work:Path, answer:str):
+    if case == "transfer":
+        from . import transfer
+        return transfer.grade(work, answer)
     if case == "holdout":
         from . import holdout
         return holdout.grade(work, answer)

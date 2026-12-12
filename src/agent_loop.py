@@ -66,7 +66,7 @@ from .usage_tracker import SessionUsage, TurnUsage
 from . import renderer
 from .events import RuntimeEvents, RuntimeView
 from .reply_delivery import ReplyDelivery
-from .file_checks import decode_check
+from .file_checks import decode_file_arguments
 
 import httpx
 
@@ -323,6 +323,9 @@ class AgentLoop:
         )
         self.set_output_secrets([config.provider.api_key, *(p.api_key for p in config.provider.provider_profiles)])
         self.file_checks = self.executor.file_checks
+        self._write_conditions: dict[str, list[dict]] = {}
+        self.last_answer: str | None = None
+        self._answer_parts: list[str] = []
         self._turn_checks: set[str] = set()
         self._stale_edit_path: str | None = None
         self.interfaces = ExternalInterfaces(config.interfaces, cwd=config.cwd, executor=self.executor)
@@ -391,6 +394,7 @@ class AgentLoop:
     def reset_session(self):
         if self._run_active:
             raise RuntimeError("Cannot reset a running session")
+        self.last_answer = None
         self.messages.clear()
         self.conversation = ConversationContext()
         self.context.reset()
@@ -523,8 +527,14 @@ class AgentLoop:
             required = spec.parameters["required"]
 
             async def execute(arguments, *, call_id):
+                if spec.name == "edit" and arguments.keys() - fields.keys():
+                    return ExecutionResult(False, "edit", error="edit 存在未声明的参数。")
                 for name in fields:
                     if name not in arguments and name not in required:
+                        continue
+                    if name == "edits":
+                        if not isinstance(arguments[name], list):
+                            return ExecutionResult(False, "edit", error="edits 需要非空替换列表。")
                         continue
                     if not isinstance(arguments.get(name), str):
                         return ExecutionResult(False, spec.name, error=f"Invalid tool arguments: {name} must be a string")
@@ -679,7 +689,7 @@ class AgentLoop:
     async def _execute_builtin(self, command: Command) -> ExecutionResult:
         if command.tool in self.parser.json_tools:
             try:
-                arguments = (decode_check(command.content) if command.tool == "check" else
+                arguments = (decode_file_arguments(command.content) if command.tool == "check" else
                              json.loads(command.content))
                 if not isinstance(arguments, dict):
                     raise ValueError('JSON正文必须是参数对象。')
@@ -699,7 +709,35 @@ class AgentLoop:
                                    error=denial, exit_code=126 if command.tool == "bash" else None)
         return await self._execute_registered(command.tool, arguments, command.id)
 
+    def _conditions_for(self, target: str) -> list[dict]:
+        path = Path(self.executor.write_key(target))
+        return [rule for entry in (path, *path.parents)
+                for rule in self._write_conditions.get(str(entry), ())]
+
     async def _execute_registered(self, name: str, arguments: dict, call_id: str) -> ExecutionResult:
+        field = self.tool_registry.write_target(name)
+        if self._write_conditions and field:
+            target = arguments.get(field)
+            if not isinstance(target, str) or not target:
+                return ExecutionResult(False, name, error=f"Invalid write target: {field}")
+            checks = self._conditions_for(target)
+            if checks:
+                with self.file_checks.scope():
+                    for check in checks:
+                        verdict = await self.executor.check_file(check)
+                        self.events.emit("write_condition_checked", id=call_id, tool=name, path=target,
+                                         source=check["path"], status=verdict.status_str,
+                                         revision=verdict.revision)
+                        if not verdict.success:
+                            return ExecutionResult(False, name, path=target, status=verdict.status_str,
+                                                   error="write_condition: " + verdict.error)
+                    result = await self._invoke_registered(name, arguments, call_id)
+                    if result.success:
+                        self._turn_checks.add(call_id)
+                    return result
+        return await self._invoke_registered(name, arguments, call_id)
+
+    async def _invoke_registered(self, name: str, arguments: dict, call_id: str) -> ExecutionResult:
         if self.file_checks.active and self.tool_registry.kind(name) in (
                 TOOL_KIND_OUTPUT, TOOL_KIND_EXEC, TOOL_KIND_GENERATE):
             try:
@@ -981,10 +1019,13 @@ class AgentLoop:
         return self.tool_registry.anthropic_tools(names=names)
 
     async def run(self, user_input: str, *, user_request: Optional[str] = None, attachment_paths=(),
-                  check_completion: Callable[[], str | None] | None = None):
-        """Run a task. An optional local completion check returns a missing requirement or None."""
+                  check_completion: Callable[[], str | None] | None = None,
+                  write_conditions: dict[str, list[dict[str, str]]] | None = None):
+        """Run a task with optional per-target file conditions and a final acceptance check."""
         if self._run_active:
             raise RuntimeError("This agent already has an active run")
+        self.last_answer = None
+        self._write_conditions = self.executor.prepare_write_conditions(write_conditions)
         self._run_active = True
         self._stale_edit_path = None
         self.last_error = ""
@@ -1038,6 +1079,7 @@ class AgentLoop:
                     if incoming:
                         # A new user request can cancel the original acceptance condition.
                         check_completion = None
+                        self._answer_parts.clear()
                         self._stale_edit_path = None
                         self._final_response_effects = None
                         self._pending_final_feedback = ""
@@ -1097,6 +1139,10 @@ class AgentLoop:
             self.last_error = str(exc)
             raise
         finally:
+            self._write_conditions = {}
+            self._answer_parts.clear()
+            if self.stopped_reason != 'completed' or self.last_error:
+                self.last_answer = None
             self._run_active = False
             self.usage.finish_run()
             self.events.emit("run_finished", cancelled=cancelled, error=self.last_error,
@@ -1141,15 +1187,18 @@ class AgentLoop:
 
     async def _run_one_turn(self) -> bool:
         self._delivered_answer = False
+        self.last_answer = None
         recovering = self._last_turn_failed
         self._last_turn_failed = False
         self._replayed_unknown_effect = False
         self.events.turn = self._turn_count + 1
         self.events.emit("turn_started")
         try:
-            with self.file_checks.response():
+            with self.file_checks.scope():
                 return await self._run_one_turn_impl(recovering)
         finally:
+            if self.usage.turns[-1].abort_reason != AbortReason.LENGTH:
+                self._answer_parts.clear()
             self.usage.turns[-1].end_time = time.time()
             self.events.emit("turn_finished", error=self.last_error,
                              failed=self._last_turn_failed)
@@ -1254,7 +1303,14 @@ class AgentLoop:
         thinking_command_gate = MarkdownFenceCommandGate(self.config.allow_legacy_tool_tags,
                                                         plugin_tools=self.plugin_tool_names, dsml_examples=dsml is not None)
         text_after_native: list[Command] = []
-        reply = ReplyDelivery(self.view.render_text_chunk)
+
+        def deliver(text):
+            # Use the actual confirmed stream, preserving whitespace across
+            # length continuations. A tool or correction turn starts afresh.
+            self._answer_parts.append(text)
+            self.view.render_text_chunk(text)
+
+        reply = ReplyDelivery(deliver)
         native_effect = False
 
         def visible_history(text):
@@ -1715,6 +1771,8 @@ class AgentLoop:
                                                 '继续遗漏的工作，完成后直接用正文交付。')
                 return True
             self._delivered_answer = has_answer
+            if has_answer:
+                self.last_answer = "".join(self._answer_parts)
             self.view.newline()
             return False
 
@@ -1978,7 +2036,7 @@ class AgentLoop:
                            status=result.status_str, bytes_written=result.bytes_written,
                            change_id=getattr(result, 'change_id', ''))
         if tool_input is not None:
-            summary = {key: value for key, value in tool_input.items() if key not in ("content", "old_text", "new_text")}
+            summary = {key: value for key, value in tool_input.items() if key not in ("content", "old_text", "new_text", "edits")}
             payload["input_summary"] = self.config.security.redact_text(json.dumps(summary, ensure_ascii=False))[:2000]
         self.events.emit(kind, **payload)
 
@@ -2000,7 +2058,7 @@ class AgentLoop:
             return ""
         return f"[THINKFLOW APPROVAL DENIED] tool={command.tool}; no side effect was executed."
 
-    def _prior_receipt(self, command: Command, fingerprint: str):
+    def _prior_receipt(self, command: Command, fingerprint: str, tool_input: dict | None = None):
         previous = self.context.original_receipt(command.id)
         executed = command.id in self._executed_ids
         if not (executed or previous or command.repeated_id or command.id in self.context.skipped_ids):
@@ -2017,9 +2075,13 @@ class AgentLoop:
                     identity = expected
             if not expected:
                 expected = identity
-        # A duplicated check in the two channels of one response is safe. A
-        # previous turn's successful check cannot authorize a fresh operation.
-        current = command.tool != "check" or command.id in self._turn_checks
+        # Only the current response may reuse a guarded success. Never turn a
+        # historical receipt into proof of the present condition or write.
+        guarded = command.tool == "check"
+        if self._write_conditions and (field := self.tool_registry.write_target(command.tool)):
+            target = (vars(command) if tool_input is None else tool_input).get(field)
+            guarded = not isinstance(target, str) or not target or bool(self._conditions_for(target))
+        current = not guarded or command.id in self._turn_checks
         if previous and current and previous.tool == command.tool and expected == fingerprint == identity:
             self.events.emit('tool_replay', id=command.id, tool=command.tool, disposition='same_input')
             if previous.status != "success":
@@ -2041,8 +2103,10 @@ class AgentLoop:
                                    read_note=previous.read_note)
         self.events.emit('tool_replay', id=command.id, tool=command.tool,
                          disposition='different_input' if expected and expected != fingerprint else 'unresolved')
-        result = ExecutionResult(success=False, tool=command.tool,
-                                 error=f"Command id={command.id} conflicts with an earlier or unresolved command; use a new id.")
+        outdated = not current and previous and previous.status == 'success' and expected == fingerprint
+        result = ExecutionResult(success=False, tool=command.tool, status="conflict" if outdated else "",
+            error=(f"Command id={command.id} has only a historical receipt. Recheck using a new id."
+                   if outdated else f"Command id={command.id} conflicts with an earlier or unresolved command; use a new id."))
         self.context.record(command, result, flow=self.tool_registry.flow(command.tool),
                             risk=self.tool_registry.risk(command.tool))
         return result
@@ -2117,8 +2181,8 @@ class AgentLoop:
             raw_input = tool_data.get("input", "")
             input_error = ""
             try:
-                if tool_name == "check":
-                    tool_input = decode_check(raw_input or "{}")
+                if tool_name in ("check", "edit"):
+                    tool_input = decode_file_arguments(raw_input or "{}")
                 else:
                     tool_input = json.loads(raw_input) if raw_input else {}
                 if not isinstance(tool_input, dict):
@@ -2270,6 +2334,7 @@ class AgentLoop:
                           tool=tool_name, need_result=True, **fields)
         if tool_name == 'edit':
             command.match = tool_input.get('match')
+            command.edits = tool_input.get('edits')
         if tool_name == 'recall':
             command.offset = tool_input.get('offset', 0)
             command.limit = tool_input.get('limit', 8000)
@@ -2296,7 +2361,7 @@ class AgentLoop:
                                 risk=self.tool_registry.risk(tool_name))
             self._tool_event("tool_completed", command, "native", result)
             return result
-        previous = self._prior_receipt(command, fingerprint)
+        previous = self._prior_receipt(command, fingerprint, tool_input)
         if previous is not None:
             if not previous.success:
                 self._last_turn_failed = True
@@ -2420,6 +2485,7 @@ class AgentLoop:
 
     def load_snapshot(self, data: dict):
         """恢复会话状态。"""
+        self.last_answer = None
         self.parser.reset()
         self.text_parser.reset()
         self.executor.restore_read_baselines(data.get('read_baselines', {}))

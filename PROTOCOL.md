@@ -198,6 +198,19 @@ ThinkFlow 不把所有工具都旁路化。工具按执行语义分流：
 - 局部观察不会升级成全文授权；write、append及覆盖已有copy目标仍要求完整读取。完整已知文件及自身完整写入保持原连续操作行为；外部修改后重新读取。
 - 替换失败（oldText 找不到）：视为执行失败，打断。
 
+同文件多处替换在一个命令内连续写完整的 old/new 对。例如互换两个已知且唯一的颜色值。
+
+```xml
+<tf-edit id="6" path="palette.txt">
+<old>blue</old><new>red</new>
+<old>red</old><new>blue</new>
+</tf-edit>
+```
+
+所有位置在原文定位，须互不重叠。任一处未读、不唯一或已过期都不写入。成功执行一次文件替换，记一条工具回执。启用变更存储并满足快照要求时能一起撤销。下一处依赖前一次写入的结果时，分开发命令。整文件比较只接收一对。
+
+局部编辑将 `</old><new>` 和 `</new><old>` 视作分隔符，两个标签之间可有空白。替换文本含这些字面序列时，用原生 `edit` 的 JSON 参数。单处仍可用 `old_text`、`new_text`。多处使用 `{"path":"palette.txt","edits":[{"old_text":"blue","new_text":"red"},{"old_text":"red","new_text":"blue"}]}`，不要混入顶层 old_text、new_text 或 match。重复键、未知参数或不完整的项会拒绝整次编辑。
+
 已从任务本身或先前交付中知道完整旧正文时，可以把它作为本次操作的条件：
 
 ```xml
@@ -331,8 +344,8 @@ TAG_CLOSE = r'</tf-(?P<tool>read|recall|write|append|mkdir|touch|copy|bash|edit|
 
 edit 子标签：
 ```python
-EDIT_OLD = r'<old>(?P<old>.*?)</old>'
-EDIT_NEW = r'<new>(?P<new>.*?)</new>'
+EDIT_DIVIDER_RE = r'</old>\s*<new>'
+EDIT_PAIR_RE = r'</new>\s*<old>'
 ```
 
 ### 5.3 边界情况处理
@@ -343,7 +356,7 @@ EDIT_NEW = r'<new>(?P<new>.*?)</new>'
 | 正文包含 XML 特殊字符 | 不需要转义。解析器按原始文本提取。 |
 | 命令块被 abort 截断 | 检测到不完整（有开始标签无结束标签）→ 丢弃，记日志。 |
 | id 跳号 | 允许；运行状态按最大已记录数字戳记继续。 |
-| id 重复 | 延迟操作由 FIFO 对照原命令和回执。同 id 同参数只复用原结果，改参冲突或已跳过的 id 不执行。需要新信息时用新 id。 |
+| id 重复 | 延迟操作由 FIFO 对照原命令和回执。同 id 同参数引用原结果，改参冲突或已跳过的 id 不执行。文件检查与受宿主条件约束的写入只在同一响应内复用成功。新的尝试须用新 id。 |
 | 格式校验失败后的 id | 未通过完整校验的命令未执行、不占用id；修正后可使用原id重发。已接受的命令继续遵守去重与指纹校验。 |
 | 属性顺序不固定 | 正则按名提取，不依赖顺序。 |
 | 属性缺失（如 write 没有 path） | 解析器校验。必需属性缺失 → 视为格式错误，丢弃，记日志。 |

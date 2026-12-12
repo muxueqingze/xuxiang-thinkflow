@@ -127,10 +127,13 @@ class CommandRecord:
             lines.append(f'</{self.tool}>')
         elif self.tool == "edit":
             lines.append(f'<edit {attr_str}>')
-            old_text = self._clip_text(self.old_text or "", max_content_chars)
-            new_text = self._clip_text(self.new_text or "", max_content_chars)
-            lines.append(f'<old>{old_text}</old>')
-            lines.append(f'<new>{new_text}</new>')
+            if self.content is not None and self.old_text is None and self.new_text is None:
+                lines.append('edits=' + self._clip_text(self.content, max_content_chars))
+            else:
+                old_text = self._clip_text(self.old_text or "", max_content_chars)
+                new_text = self._clip_text(self.new_text or "", max_content_chars)
+                lines.append(f'<old>{old_text}</old>')
+                lines.append(f'<new>{new_text}</new>')
             lines.append('</edit>')
         elif self.tool in ("bash", "read", "python", "recall"):
             if self.tool == "python":
@@ -245,7 +248,7 @@ class ContextManager:
             path=result.path if command.tool == "check" and result.path else command.path,
             dest=command.dest,
             cmd=command.cmd,
-            content=command.content,
+            content=(_edit_payload(command.edits) if command.tool == "edit" else command.content),
             old_text=command.old_text,
             new_text=command.new_text,
             match=command.match,
@@ -373,7 +376,8 @@ class ContextManager:
         for rec in pending:
             # Direct callers can supply their final text. The agent retains full
             # bodies and projects duplicates only after choosing the history.
-            payloads = ([rec.old_text, rec.new_text] if rec.tool == "edit"
+            payloads = ([rec.content] if rec.tool == "edit" and rec.content is not None
+                        else [rec.old_text, rec.new_text] if rec.tool == "edit"
                         else [rec.content] if rec.tool in ("write", "append") else [])
             duplicate = (rec.status == "success" and bool(payloads)
                          and any(payloads) and all(not p or p in retained_text for p in payloads))
@@ -552,6 +556,11 @@ class ContextManager:
         return ctx
 
 
+def _edit_payload(edits) -> str | None:
+    """One unambiguous ledger body uses the existing payload budget and recall store."""
+    return None if edits is None else json.dumps(edits, ensure_ascii=False, separators=(",", ":"))
+
+
 def _command_hash(command: Command) -> str:
     parts = [
         command.tool or "",
@@ -574,6 +583,8 @@ def _command_hash(command: Command) -> str:
             parts.extend([str(command.offset), str(command.limit)])
     elif command.tool == 'edit' and command.match == 'file':
         parts.append('match=file')
+    elif command.tool == 'edit' and command.edits is not None:
+        parts.append('edits=' + json.dumps(command.edits, sort_keys=True))
     elif command.tool == 'python' and command.ref is not None:
         parts.append(command.ref)
     # Preserve existing snapshot hashes for ordinary commands. A literal NUL

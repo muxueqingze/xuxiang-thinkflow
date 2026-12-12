@@ -51,6 +51,7 @@ class Command:
     match: Optional[str] = None  # edit: "file" requires the complete previous UTF-8 contents.
     repeated_id: bool = False  # The FIFO must find the original receipt before proceeding.
     glob: str | None = None
+    edits: list[dict[str, str]] | None = None
 
 
 PARSER_ERROR_KINDS = frozenset({
@@ -113,6 +114,22 @@ OPEN_TAG_RE = build_open_tag_re(allow_legacy_tags=True)
 
 
 EDIT_DIVIDER_RE = re.compile(r'</old>\s*<new>')
+EDIT_PAIR_RE = re.compile(r'</new>\s*<old>')
+
+
+def _edit_sections(body: str, *, whole_file: bool) -> list[dict[str, str]]:
+    """Split exact edit delimiters, leaving all other markup in the payload."""
+    if not body.startswith('<old>') or not body.endswith('</new>'):
+        return []
+    inside = body[len('<old>'):-len('</new>')]
+    pairs = []
+    for part in ([inside] if whole_file else EDIT_PAIR_RE.split(inside)):
+        pieces = EDIT_DIVIDER_RE.split(part, maxsplit=2)
+        if len(pieces) != 2:
+            return []
+        old, new = map(_unescape_command_tags, pieces)
+        pairs.append({'old_text': old, 'new_text': new})
+    return pairs
 
 
 MIXED_TOOL_PREFIX = "<tool_call>tf-"
@@ -515,19 +532,22 @@ class StreamingParser:
 
         elif tool == "edit":
             if content:
-                body = content.strip()
-                sections = EDIT_DIVIDER_RE.split(body[len('<old>'):-len('</new>')], maxsplit=2)
-                if not body.startswith('<old>') or not body.endswith('</new>') or len(sections) != 2:
+                pairs = _edit_sections(content.strip(), whole_file=command.match == "file")
+                if not pairs:
                     self.errors.append(ParseError(
-                        message=(f"edit id={cmd_id} 没有执行。每处修改单独发一条，先用 </old> 结束旧文本，"
-                                 "再写 <new>。严格按这个格式替换示例中的值："
+                        message=(f"edit id={cmd_id} 没有执行。先用 </old> 结束旧文本，再写 <new>。"
+                                 "同文件多处修改可顺序列出多对，整文件比较限一对。格式如下。"
                                  '<tf-edit id="N" path="文件"><old>原文</old><new>新文</new></tf-edit>。'
                                  "只重发未完成的修改，保留已成功的操作。"),
                         kind="missing_edit_sections",
                         raw=raw[:200],
                     ))
                     return None
-                command.old_text, command.new_text = map(_unescape_command_tags, sections)
+                if len(pairs) == 1:
+                    command.old_text = pairs[0]['old_text']
+                    command.new_text = pairs[0]['new_text']
+                else:
+                    command.edits = pairs
             else:
                 self.errors.append(ParseError(
                     message=f"<edit id={cmd_id}> 缺少正文（<old>/<new>）",

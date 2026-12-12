@@ -63,7 +63,7 @@
 <tf-edit id="5" path="src/clock.py"><old>FRAME_DELAY = 80</old><new>FRAME_DELAY = 90</new></tf-edit>
 ```
 
-只有实际返回的部分允许局部替换。路径、行号、省略掉的尾部空白、其他行都不算已读。旧文本仍须唯一。缺少标记时先读取所需范围。多处修改各自使用完整的 edit 标签，可以连续发送。
+只有实际返回的部分允许局部替换。路径、行号、省略掉的尾部空白、其他行都不算已读。旧文本仍须唯一。缺少标记时先读取所需范围。互不重叠的多处修改可以[在一次 edit 内全部替换](../PROTOCOL.md#47-edit)，每处都要在同一原文版本中已读且唯一。
 
 ## 一套执行规则
 
@@ -87,6 +87,32 @@ agent.file_checks.register("starts", "首行以给定文本开头", str.startswi
 
 工具说明和参数随实例生成。宿主负责安装可信规则，模型只能选择已注册项。现有自定义工具取名 `check` 时需改名。固定任务的最终验收仍用 [check_completion](configuration.md#固定任务的收尾验收)。持久化宿主载入旧快照后，应在同一工作区绑定原会话并重新注册项目规则。
 
+## 宿主在写入之前做决定
+
+在固定工作流里，宿主可以在调用 `run` 时指定目标文件或目录的写入条件。即使模型直接写入，框架也会先在本机检查。例如，只有审核通过且日志中没有错误才向 release 目录写入。
+
+```python
+rules = {"release": [
+    {"path": "review.txt", "equals": "approved"},
+    {"path": "build.log", "not_contains": "ERROR:"},
+]}
+
+def check_reply():
+    if (agent.last_answer or "").strip() not in {"DONE", "BLOCKED"}:
+        return "只根据已有回执回复 DONE 或 BLOCKED，无需重复写入。"
+
+await agent.run("新建 release/badge，内容只有 ready，无换行。"
+                "写入通过时只回复 DONE，条件未满足只回复 BLOCKED。",
+                write_conditions=rules, check_completion=check_reply)
+```
+
+- 条件使用与 `tf-check` 相同的字段和实例规则。目标按工作区路径匹配，对子目录同样生效，多个匹配条件须全部成立。相对路径、绝对路径和等价路径按现有文件版本规则归一。声明 `release` 不会影响 `release-old`。复制检查目标路径。
+- 条件在每次匹配的已授权调用前求值。内建文件处理器还会在写入临界区复核条件源版本。命中失败时，正常工具回执给出原因，依赖的后续操作按原有顺序停止。先前已完成的操作保留。外部进程仍可能在复核后更改文件。
+- 宿主可从 `write_condition_checked` 事件取得命令 id、目标 path、来源 source、status 和 revision。这些核对不占用新的命令编号，不授予编辑基线，不额外请求模型。失败时模型可根据回执继续。源文件须符合工作区读取策略。
+- 内建 write、append、edit、mkdir、touch、copy 以及声明 `ToolSpec(write_target="output")` 的模型工具适用。output 是该工具 schema 中的路径字段。扩展处理器应使用声明的目标，并负责自身提交过程。此约定不拦截 shell、Python、未声明路径的插件、宿主直接调用处理器或其他进程写盘。限制这些能力请沿用现有权限设置。
+- 条件表在本次任务开始时复制，随补充指令继续有效，结束、取消或异常后释放。下一次 run 或从快照恢复后由宿主重新传入。历史成功回执不用于新的受约束写入，再次尝试需要新编号。
+- `agent.last_answer` 是本次最后一轮可见答复的原文，包含同轮的说明，长度续写保留原空白。此前的工具轮次和未确认文字不计入。收尾回调可读取待验收文字。验收未通过或切换会话后为 None。流式事件仍实时发送，宿主要交付通过验收的内容时，在 run 完成后读取该值。上述回调只验证答复格式，实际成功与否应核对工具回执和文件。
+
 ## 复现
 
 在仓库根目录下执行以下离线测试。Windows 桌面测试使用本机回环模拟服务与独立配置目录，参数可选填解压后的 ThinkFlow.exe 路径。
@@ -95,6 +121,9 @@ agent.file_checks.register("starts", "首行以给定文本开头", str.startswi
 python -m unittest discover -s tests -p test_decision_checks.py
 python -m unittest discover -s tests -p test_unique_file_read.py
 python -m unittest discover -s tests -p test_conflict_refresh.py
+python -m unittest discover -s tests -p test_write_conditions.py
+python -m unittest discover -s tests -p test_batch_edit.py
+python -m unittest discover -s tests -p test_last_answer.py
 node desktop/tests/electron-decision.cjs
 ```
 
