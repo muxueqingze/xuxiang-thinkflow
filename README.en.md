@@ -1,4 +1,4 @@
-> The source tree is at 0.12.0. See the [local build and upgrade notes (Chinese)](docs/release-0.12.0.md). Public installation links below refer to [0.11.1](docs/release-0.11.1.md).
+> ThinkFlow 0.12.0 adds searchable requests, session recovery and conditional file edits. Read the [upgrade notes (Chinese)](docs/release-0.12.0.md).
 
 # Xuxiang ThinkFlow
 
@@ -6,11 +6,11 @@ Language: [中文](README.md) | [English](README.en.md)
 
 [![CI](https://github.com/muxueqingze/xuxiang-thinkflow/actions/workflows/ci.yml/badge.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.11.1-blue.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/releases)
+[![Version](https://img.shields.io/badge/version-0.12.0-blue.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/releases)
 
 > Predictable tool calls do not have to interrupt model reasoning.
 
-**Development build** · Apply multiple replacements to one file in a single edit. Each match must be unique, observed and disjoint in the original version. A verified search hit supports an exact edit. SDK hosts can bind file conditions to a destination for a single run and check the final reply via `agent.last_answer`. [Examples and SDK extensions (Chinese)](docs/conditional-execution.md)
+**File edits** · Apply multiple replacements to one file in a single edit. Each match must be unique, observed and disjoint in the original version. A verified search hit supports an exact edit. SDK hosts can bind file conditions to a destination for a single run and check the final reply via `agent.last_answer`. [Examples and SDK extensions (Chinese)](docs/conditional-execution.md)
 
 Xuxiang ThinkFlow is an experimental streaming tool-call agent harness. It explores one technical claim: not every tool call should become a model-turn boundary.
 
@@ -64,9 +64,9 @@ The 2026-11-11 review follow-up unifies exact read projection across text and bo
 
 `main` is the active development and release branch. See [unreleased changes](docs/unreleased.md), [contributing](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/CONTRIBUTING.en.md), [repository management](docs/repository-management.md), or [report a vulnerability privately](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new).
 
-Windows desktop: download the [installer](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.1/ThinkFlow-0.11.1-Windows-x64-Setup.exe), install for your user and open ThinkFlow from the Start menu. It includes Electron/Python and needs no administrator access, Node.js or Python installation. The [portable ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.1/ThinkFlow-0.11.1-Windows-x64.zip) runs after extracting the complete folder.
+On Windows, download the [installer](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/ThinkFlow-0.12.0-Windows-x64-Setup.exe), install for your user and open ThinkFlow from the Start menu. It includes Electron/Python and needs no administrator access, Node.js or Python installation. The [portable ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/ThinkFlow-0.12.0-Windows-x64.zip) runs after extracting the complete folder. [SHA-256 checksums](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/SHA256SUMS.txt)
 
-**0.11.1** is now the default npm version. npm installs the CLI only:
+Install the CLI from npm and check the available commands.
 
 ```bash
 npm install -g xuxiang-agent
@@ -74,7 +74,7 @@ thinkflow --help
 xuxiang --help
 ```
 
-For an exact version, use `npm install -g xuxiang-agent@0.11.1`. Both `latest` and `next` point to 0.11.1; no channel suffix is required for the default install. See the [release notes](docs/release-0.11.1.md) for installation, upgrades and included changes.
+To pin the CLI to this release, use `npm install -g xuxiang-agent@0.12.0`. The default installation uses `latest`.
 
 CLI requirements:
 

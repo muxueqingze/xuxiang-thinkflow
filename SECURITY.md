@@ -2,14 +2,14 @@
 
 ## Supported Versions
 
-The current source is on `main`. npm `latest` and `next`, and the Windows
-desktop release, provide 0.11.1. Security fixes target `main` and the current release.
+The current source is on `main`. Security fixes target `main` and the current
+CLI and Windows desktop release, 0.12.0.
 
 | Version | Supported |
 |---|---|
 | `main` | Yes |
-| `0.11.1` CLI / Desktop | Yes |
-| Earlier releases | Upgrade to 0.11.1 |
+| `0.12.0` CLI / Desktop | Yes |
+| Earlier releases | Upgrade to 0.12.0 |
 
 ## Reporting a Vulnerability
 

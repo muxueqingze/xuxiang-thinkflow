@@ -1,6 +1,6 @@
 # ThinkFlow 0.12.0
 
-本地构建，2026-12-12。对应源码、命令行、Python SDK 和 Windows x64 桌面。公开安装入口仍见 [0.11.1](release-0.11.1.md)。
+2026-12-12　[Windows 安装版](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/ThinkFlow-0.12.0-Windows-x64-Setup.exe) · [便携 ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/ThinkFlow-0.12.0-Windows-x64.zip) · [SHA-256](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/SHA256SUMS.txt) · [npm CLI](https://www.npmjs.com/package/xuxiang-agent/v/0.12.0)
 
 ## 长任务怎么接下去
 
@@ -19,7 +19,7 @@
 
 - 升级前可以保留原会话目录的副本。快照、完整输出目录、增量和执行日志要一起保留。目录下不同文件名的历史分别轮换。来源不明确的旧历史会保留。避免使用同一目录中仅后缀不同的两个会话名。
 - 有其他实例更新存档时，先重新载入。缺少完整输出、快照损坏或配套文件归属不明时会报告原因，原会话仍可用。升级前已经丢弃的原生工具编号无法从旧快照找回。对很早的副作用先核对实际状态。
-- 本机安装 CLI 可用 `npm install -g ./xuxiang-agent-0.12.0.tgz`。使用已有 Python 3.12 或更高版本的环境。SDK 可用 `python -m pip install ./xuxiang_agent-0.12.0-py3-none-any.whl`。
+- CLI 运行 `npm install -g xuxiang-agent@0.12.0`，再用 `thinkflow --version` 确认版本。需要 Node.js 18+ 和 Python 3.12+。使用 Python SDK 时可下载本版源码，在项目根目录运行 `python -m pip install .`。
 - Windows 桌面可完整解压 `ThinkFlow-0.12.0-Windows-x64.zip` 后运行 ThinkFlow.exe，或运行同版 Setup.exe。安装程序使用当前用户的原安装位置。桌面构建未作商业代码签名。详见[桌面说明](desktop.md)。
 
 ## 验证入口
