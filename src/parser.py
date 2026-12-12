@@ -13,7 +13,7 @@ from typing import Callable, Optional
 
 
 # 支持的工具类型。append/touch/copy 属于可预测的确定性流式工具。
-JSON_TOOLS = ("update_plan", "grep", "glob", "list_files")
+JSON_TOOLS = ("update_plan", "grep", "glob", "list_files", "check")
 TOOLS = ("read", "write", "append", "mkdir", "touch", "copy", "bash", "edit", "python", "recall", *JSON_TOOLS)
 
 # 最大缓冲区大小（防止格式错误导致无限增长）
@@ -50,13 +50,14 @@ class Command:
     query: Optional[str] = None
     match: Optional[str] = None  # edit: "file" requires the complete previous UTF-8 contents.
     repeated_id: bool = False  # The FIFO must find the original receipt before proceeding.
+    glob: str | None = None
 
 
 PARSER_ERROR_KINDS = frozenset({
     "buffer_overflow", "incomplete_tag", "unclosed_block", "missing_id",
     "invalid_id", "duplicate_id", "invalid_injected", "missing_path",
     "missing_dest", "missing_cmd", "missing_edit_sections", "missing_edit_body",
-    "missing_ref", "invalid_offset", "invalid_limit", "invalid_query", "invalid_match",
+    "missing_ref", "invalid_offset", "invalid_limit", "invalid_query", "invalid_match", "mixed_tool_markup",
 })
 
 
@@ -113,8 +114,14 @@ OPEN_TAG_RE = build_open_tag_re(allow_legacy_tags=True)
 EDIT_DIVIDER_RE = re.compile(r'</old>\s*<new>')
 
 
+MIXED_TOOL_PREFIX = "<tool_call>tf-"
+
+
 def command_tag_prefixes(allow_legacy_tags: bool, plugin_tools: tuple[str, ...]) -> tuple[str, ...]:
+    # Recognize the malformed wrapper on both streams so a split prefix
+    # cannot leak as an answer. It is never translated into a command.
     prefixes = tuple(f"<tf-{tool}" for tool in (*TOOLS, *plugin_tools))
+    prefixes += tuple(MIXED_TOOL_PREFIX + tool for tool in (*TOOLS, *plugin_tools))
     if allow_legacy_tags:
         prefixes += tuple(f"<{tool}" for tool in TOOLS)
     return prefixes
@@ -147,6 +154,11 @@ class StreamingParser:
         self.json_tools = (*JSON_TOOLS, *plugin_tools)
         self.tag_prefixes = command_tag_prefixes(allow_legacy_tags, plugin_tools)
         self.tag_start_re = re.compile('(?:' + '|'.join(map(re.escape, self.tag_prefixes)) + r')(?=[\s/>]|$)')
+
+    @property
+    def pending_check(self) -> bool:
+        """Once a condition opens, other channels may not overtake its verdict."""
+        return self.buffer.startswith("<tf-check") or (self.allow_legacy_tags and self.buffer.startswith("<check"))
 
     def feed(self, text: str) -> list[Command]:
         """
@@ -225,6 +237,16 @@ class StreamingParser:
         if start > 0:
             self.buffer = self.buffer[start:]
             start = 0
+
+        if self.buffer.startswith(MIXED_TOOL_PREFIX):
+            if self.buffer in self.tag_prefixes:
+                return None  # The tool name may still be growing across chunks.
+            self.errors.append(ParseError(
+                message='混用了 tool_call 包装和 tf-* 命令，未执行。请直接发完整标签，例如 <tf-read id="N" path="文件名" />，用新戳记替换 N。',
+                kind="mixed_tool_markup",
+            ))
+            self.buffer = ""
+            return None
 
         parsed = self._parse_open_tag(start)
         if parsed is None:
@@ -409,6 +431,8 @@ class StreamingParser:
             repeated_id=repeated,
         )
 
+        if tool == "read":
+            command.glob = attrs.get("glob")
         if tool == "python":
             command.ref = attrs.get("ref")
         if tool == "recall":

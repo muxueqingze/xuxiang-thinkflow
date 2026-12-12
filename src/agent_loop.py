@@ -30,9 +30,9 @@ from .executor import Executor, ExecutionResult, ExecutionCancelled
 from .context import ContextManager, _command_hash
 from .conversation import ConversationContext
 from .output_store import OutputStore
-from .streaming import EventType, StreamEvent
+from .streaming import EventType, StreamEvent, process_sse
 from .deepseek_dsml import DeepSeekToolFallback, has_unexecuted_markup, is_reasoning_calls_batch
-from .provider import (ProviderConfig, anthropic_thinking_options, is_deepseek,
+from .provider import (ProviderConfig, anthropic_thinking_options, is_deepseek, request_path,
                        openai_thinking_options, output_budget_options, prompt_cache_options)
 from .prompts import build_protocol_prompt
 from .task_plan import PLAN_SCHEMA, validate_plan
@@ -65,6 +65,8 @@ from .tool_registry import (
 from .usage_tracker import SessionUsage, TurnUsage
 from . import renderer
 from .events import RuntimeEvents, RuntimeView
+from .reply_delivery import ReplyDelivery
+from .file_checks import decode_check
 
 import httpx
 
@@ -140,6 +142,8 @@ class AgentConfig:
     max_auto_continues: Optional[int] = 8  # None disables the continuation budget; 0 disables continuation.
     delivery_verify: bool = False
     require_final_response: bool = field(default=False, kw_only=True)  # Raw hosts may finish on receipts.
+    execute_thinking: bool = field(default=True, kw_only=True)
+    refresh_on_conflict: bool = field(default=False, kw_only=True)
     auto_verify_runnable_artifacts: bool = False
     max_delivery_fix_attempts: int = 3
     max_run_turns: Optional[int] = 40  # None disables the turn budget.
@@ -192,6 +196,7 @@ class CommandExecutionQueue:
         self._worker: Optional[asyncio.Task] = None
         self._failed_result: Optional[ExecutionResult] = None
         self._closed = False
+        self.unsettled = 0
         self.failed = asyncio.Event()
         self._exception: Exception | None = None
 
@@ -203,6 +208,7 @@ class CommandExecutionQueue:
         if self._closed:
             return
         self._ensure_worker()
+        self.unsettled += 1
         self._queue.put_nowait(command)
 
     async def barrier(self) -> Optional[ExecutionResult]:
@@ -254,8 +260,10 @@ class CommandExecutionQueue:
                     )
                     self.failed.set()
             finally:
-                if command is not None and self._on_done:
-                    self._on_done(command)
+                if command is not None:
+                    self.unsettled -= 1
+                    if self._on_done:
+                        self._on_done(command)
                 self._queue.task_done()
 
     async def abort(self) -> None:
@@ -264,6 +272,7 @@ class CommandExecutionQueue:
         while not self._queue.empty():
             command = self._queue.get_nowait()
             if command is not None:
+                self.unsettled -= 1
                 self._record_skipped(command, "Cancelled before execution; no side effect was executed.")
             self._queue.task_done()
         if self._worker and not self._worker.done():
@@ -315,6 +324,9 @@ class AgentLoop:
             request_text=lambda ref: self.conversation.original_text(ref),
         )
         self.set_output_secrets([config.provider.api_key, *(p.api_key for p in config.provider.provider_profiles)])
+        self.file_checks = self.executor.file_checks
+        self._turn_checks: set[str] = set()
+        self._stale_edit_path: str | None = None
         self.interfaces = ExternalInterfaces(config.interfaces, cwd=config.cwd, executor=self.executor)
         self.skill_manager = SkillManager(config.cwd, config.skills, plugin_roots=[
             (str(plugin.directory / "skills"), f"plugin:{plugin.name}") for plugin in self.plugins
@@ -453,10 +465,13 @@ class AgentLoop:
         registry = ToolRegistry()
 
         async def read_tool(tool_input: dict) -> ExecutionResult:
-            result = await self.executor.read(str(tool_input.get("path", "")),
-                                              offset=tool_input.get('offset'), limit=tool_input.get('limit'),
-                                              defer_until_feedback=self._model_read_id.get())
-            return result
+            if not isinstance(tool_input.get("path"), str) or not tool_input["path"]:
+                return ExecutionResult(False, "read", error="read 需要指定 path。")
+            if "glob" in tool_input and not isinstance(tool_input["glob"], str):
+                return ExecutionResult(False, "read", error="glob 必须是非空字符串。")
+            return await self.executor.read(tool_input["path"], offset=tool_input.get('offset'),
+                                            limit=tool_input.get('limit'), glob=tool_input.get('glob'),
+                                            defer_until_feedback=self._model_read_id.get())
 
         async def pwd_tool(tool_input: dict) -> str:
             return self.executor.cwd
@@ -496,64 +511,25 @@ class AgentLoop:
             ))
             return result
 
-        async def write_tool(tool_input: dict, *, call_id: str) -> ExecutionResult:
-            result = await self.executor.execute(Command(
-                id=call_id,
-                tool="write",
-                path=str(tool_input.get("path", "")),
-                content=str(tool_input.get("content", "")),
-            ))
-            return result
-
         async def python_tool(tool_input: dict) -> ExecutionResult:
             if 'ref' in tool_input and not isinstance(tool_input['ref'], str):
                 raise ValueError('python ref must be a request reference string')
             return await self.executor.python(**tool_input)
 
-        async def append_tool(tool_input: dict, *, call_id: str) -> ExecutionResult:
-            result = await self.executor.execute(Command(
-                id=call_id,
-                tool="append",
-                path=str(tool_input.get("path", "")),
-                content=str(tool_input.get("content", "")),
-            ))
-            return result
+        def file_handler(spec):
+            # Native and direct SDK calls must not coerce a missing/null payload into text.
+            fields = spec.parameters["properties"]
+            required = spec.parameters["required"]
 
-        async def edit_tool(tool_input: dict, *, call_id: str) -> ExecutionResult:
-            result = await self.executor.execute(Command(
-                id=call_id,
-                tool="edit",
-                path=str(tool_input.get("path", "")),
-                old_text=tool_input.get("old_text"),
-                new_text=tool_input.get("new_text"),
-                match=tool_input.get("match"),
-            ))
-            return result
-
-        async def mkdir_tool(tool_input: dict, *, call_id: str) -> ExecutionResult:
-            result = await self.executor.execute(Command(
-                id=call_id,
-                tool="mkdir",
-                path=str(tool_input.get("path", "")),
-            ))
-            return result
-
-        async def touch_tool(tool_input: dict, *, call_id: str) -> ExecutionResult:
-            result = await self.executor.execute(Command(
-                id=call_id,
-                tool="touch",
-                path=str(tool_input.get("path", "")),
-            ))
-            return result
-
-        async def copy_tool(tool_input: dict, *, call_id: str) -> ExecutionResult:
-            result = await self.executor.execute(Command(
-                id=call_id,
-                tool="copy",
-                path=str(tool_input.get("path", "")),
-                dest=str(tool_input.get("dest", "")),
-            ))
-            return result
+            async def execute(arguments, *, call_id):
+                for name in fields:
+                    if name not in arguments and name not in required:
+                        continue
+                    if not isinstance(arguments.get(name), str):
+                        return ExecutionResult(False, spec.name, error=f"Invalid tool arguments: {name} must be a string")
+                return await self.executor.execute(Command(
+                    id=call_id, tool=spec.name, **{k: arguments[k] for k in fields if k in arguments}))
+            return execute
 
         handlers = {
             "read": read_tool,
@@ -564,12 +540,6 @@ class AgentLoop:
             "grep": grep_tool,
             "bash": bash_tool,
             "python": python_tool,
-            "write": write_tool,
-            "append": append_tool,
-            "edit": edit_tool,
-            "mkdir": mkdir_tool,
-            "touch": touch_tool,
-            "copy": copy_tool,
         }
         for spec in BUILTIN_TOOL_SPECS:
             if spec.name == 'bash':
@@ -577,8 +547,10 @@ class AgentLoop:
                                   '多行Python直接调用python工具传code；已有脚本可在此运行，保留真实退出码。'
                                   if os.name == 'nt' else '当前执行器使用/bin/sh。')
                 spec = replace(spec, description=spec.description + shell_contract)
-            registry.register(spec, handlers[spec.name],
-                              pass_call_id=spec.name in {"bash", "write", "append", "edit", "mkdir", "touch", "copy"})
+            if spec.kind == TOOL_KIND_OUTPUT:
+                registry.register(spec, file_handler(spec), pass_call_id=True)
+            else:
+                registry.register(spec, handlers[spec.name], pass_call_id=spec.name == "bash")
 
         registry.register(ToolSpec(
             name="web_search",
@@ -664,6 +636,14 @@ class AgentLoop:
                 flow=TOOL_FLOW_CONFIRM,
                 risk=TOOL_RISK_HIGH,
             ), self.interfaces.custom_tool_handler(custom_tool))
+        if registry.has("check"):
+            raise ValueError("自定义工具 check 与内建文件检查重名，请为扩展指定其他名称。")
+        registry.register(ToolSpec(
+            name='check', kind=TOOL_KIND_INPUT, flow=TOOL_FLOW_DELAYED,
+            description=lambda: '核对完整文件，条件成立才继续本批后续操作。path 加一个条件，支持' +
+                                self.file_checks.describe() + '。不授予读取基线。',
+            parameters=self.file_checks.schema,
+        ), self.executor.check_file)
         registry.register(ToolSpec(
             name='update_plan', kind=TOOL_KIND_STATE, flow=TOOL_FLOW_DELAYED,
             description='保存多步骤任务的计划与验收条件。完成项必须引用成功工具回执id；仅代表模型标记，用户仍可核验。简单任务不必调用。',
@@ -698,7 +678,8 @@ class AgentLoop:
     async def _execute_builtin(self, command: Command) -> ExecutionResult:
         if command.tool in self.parser.json_tools:
             try:
-                arguments = json.loads(command.content)
+                arguments = (decode_check(command.content) if command.tool == "check" else
+                             json.loads(command.content))
                 if not isinstance(arguments, dict):
                     raise ValueError('JSON正文必须是参数对象。')
             except (ValueError, TypeError) as error:
@@ -717,6 +698,12 @@ class AgentLoop:
         return await self._execute_registered(command.tool, arguments, command.id)
 
     async def _execute_registered(self, name: str, arguments: dict, call_id: str) -> ExecutionResult:
+        if self.file_checks.active and self.tool_registry.kind(name) in (
+                TOOL_KIND_OUTPUT, TOOL_KIND_EXEC, TOOL_KIND_GENERATE):
+            try:
+                await asyncio.to_thread(self.file_checks.verify)
+            except (ValueError, OSError) as exc:
+                return ExecutionResult(False, name, status="conflict", error=str(exc))
         # A direct SDK registry caller receives its result immediately. Only a
         # model-issued read must wait for the next accepted request.
         token = self._model_read_id.set(call_id) if name == 'read' else None
@@ -726,6 +713,8 @@ class AgentLoop:
             if token is not None:
                 self._model_read_id.reset(token)
         if isinstance(result, ExecutionResult):
+            if name == "edit" and result.stale_edit and self.config.refresh_on_conflict:
+                self._stale_edit_path = arguments["path"]
             if self.config.delivery_verify or self.config.auto_verify_runnable_artifacts:
                 self._delivery.observe(name, arguments, result, cwd=self.executor.cwd,
                                        builds=self.config.delivery_verify, scripts=self.config.auto_verify_runnable_artifacts)
@@ -810,7 +799,8 @@ class AgentLoop:
         the first message every turn prevents provider-side prompt cache hits.
         """
         names = self._enabled_native_tool_names()
-        protocol = build_protocol_prompt(names)
+        protocol = build_protocol_prompt(names, file_checks=self.file_checks.describe(),
+                                         execute_thinking=self.config.execute_thinking)
         if self.plugin_tool_names and 'load_tools' not in names:
             text_only = self._available_native_tools().intersection(self.plugin_tool_names) - names
             if text_only:
@@ -866,11 +856,15 @@ class AgentLoop:
         complete_reads = {record.id: record.output_chars for record in self.context.records
                           if record.tool == 'read' and record.status == 'success' and not record.truncated}
         history = self._attachment_view(self._messages_with_current_runtime())
-        request_messages = project_read_results(history, complete_reads)
+        counts = {"read_results": 0, "write_results": 0}
+        request_messages = project_read_results(
+            history, complete_reads, counts=counts, include_reasoning=bool(
+                self.config.provider.format == 'openai' and is_deepseek(self.config.provider)
+                and self._openai_provider_tools()))
         replaced = [(original, projected) for original, projected in zip(history, request_messages)
                     if original is not projected]
         if replaced and report:
-            self.events.emit('context_projection', read_results=len(replaced),
+            self.events.emit('context_projection', **counts,
                              saved_chars=sum(len(json.dumps(original['content'], ensure_ascii=False))
                                              - len(json.dumps(projected['content'], ensure_ascii=False))
                                              for original, projected in replaced))
@@ -941,18 +935,7 @@ class AgentLoop:
             return body
 
     def get_request_path(self) -> str:
-        p = self.config.provider
-        if p.api_path:
-            return p.api_path
-
-        base_path = urlparse(p.base_url).path.rstrip("/")
-        if p.format == "anthropic":
-            if base_path.endswith("/v1"):
-                return "/messages"
-            return "/v1/messages"
-        if base_path.endswith("/v1"):
-            return "/chat/completions"
-        return "/v1/chat/completions"
+        return request_path(self.config.provider)
 
     def _anthropic_thinking_source(self) -> str | None:
         p = self.config.provider
@@ -1002,6 +985,7 @@ class AgentLoop:
         if self._run_active:
             raise RuntimeError("This agent already has an active run")
         self._run_active = True
+        self._stale_edit_path = None
         self.last_error = ""
         self._last_turn_failed = False
         self.native_write_fallback = False
@@ -1053,6 +1037,7 @@ class AgentLoop:
                     if incoming:
                         # A new user request can cancel the original acceptance condition.
                         check_completion = None
+                        self._stale_edit_path = None
                         self._final_response_effects = None
                         self._pending_final_feedback = ""
                         for item in incoming:
@@ -1122,17 +1107,11 @@ class AgentLoop:
 
     def _append_pending_injection(self):
         """把未注入的 ThinkFlow 工具日志补进消息历史。"""
-        retained = [message['content'] for message in self._attachment_view(self.messages)
-                    if isinstance(message.get('content'), str)]
-        # DeepSeek includes reasoning in context only when tools are supplied.
-        # Other adapters must keep the ledger payload unless text already has it.
-        if (self.config.provider.format == 'openai' and is_deepseek(self.config.provider)
-                and self._openai_provider_tools()):
-            retained.extend(message.get('reasoning_content', '') for message in self.messages)
-        read_spans = []
-        injection = self.context.build_injection(retained_text='\n'.join(retained), read_spans=read_spans)
+        read_spans, write_spans = [], []
+        injection = self.context.build_injection(read_spans=read_spans, write_spans=write_spans)
         if injection:
-            self.messages = with_observation(self.messages, injection, read_spans=read_spans)
+            self.messages = with_observation(self.messages, injection, read_spans=read_spans, write_spans=write_spans)
+            self.conversation.hold_feedback(len(self.messages) - 1)
 
     def compact(self, *, force: bool = False, request_size: tuple[int, list[int]] | None = None) -> CompactionStats:
         """Run deterministic compaction and keep stats for status output."""
@@ -1167,7 +1146,8 @@ class AgentLoop:
         self.events.turn = self._turn_count + 1
         self.events.emit("turn_started")
         try:
-            return await self._run_one_turn_impl(recovering)
+            with self.file_checks.response():
+                return await self._run_one_turn_impl(recovering)
         finally:
             self.usage.turns[-1].end_time = time.time()
             self.events.emit("turn_finished", error=self.last_error,
@@ -1176,11 +1156,24 @@ class AgentLoop:
     async def _run_one_turn_impl(self, recovering: bool) -> bool:
         """运行一轮。"""
         self._turn_count += 1
+        self._turn_checks.clear()
         if self._pending_final_feedback:
             self.messages.append({'role': 'user', 'content': self._pending_final_feedback})
             self._pending_final_feedback = ""
         turn_usage = TurnUsage(turn=self._turn_count, timestamp=time.time(), http_attempts=0)
         self.usage.add_turn(turn_usage)  # 先加入，_process_stream 会更新它
+        # Only refresh when the run has admitted another request. The read
+        # carries its own receipt and cannot retry or authorize an edit itself.
+        refresh, self._stale_edit_path = self._stale_edit_path, None
+        if (refresh and self.tool_registry.information_only("read")
+                and self.tool_registry.risk("read") == TOOL_RISK_LOW
+                and self.tool_registry.available_names(allow=("read",))):
+            start = len(self.context.records)
+            await self._execute_command(Command(id="refresh_" + uuid.uuid4().hex,
+                                                tool="read", path=refresh), channel="refresh")
+            self.context.clear_flags()
+            if self._stop_for_uncertain_effect(self.context.records[start:]):
+                return False
         commands_this_turn = 0
         tools_this_turn = 0
 
@@ -1192,7 +1185,7 @@ class AgentLoop:
             turn_usage.abort_reason = "context_compacted"
 
         system = self.build_system_prompt()
-        delivered_reads = set() if self.executor._pending_reads else None
+        delivered_reads = set() if self.executor.has_pending_reads else None
         request_format = self.config.provider.format
         anthropic_source = self._anthropic_thinking_source()
         body = self.build_request_body(system, delivered_reads=delivered_reads)
@@ -1228,6 +1221,7 @@ class AgentLoop:
         response = await self._send_stream_request(path, body)
         if response is None:
             return False
+        self.conversation.pending_feedback_from = None
         if delivered_reads is not None:
             self.executor.deliver_read_feedback(delivered_reads)
         self.events.emit('stream_started')
@@ -1259,6 +1253,8 @@ class AgentLoop:
         thinking_command_gate = MarkdownFenceCommandGate(self.config.allow_legacy_tool_tags,
                                                         plugin_tools=self.plugin_tool_names, dsml_examples=dsml is not None)
         text_after_native: list[Command] = []
+        reply = ReplyDelivery(self.view.render_text_chunk)
+        native_effect = False
 
         def visible_history(text):
             return strip_command_blocks(text, allow_legacy_tags=self.config.allow_legacy_tool_tags,
@@ -1271,6 +1267,14 @@ class AgentLoop:
                 # Keep later intents for feedback without letting them overtake it.
                 text_after_native.extend(commands)
             else:
+                if commands:
+                    if channel == 'text':
+                        # Keep the preamble even when a provider coalesces the tag and final answer.
+                        end = self.text_command_gate.command_ends[0]
+                        reply.write(self.text_filter.feed(assistant_text[self.text_filter.source_end:end]))
+                        reply.hold(end)
+                    else:
+                        reply.hold(len(assistant_text))
                 dispatched, reason = await self._dispatch_text_commands(commands, command_queue)
                 commands_this_turn += dispatched
                 if dispatched and self.config.require_final_response:
@@ -1281,16 +1285,17 @@ class AgentLoop:
                                                     else self.text_command_gate.command_ends[index])
                             break
                 if reason != AbortReason.NONE:
-                    if channel == 'text' and commands[dispatched - 1].tool in self.plugin_tool_names:
-                        # A provider may coalesce examples, a blocking call and speculative prose in one delta.
+                    if channel == 'text':
                         end = self.text_command_gate.command_ends[dispatched - 1]
                         assistant_text = assistant_text[:end]
-                        visible = self.text_filter.feed(assistant_text[self.text_filter.source_end:]) + self.text_filter.flush()
-                        if visible:
-                            self.view.render_text_chunk(visible)
+                        reply.write(self.text_filter.feed(assistant_text[self.text_filter.source_end:]))
+                        reply.write(self.text_filter.flush())
                     self.view.flush_text()
                     abort_reason = reason
             if errors:
+                if channel == "text":
+                    # A rejected tag can share a delta with an unearned success claim.
+                    reply.hold(self.text_filter.settled_end)
                 parser_error_message = errors[-1].message
                 self.events.emit("parser_error", **errors[-1].diagnostic(channel=channel, phase="feed"))
                 self.view.flush_text()
@@ -1307,12 +1312,23 @@ class AgentLoop:
         event_stream = self._events_until_failure(response, command_queue, anthropic_content, dsml)
         try:
             async for event in event_stream:
+                if not native_effect and not command_queue.unsettled and command_queue.failed_result is None:
+                    reply.confirm()
+                if not traditional_tools and (
+                        (event.type == EventType.TEXT_DELTA and self.parser.pending_check)
+                        or (event.type == EventType.THINKING_DELTA and self.config.execute_thinking
+                            and self.text_parser.pending_check)
+                        or (event.type in (EventType.TOOL_USE_START, EventType.TOOL_USE_DELTA)
+                            and (self.parser.pending_check or self.text_parser.pending_check))):
+                    # Do not let a second channel commit a dependent action first.
+                    abort_reason = AbortReason.TOOL_FAILED
+                    break
                 if event.type == EventType.THINKING_DELTA:
                     assistant_reasoning += event.thinking_text
                     self.events.emit('reasoning_activity', chars=len(event.thinking_text))
                     if self.config.verbose:
                         self.view.render_thinking_snapshot(event.thinking_text)
-                    if event.literal:
+                    if event.literal or not self.config.execute_thinking:
                         continue
                     commands_text = thinking_command_gate.feed(event.thinking_text)
                     self.note_text_tool_stream(commands_text)
@@ -1325,7 +1341,7 @@ class AgentLoop:
                 elif event.type == EventType.TEXT_DELTA:
                     assistant_text += event.text
                     if event.literal:
-                        self.view.render_text_chunk(event.text)
+                        reply.write(event.text)
                         continue
                     # 喂给 text_parser 提取命令
                     commands_text = self.text_command_gate.feed(event.text)
@@ -1333,18 +1349,17 @@ class AgentLoop:
                     await dispatch_channel(commands_text, self.text_parser, "text")
                     if abort_reason not in (AbortReason.NONE, AbortReason.TOOL_USE):
                         break
-                    visible_text = self.text_filter.feed(event.text)
-                    if visible_text:
-                        self.view.render_text_chunk(visible_text)
+                    reply.write(self.text_filter.feed(assistant_text[self.text_filter.source_end:]))
 
                 elif event.type == EventType.UNPARSED_TOOL_MARKUP:
                     unparsed_dsml = True
 
                 # tool_use → 收集（不立即 break，继续读完流拿参数）
                 elif event.type == EventType.TOOL_USE_START:
-                    visible_text = self.text_filter.flush()
-                    if visible_text:
-                        self.view.render_text_chunk(visible_text)
+                    reply.write(self.text_filter.flush())
+                    if not event.tool_name or not self.tool_registry.information_only(event.tool_name):
+                        native_effect = True
+                        reply.hold(len(assistant_text))
                     self.view.flush_text()
                     if abort_reason == AbortReason.NONE:
                         abort_reason = AbortReason.TOOL_USE
@@ -1386,9 +1401,7 @@ class AgentLoop:
                         abort_reason = AbortReason.LENGTH
                     if abort_reason != AbortReason.NONE:
                         break
-                    visible_text = self.text_filter.flush()
-                    if visible_text:
-                        self.view.render_text_chunk(visible_text)
+                    reply.write(self.text_filter.flush())
                     self.view.flush_text()
                     if abort_reason == AbortReason.NONE:
                         abort_reason = (
@@ -1423,12 +1436,14 @@ class AgentLoop:
                     self.parser.flush()
                     self.text_parser.flush()
                     self.clear_text_tool_activity()
+                    reply.discard(assistant_text, anthropic_content)
                     self._append_anthropic_content(anthropic_content, anthropic_source)
 
         try:
             background_failure = await command_queue.close()
         except BaseException:
             await command_queue.abort()
+            reply.discard(assistant_text, anthropic_content)
             self._append_anthropic_content(anthropic_content, anthropic_source)
             raise
         self.finish_text_tool_stream()
@@ -1466,6 +1481,12 @@ class AgentLoop:
             text_error = self.text_parser.flush()
             if text_error:
                 self.events.emit("parser_error", **text_error.diagnostic(channel="text", phase="flush"))
+        if (abort_reason in (AbortReason.TOOL_FAILED, AbortReason.ERROR)
+                or (native_effect and abort_reason != AbortReason.TOOL_USE)):
+            assistant_text = reply.discard(assistant_text, anthropic_content)
+        elif not native_effect:
+            reply.confirm()
+            self.view.flush_text()
         self.text_filter.reset()
         self.text_command_gate.reset()
 
@@ -1494,7 +1515,8 @@ class AgentLoop:
                     and self._CMD_TAG_RE.match(clean_text)):
                 legacy_view = SafeTextStreamFilter(allow_legacy_tags=True)
                 unexecuted_tags = not (legacy_view.feed(clean_text) + legacy_view.flush()).strip()
-            reasoning_batch = dsml is not None and not commands_this_turn and is_reasoning_calls_batch(assistant_reasoning)
+            reasoning_batch = (self.config.execute_thinking and dsml is not None and not commands_this_turn
+                               and is_reasoning_calls_batch(assistant_reasoning))
             if (unparsed_dsml or reasoning_batch or
                     (is_deepseek(self.config.provider) and not (dsml and dsml.content_is_example)
                      and has_unexecuted_markup(plain_text))):
@@ -1541,7 +1563,9 @@ class AgentLoop:
                 await self._handle_traditional_tools(list(traditional_tools.values()),
                                                      assistant_text=clean_text, reasoning=assistant_reasoning,
                                                      assistant_content=anthropic_content,
-                                                     anthropic_source=anthropic_source)
+                                                     anthropic_source=anthropic_source,
+                                                     delivery=reply if native_effect else None,
+                                                     prefix=visible_history(assistant_text[:reply.cut]) if native_effect else "")
             if parser_error_message:
                 self.messages.append({"role": "user", "content":
                     f"原生工具之后的文本命令格式错误，未执行：{parser_error_message}。请根据回执继续。"})
@@ -1575,6 +1599,7 @@ class AgentLoop:
                         failed.injected = 1
                     self.messages.append({"role": "user", "content":
                         msg + f'\n如需新操作，使用 tf-* 标签，从 id="{self.context.start_stamp}" 开始。'})
+                    self.conversation.hold_feedback(len(self.messages) - 1)
                     self.view.render_error("命令执行失败，推理已打断")
             self.context.clear_flags()
             return True
@@ -1588,6 +1613,7 @@ class AgentLoop:
                     requested.injected = 1
                 self.messages.append({"role": "user", "content": msg,
                                       **({'_thinkflow_reads': read_spans} if read_spans else {})})
+                self.conversation.hold_feedback(len(self.messages) - 1)
                 self.view.render_need_result_return(
                     requested.tool if requested else "",
                     requested.id if requested else "",
@@ -1643,6 +1669,7 @@ class AgentLoop:
                 pending = self.context.pending_auto_results
                 self.messages.append({"role": "user", "content": msg,
                                       **({'_thinkflow_reads': read_spans} if read_spans else {})})
+                self.conversation.hold_feedback(len(self.messages) - 1)
                 for record in pending:
                     record.injected = 1
                 self.view.render_need_result_return(
@@ -1904,216 +1931,9 @@ class AgentLoop:
         """返回本次 feed 新增的解析错误。"""
         return parser.errors[start_count:]
 
-    async def _process_stream(self, response, *, content_blocks=None):
-        """处理 SSE 流，统一产出 StreamEvent。"""
-        event_type_str = ""
-        pending_openai_finish_reason = ""
-        open_blocks = {}
-        block_inputs = {}
-
-        lines = aiter(response.aiter_lines())
-        while True:
-            try:
-                line = await anext(lines)
-            except StopAsyncIteration:
-                break
-            except httpx.TransportError:
-                if not pending_openai_finish_reason:
-                    raise
-                break
-            line = line.strip()
-
-            if not line:
-                event_type_str = ""
-                continue
-
-            if line.startswith("event:"):
-                event_type_str = line[6:].strip()
-                continue
-
-            if not line.startswith("data:"):
-                continue
-
-            data_str = line[5:].strip()
-            if not data_str:
-                continue
-
-            if data_str == "[DONE]":
-                yield StreamEvent(
-                    type=EventType.MESSAGE_STOP,
-                    finish_reason=pending_openai_finish_reason or "stop",
-                )
-                return
-
-            try:
-                data = json.loads(data_str)
-            except json.JSONDecodeError:
-                yield StreamEvent(
-                    type=EventType.ERROR,
-                    error=f"SSE JSON decode error: {data_str[:200]}",
-                )
-                return
-
-            # Anthropic 格式
-            data_type = data.get("type", "")
-            if content_blocks is not None:
-                if data_type == 'content_block_start':
-                    block = data['content_block']
-                    if block['type'] in ('thinking', 'redacted_thinking', 'text', 'tool_use'):
-                        open_blocks[data['index']] = block.copy()
-                elif data_type == 'content_block_delta' and data['index'] in open_blocks:
-                    index = data['index']
-                    block = open_blocks[index]
-                    delta = data['delta']
-                    field = {'thinking_delta': 'thinking', 'signature_delta': 'signature',
-                             'text_delta': 'text'}.get(delta['type'])
-                    if field:
-                        block[field] = block.get(field, '') + delta[field]
-                    elif delta['type'] == 'input_json_delta':
-                        block_inputs[index] = block_inputs.get(index, '') + delta['partial_json']
-                elif data_type == 'content_block_stop' and data['index'] in open_blocks:
-                    index = data['index']
-                    block = open_blocks.pop(index)
-                    if index in block_inputs:
-                        try:
-                            block['input'] = json.loads(block_inputs.pop(index))
-                        except json.JSONDecodeError:
-                            # Raw deltas still reach the native argument validator,
-                            # which emits the existing failed receipt without execution.
-                            block['input'] = {}
-                    content_blocks.append(block)
-            if data_type in ("message_start", "message_delta") and self.usage.turns:
-                provider_usage = (data.get("message", {}).get("usage") if data_type == "message_start"
-                                  else data.get("usage"))
-                if isinstance(provider_usage, dict) and provider_usage:
-                    self.usage.turns[-1].observe_usage(provider_usage, anthropic=True,
-                        final=bool(data_type == "message_delta" and
-                                   (data.get("delta", {}).get("stop_reason") or data.get("stop_reason"))))
-            if data_type == "content_block_delta":
-                delta = data.get("delta", {})
-                dt = delta.get("type", "")
-
-                if dt == "thinking_delta":
-                    yield StreamEvent(
-                        type=EventType.THINKING_DELTA,
-                        thinking_text=delta.get("thinking", ""),
-                    )
-                elif dt == "text_delta":
-                    yield StreamEvent(
-                        type=EventType.TEXT_DELTA,
-                        text=delta.get("text", ""),
-                    )
-                elif dt == "input_json_delta":
-                    yield StreamEvent(
-                        type=EventType.TOOL_USE_DELTA,
-                        tool_index=data.get("index", 0),
-                        tool_input=delta.get("partial_json", ""),
-                    )
-
-            elif data_type == "content_block_start":
-                block = data.get("content_block", {})
-                if block.get("type") == "text" and block.get("text"):
-                    yield StreamEvent(type=EventType.TEXT_DELTA, text=block['text'])
-                elif block.get("type") == "tool_use":
-                    yield StreamEvent(
-                        type=EventType.TOOL_USE_START,
-                        tool_name=block.get("name", ""),
-                        tool_id=block.get("id", ""),
-                        tool_index=data.get("index", 0),
-                    )
-
-            elif data_type == "message_stop":
-                yield StreamEvent(
-                    type=EventType.MESSAGE_STOP,
-                    finish_reason=data.get("stop_reason", "") or "stop",
-                )
-                return
-
-            elif data_type == "message_delta":
-                delta = data.get("delta", {}) or {}
-                stop_reason = delta.get("stop_reason") or data.get("stop_reason")
-                if stop_reason:
-                    yield StreamEvent(type=EventType.MESSAGE_STOP, finish_reason=stop_reason)
-                    return
-
-            elif data_type == "error" or data.get("error") is not None:
-                error = data.get("error")
-                yield StreamEvent(
-                    type=EventType.ERROR,
-                    error=(error.get("message") if isinstance(error, dict) else str(error or '')) or str(data),
-                )
-                return
-
-            # OpenAI 兼容格式（DeepSeek 等）
-            choices = data.get("choices", [])
-
-            # 捕获 usage（最后一个 chunk，choices 可能为空）
-            usage_data = data.get("usage")
-            if data_type not in ('message_start', 'message_delta') and usage_data and isinstance(usage_data, dict):
-                if self.usage.turns:
-                    self.usage.turns[-1].observe_usage(usage_data,
-                        final=bool(pending_openai_finish_reason or not choices or choices[0].get("finish_reason")))
-                if pending_openai_finish_reason:
-                    yield StreamEvent(
-                        type=EventType.MESSAGE_STOP,
-                        finish_reason=pending_openai_finish_reason,
-                    )
-                    return
-
-            if not choices:
-                continue  # usage-only chunk，跳过
-
-            delta = choices[0].get("delta", {})
-
-            reasoning = delta.get("reasoning_content", None)
-            if reasoning is not None and reasoning != "":
-                yield StreamEvent(
-                    type=EventType.THINKING_DELTA,
-                    thinking_text=reasoning,
-                )
-
-            content_val = delta.get("content", None)
-            if content_val is not None and content_val != "":
-                yield StreamEvent(
-                    type=EventType.TEXT_DELTA,
-                    text=content_val,
-                )
-
-            tool_calls = delta.get("tool_calls", [])
-            if tool_calls:
-                for tc in tool_calls:
-                    fn = tc.get("function", {})
-                    if fn.get("name") or tc.get("id"):
-                        yield StreamEvent(
-                            type=EventType.TOOL_USE_START,
-                            tool_name=fn.get("name", ""),
-                            tool_id=tc.get("id", ""),
-                            tool_index=tc.get("index", 0),
-                        )
-                    if fn.get("arguments"):
-                        yield StreamEvent(
-                            type=EventType.TOOL_USE_DELTA,
-                            tool_id=tc.get("id", ""),
-                            tool_index=tc.get("index", 0),
-                            tool_input=fn.get("arguments", ""),
-                        )
-
-            finish = choices[0].get("finish_reason")
-            if finish:
-                # OpenAI-compatible streams may emit the final usage-only chunk
-                # after the finish chunk. Keep reading so accounting is not
-                # dropped, then emit MESSAGE_STOP when usage or [DONE] arrives.
-                pending_openai_finish_reason = finish
-                continue
-
-        if pending_openai_finish_reason:
-            yield StreamEvent(
-                type=EventType.MESSAGE_STOP,
-                finish_reason=pending_openai_finish_reason,
-            )
-        else:
-            yield StreamEvent(type=EventType.ERROR,
-                              error="Stream ended without a finish reason or completion marker; response is incomplete.")
+    def _process_stream(self, response, *, content_blocks=None):
+        usage = self.usage.turns[-1] if self.usage.turns else None
+        return process_sse(response, content_blocks=content_blocks, turn_usage=usage)
 
     import re as _re
     _CMD_TAG_RE = _re.compile(r'<(?:tf-)?(?:' + '|'.join(TOOLS) + r')[/ >]')
@@ -2146,6 +1966,8 @@ class AgentLoop:
             "content_bytes": len((command.content or "").encode("utf-8")),
         }
         if result is not None:
+            if command.tool == "check":
+                payload["path"] = result.path or command.path or ""
             payload.update(success=result.success, error=result.error,
                            status=result.status_str, bytes_written=result.bytes_written,
                            change_id=getattr(result, 'change_id', ''))
@@ -2173,16 +1995,26 @@ class AgentLoop:
         return f"[THINKFLOW APPROVAL DENIED] tool={command.tool}; no side effect was executed."
 
     def _prior_receipt(self, command: Command, fingerprint: str):
+        previous = self.context.original_receipt(command.id)
         executed = command.id in self._executed_ids
-        if not executed and not command.repeated_id and command.id not in self.context.skipped_ids:
+        if not (executed or previous or command.repeated_id or command.id in self.context.skipped_ids):
             return None
-        previous = next((r for r in self.context.records if r.id == command.id and r.status != "skipped"), None)
+        # A plan can keep a receipt alive longer than the execution window.
         expected = self._command_fingerprints.get(command.id)
-        if expected is None and previous is not None:
-            expected = previous.content_hash  # Legacy text-only snapshots.
         if previous and previous.status == 'unknown':
             self._replayed_unknown_effect = True
-        if executed and previous and expected == fingerprint:
+        if previous:
+            identity = previous.native_fingerprint or previous.content_hash
+            if not previous.native_fingerprint and fingerprint.startswith('native:'):
+                # Pre-upgrade native receipts kept their JSON identity only in the ID window.
+                if previous.content_hash == _command_hash(command):
+                    identity = expected
+            if not expected:
+                expected = identity
+        # A duplicated check in the two channels of one response is safe. A
+        # previous turn's successful check cannot authorize a fresh operation.
+        current = command.tool != "check" or command.id in self._turn_checks
+        if previous and current and previous.tool == command.tool and expected == fingerprint == identity:
             self.events.emit('tool_replay', id=command.id, tool=command.tool, disposition='same_input')
             if previous.status != "success":
                 self.context._last_failure = previous
@@ -2218,7 +2050,7 @@ class AgentLoop:
             self._executed_ids.discard(oldest)
             self._command_fingerprints.pop(oldest, None)
 
-    async def _execute_command(self, command: Command) -> ExecutionResult:
+    async def _execute_command(self, command: Command, *, channel: str = "text") -> ExecutionResult:
         """Execute an approved text command with a durable, instance-scoped receipt."""
         fingerprint = _command_hash(command)
         previous = self._prior_receipt(command, fingerprint)
@@ -2227,7 +2059,7 @@ class AgentLoop:
         self._remember_command(command.id, fingerprint)
         path_info = self._command_detail(command)
         self.view.render_command_start(command.tool, command.id, path_info, need_result=command.need_result)
-        self._tool_event("tool_started", command, "text")
+        self._tool_event("tool_started", command, channel)
         try:
             result = await self._execute_builtin(command)
         except asyncio.CancelledError as exc:
@@ -2236,11 +2068,15 @@ class AgentLoop:
                                       status="cancelled", error="Execution cancelled; inspect any operation already in progress."))
             self.context.record(command, result, flow=self.tool_registry.flow(command.tool),
                                 risk=self.tool_registry.risk(command.tool))
-            self._tool_event("tool_completed", command, "text", result)
+            self._tool_event("tool_completed", command, channel, result)
             raise
+        if channel == "refresh" and result.success:
+            result.read_note = (result.read_note + "\n[冲突后已重新读取。请据此核对改动，不要重复读取已提供的范围。]").lstrip()
         self.context.record(command, result, flow=self.tool_registry.flow(command.tool),
                             risk=self.tool_registry.risk(command.tool))
-        self._tool_event("tool_completed", command, "text", result)
+        if command.tool == "check" and result.success:
+            self._turn_checks.add(command.id)
+        self._tool_event("tool_completed", command, channel, result)
         extra = result.error[:80] if not result.success else (
             f"{result.bytes_written:,} bytes" if result.bytes_written else
             f"exit={result.exit_code}" if result.exit_code is not None else "")
@@ -2257,15 +2093,17 @@ class AgentLoop:
         return False
 
     async def _handle_traditional_tools(self, tool_calls: list[dict], *, assistant_text='', reasoning='',
-                                        assistant_content=None, anthropic_source=None):
+                                        assistant_content=None, anthropic_source=None, delivery=None, prefix=""):
         """处理传统 tool_use（read 等），支持分片参数和多工具并发返回。"""
         # Tool-event snapshots retain signed state before execution. Until all
         # results exist, omit tool_use blocks so interruption leaves no orphan calls.
-        assistant_message = self._append_anthropic_content(assistant_content, anthropic_source)
+        checkpoint = delivery.prefix_blocks(assistant_content) if delivery else assistant_content
+        assistant_message = self._append_anthropic_content(checkpoint, anthropic_source)
         normalized = []
         results = []
         batch_failed = False
-        independent_reads = all(self.tool_registry.information_only(tool.get('name', '')) for tool in tool_calls)
+        stop_batch = False
+        receipts = []
 
         for idx, tool_data in enumerate(tool_calls):
             tool_name = tool_data.get("name", "")
@@ -2273,7 +2111,10 @@ class AgentLoop:
             raw_input = tool_data.get("input", "")
             input_error = ""
             try:
-                tool_input = json.loads(raw_input) if raw_input else {}
+                if tool_name == "check":
+                    tool_input = decode_check(raw_input or "{}")
+                else:
+                    tool_input = json.loads(raw_input) if raw_input else {}
                 if not isinstance(tool_input, dict):
                     raise ValueError("tool input must be a JSON object")
             except (ValueError, TypeError) as exc:
@@ -2284,11 +2125,16 @@ class AgentLoop:
                          if block['type'] == 'tool_use' and block['id'] == tool_id)['input'] = {}
 
             self.view.render_tool_call(tool_name, tool_input)
+            independent = self.tool_registry.information_only(tool_name)
+            start = len(self.context.records)
             result = await self._execute_traditional_result(
                 tool_name, tool_input, tool_id=tool_id, input_error=input_error,
                 skip_reason=("Skipped because an earlier native command failed; no side effect was executed."
-                             if batch_failed and not independent_reads else ""))
+                             if stop_batch or (batch_failed and not independent) else ""))
             batch_failed = batch_failed or not result.success
+            stop_batch = stop_batch or (not result.success and (not independent or result.status == "unknown"))
+            if len(self.context.records) > start:
+                receipts.append(self.context.records[-1])
             result_text = self._native_result_text(result)
             evidence = self.context.evidence_ref_for(tool_id) if result.success else ''
             result_text = (f'[THINKFLOW RECEIPT id="{tool_id}" evidence_ref="{evidence}" '
@@ -2305,6 +2151,14 @@ class AgentLoop:
                 "content": result_text,
                 "is_error": not result.success,
             })
+
+        if delivery:
+            if batch_failed:
+                assistant_text = prefix
+                assistant_content = checkpoint
+            else:
+                delivery.confirm()
+                self.view.flush_text()
 
         # 添加到 messages（OpenAI 格式）
         if assistant_content is None and self.config.provider.format == "openai":
@@ -2361,8 +2215,10 @@ class AgentLoop:
             })
         # Mark only after provider result messages exist. A durable tool event
         # snapshot taken earlier must retain pending feedback for crash recovery.
-        for result in results:
-            self.context.mark_injected(result["id"])
+        if results:
+            self.conversation.hold_feedback(len(self.messages) - 1)
+        for receipt in receipts:
+            receipt.injected = 1
 
     async def _execute_traditional_tool(self, tool_name: str, tool_input: dict, *, tool_id=None, input_error="") -> str:
         result = await self._execute_traditional_result(tool_name, tool_input, tool_id=tool_id,
@@ -2412,6 +2268,8 @@ class AgentLoop:
             command.offset = tool_input.get('offset', 0)
             command.limit = tool_input.get('limit', 8000)
         elif tool_name == 'read':
+            if isinstance(tool_input.get('glob'), str):
+                command.glob = tool_input['glob']
             command.offset = tool_input.get('offset')
             command.limit = tool_input.get('limit')
             for key in ('offset', 'limit'):
@@ -2460,13 +2318,13 @@ class AgentLoop:
                       ExecutionResult(success=False, tool=tool_name, status="cancelled",
                                       error="Execution cancelled; inspect any operation already in progress."))
             self.context.record(command, result, flow=actual_flow,
-                                risk=self.tool_registry.risk(tool_name))
+                                risk=self.tool_registry.risk(tool_name), native_fingerprint=fingerprint)
             self._tool_event("tool_completed", command, "native", result)
             raise
         except Exception as exc:
             result = ExecutionResult(success=False, tool=tool_name, error=str(exc))
         self.context.record(command, result, flow=actual_flow,
-                            risk=self.tool_registry.risk(tool_name))
+                            risk=self.tool_registry.risk(tool_name), native_fingerprint=fingerprint)
         self._tool_event("tool_completed", command, "native", result)
         if not result.success:
             self._last_turn_failed = True

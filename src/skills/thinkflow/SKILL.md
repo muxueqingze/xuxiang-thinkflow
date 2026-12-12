@@ -21,7 +21,7 @@ description: 续想 ThinkFlow harness 按需参考——tf-* 流式命令协议�
 
 | flow | 含义 | 工具 |
 |------|------|------|
-| `delayed` | 可预测副作用，流式执行不打断推理 | `write` `append` `mkdir` `touch` `copy` `edit` `update_plan` |
+| `delayed` | 成功时可以继续的操作或条件 | `write` `append` `mkdir` `touch` `copy` `edit` `check` `update_plan` |
 | `blocking` | 批次结果统一返回后，再进行依赖结果的判断 | `read` `bash` `python` `grep` `glob` `list_files` `web_search` `fetch_url` `list_skills` `read_skill`、custom tools |
 | `confirm` | 显式反馈边界，受授权策略约束 | 由扩展工具声明；风险与 flow 独立 |
 
@@ -60,7 +60,22 @@ description: 续想 ThinkFlow harness 按需参考——tf-* 流式命令协议�
 <tf-copy id="编号" path="源路径" dest="目标路径" />
 <tf-bash id="编号" cmd="命令" />
 <tf-read id="编号" path="路径" />
+<tf-read id="编号" path="src" glob="**/settings.py" />
 ```
+
+已知文件名但不知道目录时，read 可加 glob。在 path 下仅有一个可读文件匹配时，直接返回正文和实际路径。多份时先看候选，指定目标再读。可同时使用行范围。
+
+局部编辑遇到版本冲突，先看随附的回执。如果宿主启用冲突后重读，新的 read 会随冲突一起反馈。保留外部改动，按新内容决定是否另发编辑。缺少必要范围时再补读。
+
+条件成立后的动作已经确定时，可以在同一轮先核对单个完整 UTF-8 文件，再写入并答复。例如日志中找不到指定错误才制作标记。
+
+```xml
+<tf-check id="1">{"path":"validation.log","not_contains":"FAIL"}</tf-check>
+<tf-write id="2" path="ready.txt">ready</tf-write>
+检查通过，已生成 ready.txt。
+```
+
+每项检查只有一个条件。contains 和 not_contains 按字面量区分大小写，equals 比较全文及换行。条件不成立、文件不可读或检查版本变化时，后续动作会停止。已有副作用不回滚，后续响应需要重新核对条件。check 不授予编辑基线，复制只继承与源版本一致的已知范围。实际工具协议若选择仅正文执行，在正文中发送命令。
 
 读取已知段落可加`offset="40" limit="20"`：offset是从1开始的行号，limit是正整数行数；省略两者保持预算内全文读取。正文原样返回，另附实际行范围和续读位置；超长单行会提示行内截断，可用Python抽取所需段落。recall的offset与limit则按字符计算。
 

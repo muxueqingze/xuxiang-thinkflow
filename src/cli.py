@@ -34,7 +34,7 @@ from .provider import (DEEPSEEK_EFFORTS, OPENAI_EFFORTS, ProviderConfig, Provide
                        thinking_kind, thinking_label, thinking_setting, validate_thinking_budget)
 from .prompts import BUILTIN_SYSTEM_PROMPT
 from .security import SecurityPolicy, normalize_security_profile
-from .session import SessionStore, transcript_text
+from .session import SessionStore, StaleSessionError, transcript_text
 from .runtime_context import build_context_prompt, thinkflow_home
 from .skills import SkillConfig
 from .tui import run_tui
@@ -264,8 +264,8 @@ def select_session(agent: AgentLoop, selected: Path, store: SessionStore = None,
         renderer.render_error("session 不存在")
         return
     archive = selected_store.path.parent.name == 'history'
-    snapshot = selected_store.load(settle_intents=not archive)
     bound = store is not None and getattr(agent, "session_store", None) is store
+    snapshot = selected_store.load(settle_intents=bound and not archive)
     if archive and store is not None:
         selected_store, snapshot = store.fork_archive(snapshot)
         if bound:
@@ -275,7 +275,7 @@ def select_session(agent: AgentLoop, selected: Path, store: SessionStore = None,
         agent.bind_output_store(selected_store.output_dir)
     agent.load_snapshot(snapshot)
     if store is not None:
-        store.path = selected_store.path
+        store.adopt(selected_store)
     if replay:
         renderer.render_info("会话已恢复")
         render_session_transcript(agent.messages)
@@ -360,7 +360,7 @@ def set_thinking(agent: AgentLoop, value: str | int):
     renderer.render_info(f"思考：{thinking_label(provider)}")
 
 
-def handle_slash_command(cmd: str, agent: AgentLoop, store: SessionStore = None) -> bool:
+def handle_slash_command(cmd: str, agent: AgentLoop, store: SessionStore = None, autosave: bool = True) -> bool:
     """处理 slash command。返回 True = 继续循环，False = 退出。"""
     parts = cmd.strip().split(maxsplit=1)
     command = parts[0].lower()
@@ -382,7 +382,7 @@ def handle_slash_command(cmd: str, agent: AgentLoop, store: SessionStore = None)
 
     elif command in ("/new", "/clear"):
         agent.reset_session()
-        if store and command == "/new":
+        if store and command == "/new" and autosave:
             store.save(agent.to_snapshot())
             renderer.render_info(f"已开始新会话: {store.path}")
         else:
@@ -1066,14 +1066,14 @@ async def interactive_loop(agent: AgentLoop, store: SessionStore = None, autosav
 
             # Slash commands
             if user_input.strip().startswith("/"):
-                should_continue = handle_slash_command(user_input, agent, store)
+                should_continue = handle_slash_command(user_input, agent, store, autosave)
                 if not should_continue:
                     break
                 continue
 
             # 正常对话
             await agent.run(user_input)
-            if autosave and store:
+            if autosave and store and getattr(agent, "session_store", None) is not store:
                 store.save(agent.to_snapshot())
 
 
@@ -1321,7 +1321,7 @@ async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, auto
             return await choose_model()
         if command == "/thinking" and not has_arg:
             return await choose_thinking()
-        return handle_slash_command(stripped, agent, store)
+        return handle_slash_command(stripped, agent, store, autosave)
 
     with patch_stdout(raw=True), renderer.prompt_stream_preview():
         try:
@@ -1736,6 +1736,9 @@ def main():
 
     try:
         exit_code = asyncio.run(main_async())
+    except StaleSessionError as exc:
+        renderer.render_error(str(exc))
+        exit_code = 1
     except KeyboardInterrupt:
         exit_code = 130
     if exit_code:

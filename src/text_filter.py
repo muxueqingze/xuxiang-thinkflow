@@ -3,7 +3,7 @@
 import re
 
 from .deepseek_dsml import QUOTED_INVOKE, QuotedInvoke, calls_opening, code_indented, partial_quoted_invoke
-from .parser import command_tag_prefixes
+from .parser import MIXED_TOOL_PREFIX, command_tag_prefixes
 
 
 class _MarkdownCommandStream:
@@ -225,9 +225,15 @@ class SafeTextStreamFilter(_MarkdownCommandStream):
     def __init__(self, allow_legacy_tags: bool = True, *, plugin_tools: tuple[str, ...] = (), dsml_examples=False):
         super().__init__(allow_legacy_tags, visible=True, plugin_tools=plugin_tools, dsml_examples=dsml_examples)
 
+    @property
+    def settled_end(self):
+        return self.source_end - len(self._pending_tag)
+
     def flush(self) -> str:
         visible = super().flush()
-        if self._dsml_examples and self._pending_tag.startswith("<｜"):
+        if ((self._dsml_examples and self._pending_tag.startswith("<｜"))
+                or (self._pending_tag.startswith("<to") and MIXED_TOOL_PREFIX.startswith(self._pending_tag)
+                    and not self._pending_tag.startswith(MIXED_TOOL_PREFIX))):
             visible += self._pending_tag
         self._pending_tag = self._active_close = self._close_tail = ""
         return visible

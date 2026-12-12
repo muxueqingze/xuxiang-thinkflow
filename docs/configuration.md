@@ -152,6 +152,12 @@ asyncio.run(main())
 
 工具 handler 可返回字符串、`ToolResult` 或 `ExecutionResult`。结构化结果中的失败、stdout/stderr、完整输出引用会保留到实际反馈；覆盖已有工具后 direct、tf、native 使用同一 handler，运行中新增工具会进入 `load_tools` 目录。需要实际调用 ID 的 handler 可注册 `pass_call_id=True`，接收 `handler(arguments, call_id=...)`。
 
+### 同一响应中的判断和执行
+
+通过 `agent.file_checks.register("starts", "首行前缀", str.startswith)` 给当前实例增加条件。桌面设置和命令行共用 `tool_protocol.execute_thinking`（默认 true）与 `tool_protocol.refresh_on_conflict`（默认 false）。[完整示例与使用边界](conditional-execution.md)
+
+CLI 和 SDK 持久存储在写入时校验快照版本。若原文件已由其他实例更新，CLI 用 `/resume` 重新载入，SDK 重新读取并装载快照后再继续。保留会话旁的 `.lock` 文件。
+
 ### 固定任务的收尾验收
 
 SDK 宿主知道具体交付条件时，可以给本次 `run` 传入一个快速、只读的本地检查。返回 `None` 表示通过，返回非空字符串说明还缺什么。例如下面的任务要求精确的文件内容。

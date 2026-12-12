@@ -7,6 +7,7 @@ ThinkFlow Executor — 命令执行器
 
 import asyncio
 import codecs
+from contextvars import copy_context
 import fnmatch
 import os
 import re
@@ -22,10 +23,11 @@ from .security import SecurityPolicy
 from .output_capture import OutputCapture
 from .output_store import OutputStore
 from .process_owner import spawn_owned, stop_owned
-from .file_observations import ReadObservation, read_file_range
+from .file_observations import PendingRead, ReadObservation, read_file_range
+from .file_checks import CheckConflict, FileChecks
 from .workspace_search import iter_entries
 from .changes import (
-    ChangeStore, MAX_GUARDED_FILE_BYTES, atomic_write_bytes, content_revision,
+    ChangeStore, MAX_GUARDED_FILE_BYTES, ReplacementSyncError, atomic_write_bytes, content_revision,
     read_optional_bytes, reject_symbolic_path,
 )
 
@@ -50,6 +52,7 @@ class ExecutionResult:
     output_refs: dict[str, str] = field(default_factory=dict)
     output_sizes: dict[str, int] = field(default_factory=dict)
     read_note: str = ""
+    stale_edit: bool = False
 
     @property
     def status_str(self) -> str:
@@ -60,6 +63,10 @@ class ExecutionResult:
 
 class FileRevisionConflict(ValueError):
     """The requested mutation has no valid model-observed baseline."""
+
+
+class StaleFullRead(FileRevisionConflict):
+    """An observed file still exists, but its bytes have changed."""
 
 
 class ExecutionCancelled(asyncio.CancelledError):
@@ -98,9 +105,10 @@ class Executor:
         self.max_read_chars = max_read_chars
         self._path_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._io_lock = threading.RLock()
+        self.file_checks = FileChecks()
         self._read_revisions: dict[str, str] = {}
         self._read_observations: dict[str, ReadObservation] = {}
-        self._pending_reads: dict[str, tuple[str, str, int, int, bool]] = {}
+        self._pending_reads: dict[str, PendingRead] = {}
         # Explicit legacy opt-out for trusted direct callers only. Agent defaults
         # stay strict; no read/list/grep fallback silently authorizes overwriting.
         self.require_read_revision = require_read_revision
@@ -133,9 +141,21 @@ class Executor:
         if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
             raise ValueError("invalid_read_revision: expected SHA256")
         with self._io_lock:
-            key = self._revision_key(resolved)
-            self._read_revisions[key] = revision
-            self._read_observations.pop(key, None)
+            self._grant_full_read(self._revision_key(resolved), revision)
+
+    @property
+    def has_pending_reads(self) -> bool:
+        with self._io_lock:
+            return bool(self._pending_reads)
+
+    def _discard_pending_reads(self, key: str) -> None:
+        for identifier in [i for i, item in self._pending_reads.items() if item.path == key]:
+            del self._pending_reads[identifier]
+
+    def _grant_full_read(self, key: str, revision: str) -> None:
+        self._discard_pending_reads(key)
+        self._read_revisions[key] = revision
+        self._read_observations.pop(key, None)
 
     def clear_read_baselines(self) -> None:
         with self._io_lock:
@@ -144,13 +164,14 @@ class Executor:
             self._pending_reads.clear()
 
     def snapshot_read_baselines(self) -> dict:
-        """Store acknowledged versions and ranges, never reads awaiting feedback."""
+        """Keep pending reads separate from acknowledged character ranges."""
         with self._io_lock:
             return {
                 'workspace': self._revision_key(self.cwd),
                 'full': dict(self._read_revisions),
                 'partial': {path: {'revision': obs.revision, 'ranges': [list(pair) for pair in obs.ranges]}
-                            for path, obs in self._read_observations.items() if obs.ranges},
+                            for path, obs in self._read_observations.items()},
+                'pending': {identifier: item._asdict() for identifier, item in self._pending_reads.items()},
             }
 
     def restore_read_baselines(self, saved: dict) -> None:
@@ -161,6 +182,9 @@ class Executor:
                 self._read_observations.update({
                     path: ReadObservation(item['revision'], [tuple(pair) for pair in item['ranges']])
                     for path, item in saved['partial'].items()
+                })
+                self._pending_reads.update({
+                    identifier: PendingRead(**item) for identifier, item in saved.get('pending', {}).items()
                 })
 
     @staticmethod
@@ -223,7 +247,7 @@ class Executor:
     @staticmethod
     async def _file_io(function, *args, stop: threading.Event | None = None):
         """Settle file I/O before unwinding, signalling cooperative searches first."""
-        work = asyncio.get_running_loop().run_in_executor(None, function, *args)
+        work = asyncio.get_running_loop().run_in_executor(None, copy_context().run, function, *args)
         try:
             return await asyncio.shield(work)
         except asyncio.CancelledError:
@@ -239,13 +263,41 @@ class Executor:
                 raise ExecutionCancelled(result) from None
             raise
 
+    async def check_file(self, arguments: dict) -> ExecutionResult:
+        """Compare a complete version without granting any read/edit coverage."""
+        path = arguments.get("path")
+        if not isinstance(path, str) or not path:
+            return ExecutionResult(False, "check", error="check 需要指定单个文件 path。")
+
+        def evaluate():
+            try:
+                resolved = self._resolve_path(path, "read")
+                raw = read_optional_bytes(resolved)
+                if raw is None:
+                    raise FileNotFoundError(f"{path} 不存在。")
+                text = raw.decode("utf-8")
+                if ("\x00" in text or self.redact_output(text) != text or
+                        (not self.security.allow_sensitive_paths and self.security.redact_text(text) != text)):
+                    raise ValueError("check 需要未经脱敏的 UTF-8 文本。")
+                revision = content_revision(raw)
+                reason = self.file_checks.evaluate(resolved, arguments, text, revision)
+                name = next(k for k in arguments if k != "path")
+                return ExecutionResult(not reason, "check", path=path, revision=revision, error=reason,
+                                       content=f"{path} {name} OK sha256={revision}" if not reason else "")
+            except (OSError, ValueError, TypeError) as exc:
+                return ExecutionResult(False, "check", path=path, error=str(exc),
+                                       status="conflict" if isinstance(exc, CheckConflict) else "failed")
+        return await self._file_io(evaluate)
+
     async def read(self, path: str, offset: int | None = None, limit: int | None = None,
-                   *, defer_until_feedback: str | None = None) -> ExecutionResult:
-        """读取文件内容，供传统 read tool 使用。"""
+                   *, glob: str | None = None, defer_until_feedback: str | None = None) -> ExecutionResult:
+        """Read an explicit path or the single eligible file matching a directory glob."""
         try:
             for name, value in (("offset", offset), ("limit", limit)):
                 if value is not None and (type(value) is not int or value < 1):
                     raise ValueError(f"{name} must be a positive integer (lines, starting at 1)")
+            if glob is not None:
+                path, relative = await self._unique_read_target(path, glob)
             resolved = self._resolve_path(path, "read")
             ranged = offset is not None or limit is not None
             if ranged:
@@ -267,6 +319,8 @@ class Executor:
                 full = complete
                 truncated = not complete
                 read_note = ""
+            if glob is not None:
+                read_note = f"[Resolved path: {relative}] {read_note}".rstrip()
             content = raw_content
             if not self.security.allow_sensitive_paths:
                 content = self.security.redact_text(content)
@@ -286,6 +340,7 @@ class Executor:
                 # A redacted or unhashed view cannot refresh an older baseline.
                 with self._io_lock:
                     key = self._revision_key(resolved)
+                    self._discard_pending_reads(key)
                     self._read_revisions.pop(key, None)
                     self._read_observations.pop(key, None)
             return ExecutionResult(
@@ -312,28 +367,29 @@ class Executor:
             key = self._revision_key(path)
             if self._read_revisions.get(key) == revision:
                 return
-            self._read_revisions.pop(key, None)
             if full and defer_until_feedback is None:
-                self._read_revisions[key] = revision
-                self._read_observations.pop(key, None)
+                self._grant_full_read(key, revision)
                 return
+            self._read_revisions.pop(key, None)
             observed = self._read_observations.get(key)
             if observed is None or observed.revision != revision:
+                if observed is not None:
+                    self._discard_pending_reads(key)
                 observed = self._read_observations[key] = ReadObservation(revision)
             if defer_until_feedback is None:
                 observed.include(start, end)
             else:
-                self._pending_reads[defer_until_feedback] = (key, revision, start, end, full)
+                self._pending_reads[defer_until_feedback] = PendingRead(key, revision, start, end, full)
 
     def deliver_read_feedback(self, read_ids: set[str]) -> None:
         """Grant only results carried by the accepted, post-compaction request."""
         with self._io_lock:
-            for identifier, (key, revision, start, end, full) in self._pending_reads.items():
+            pending, self._pending_reads = self._pending_reads, {}
+            for identifier, (key, revision, start, end, full) in pending.items():
                 observed = self._read_observations.get(key)
                 # A later read or a successful mutation may have superseded this view.
                 if identifier in read_ids and observed is not None and observed.revision == revision:
                     self._observe_read(key, revision, start, end, full)
-            self._pending_reads.clear()
 
     @staticmethod
     def _read_preview(path: str, max_chars: int) -> tuple[bytes, bool]:
@@ -350,7 +406,37 @@ class Executor:
     async def _read_command(self, command: Command) -> ExecutionResult:
         if command.path is None:
             return ExecutionResult(success=False, tool="read", error="缺少 path")
-        return await self.read(command.path, command.offset, command.limit)
+        return await self.read(command.path, command.offset, command.limit, glob=command.glob)
+
+    async def _unique_read_target(self, path: str, pattern: str) -> tuple[str, str]:
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("使用 glob 时，path 必须指定搜索根目录。")
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ValueError("glob 必须是非空字符串。")
+        stopped = threading.Event()
+
+        def collect():
+            root = self._resolve_path(path, "read")
+            reject_symbolic_path(root)
+            if not os.path.isdir(root):
+                raise NotADirectoryError(f"搜索根目录不存在或不是目录：{path}")
+            matches = []
+            for entry, relative in self._glob_entries(root, pattern, stopped):
+                if entry.is_dir or os.path.islink(entry.path) or not self._search_readable(entry.path):
+                    continue
+                if os.access(entry.path, os.R_OK):
+                    matches.append((entry.path, relative))
+                    if len(matches) == 2:
+                        break
+            return matches
+
+        matches = await self._file_io(collect, stop=stopped)
+        if not matches:
+            raise ValueError(f"在 {path} 中未找到匹配 {pattern} 的可读文件。")
+        if len(matches) > 1:
+            raise ValueError(f"匹配到多个可读文件，包括 {matches[0][1]} 和 {matches[1][1]}。"
+                             "请缩小 glob 范围或直接指定文件路径。")
+        return matches[0]
 
     async def _search(
         self,
@@ -408,15 +494,21 @@ class Executor:
 
         return await self._search("list_files", path, max_entries, collect)
 
+    def _glob_entries(self, root: str, pattern: str, stopped: threading.Event):
+        prefix = self._search_prefix(root)
+        # A leading **/ can match zero directories at the search root.
+        patterns = (pattern, pattern[3:]) if pattern.startswith("**/") else (pattern,)
+        for entry in self._search_entries(root, True, stopped):
+            relative = prefix + entry.relative
+            if any(fnmatch.fnmatch(entry.relative, p) or fnmatch.fnmatch(relative, p) for p in patterns):
+                yield entry, relative
+
     async def glob(self, pattern: str, path: str = ".", max_results: int = 200) -> ExecutionResult:
         """Find paths by glob pattern under path."""
 
         def collect(root, stopped):
-            prefix = self._search_prefix(root)
-            for entry in self._search_entries(root, True, stopped):
-                path = prefix + entry.relative
-                if fnmatch.fnmatch(entry.relative, pattern) or fnmatch.fnmatch(path, pattern):
-                    yield path + ("/" if entry.is_dir else "")
+            for entry, relative in self._glob_entries(root, pattern, stopped):
+                yield relative + ("/" if entry.is_dir else "")
 
         return await self._search("glob", path, max_results, collect)
 
@@ -473,7 +565,8 @@ class Executor:
         if not self.require_read_revision:
             return
         if known is not None and known != current:
-            raise FileRevisionConflict("revision_conflict: file changed since the model's full read; read again")
+            error = StaleFullRead if before is not None and exact_edit else FileRevisionConflict
+            raise error("revision_conflict: file changed since the model's full read; read again")
         if known is not None:
             return
         observed = self._read_observations.get(key)
@@ -485,6 +578,18 @@ class Executor:
         if before is not None and known is None:
             requirement = "the target range" if exact_edit else "the complete file"
             raise FileRevisionConflict(f"read_required: read {requirement} without redaction before modification")
+
+    def _inherit_copy_baseline(self, source: str, target_key: str, revision: str) -> None:
+        """Copying transfers only knowledge of the actual bytes copied."""
+        source_key = self._revision_key(source)
+        if revision in (self._read_revisions.get(source_key), self._read_revisions.get(target_key)):
+            self._grant_full_read(target_key, revision)
+            return
+        observed = self._read_observations.get(source_key)
+        ranges = observed.ranges.copy() if observed and observed.revision == revision else []
+        self._discard_pending_reads(target_key)
+        self._read_revisions.pop(target_key, None)
+        self._read_observations[target_key] = ReadObservation(revision, ranges)
 
     async def _write(self, command: Command) -> ExecutionResult:
         return await self._file_command(command)
@@ -526,6 +631,7 @@ class Executor:
         # not claim to coordinate independent processes or external editors.
         with self._io_lock, (self.change_store.lock if self.change_store else self._io_lock):
             receipt = ""
+            applied = False
             try:
                 path = self._resolve_path(path, "write")
                 reject_symbolic_path(path)
@@ -577,6 +683,8 @@ class Executor:
                         raise ValueError("unsupported file mutation")
                     if len(after) > MAX_GUARDED_FILE_BYTES:
                         raise ValueError("file_too_large: guarded file operations are limited to 8 MiB")
+                if self.file_checks.active:
+                    self.file_checks.verify()
                 if self.change_store:
                     receipt = self.change_store.begin(
                         path, command.tool, before, after, command_id=command.id,
@@ -597,29 +705,42 @@ class Executor:
                     if command.tool == "touch" and before is not None:
                         os.utime(path, None)
                     else:
-                        atomic_write_bytes(path, after)
+                        try:
+                            atomic_write_bytes(path, after)
+                        except ReplacementSyncError:
+                            applied = True
+                            raise
+                    applied = True
                     if content_revision(read_optional_bytes(path)) != content_revision(after):
                         raise FileRevisionConflict("revision_conflict: file changed during write")
                 if receipt:
                     self.change_store.complete(receipt)
                 if command.tool != "mkdir":
                     revision = content_revision(after)
+                    key = self._revision_key(path)
                     if observed is not None:
+                        self._discard_pending_reads(key)
                         observed.after_edit(edit_start, edit_end, len(command.new_text), revision)
+                    elif command.tool == "copy":
+                        self._inherit_copy_baseline(source, key, revision)
                     else:
-                        key = self._revision_key(path)
-                        self._read_revisions[key] = revision
-                        self._read_observations.pop(key, None)
+                        self._grant_full_read(key, revision)
                 size = len(command.content.encode("utf-8")) if command.tool == "append" else len(after or b"")
                 return ExecutionResult(True, tool=command.tool, path=path, bytes_written=size,
                                        revision=content_revision(after) if command.tool != "mkdir" else "",
                                        change_id=receipt)
             except Exception as error:
-                # A durable intent with no success receipt is deliberately left
-                # unknown, including final receipt storage failures after a write.
-                status = "unknown" if receipt else ("conflict" if isinstance(error, FileRevisionConflict) else "failed")
+                # CLI/SDK can have a committed change without a private receipt.
+                # A durable intent without final confirmation also stays unknown.
+                if applied:
+                    self._discard_pending_reads(self._revision_key(path))
+                if applied or receipt:
+                    status = "unknown"
+                else:
+                    status = "conflict" if isinstance(error, (FileRevisionConflict, CheckConflict)) else "failed"
                 return ExecutionResult(False, tool=command.tool, path=path,
-                                       error=str(error), status=status, change_id=receipt)
+                                       error=str(error), status=status, change_id=receipt,
+                                       stale_edit=isinstance(error, StaleFullRead))
 
     @staticmethod
     def _write_file(path: str, data: bytes):

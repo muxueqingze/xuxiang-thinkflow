@@ -156,7 +156,8 @@ class InteractiveController:
                     for item in self.pending:
                         item.steer = False
                     self.agent.clear_text_tool_activity()
-                    if self.autosave and self.store is not None:
+                    if (self.autosave and self.store is not None
+                            and getattr(self.agent, 'session_store', None) is not self.store):
                         try:
                             self.store.save(self.agent.to_snapshot())
                         except OSError as exc:

@@ -97,7 +97,7 @@ async def run_tui(
     *,
     store: SessionStore | None,
     autosave: bool,
-    handle_slash: Callable[[str, AgentLoop, SessionStore | None], bool],
+    handle_slash: Callable[[str, AgentLoop, SessionStore | None, bool], bool],
     current_permission_mode: Callable[[AgentLoop], str],
     completer=None,
 ) -> None:
@@ -138,7 +138,7 @@ async def run_tui(
         if text.strip():
             if text.lstrip().startswith("/"):
                 command, arg = slash_parts(text)
-                if not controller.handle_command(command, arg) and not handle_slash(text, agent, store):
+                if not controller.handle_command(command, arg) and not handle_slash(text, agent, store, autosave):
                     app.exit()
             else:
                 controller.submit(text)

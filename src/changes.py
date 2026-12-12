@@ -54,6 +54,20 @@ def read_optional_bytes(path: str | Path) -> bytes | None:
     return data
 
 
+class ReplacementSyncError(OSError):
+    """The destination was replaced, but its directory could not be synced."""
+
+
+def _sync_directory(path: Path) -> None:
+    if os.name == "nt":
+        return
+    directory = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def atomic_write_bytes(path: str | Path, data: bytes) -> None:
     """Durable file data + atomic replacement; callers own precondition checks."""
     path = Path(path)
@@ -68,15 +82,14 @@ def atomic_write_bytes(path: str | Path, data: bytes) -> None:
             os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
         reject_symbolic_path(path)
         os.replace(temporary, path)
-        if os.name != "nt":
-            directory = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
+    except BaseException:
         if os.path.exists(temporary):
             os.unlink(temporary)
+        raise
+    try:
+        _sync_directory(path.parent)
+    except OSError as error:
+        raise ReplacementSyncError(f"File replaced but directory sync failed: {error}") from error
 
 
 class ChangeStore:

@@ -21,6 +21,12 @@ class ConversationContext:
     summary: str = ""
     compacted_messages: int = 0
     active_refs: list[str] = field(default_factory=list)
+    pending_feedback_from: int | None = None
+
+    def hold_feedback(self, position: int) -> None:
+        """Keep the first unsent batch through any intervening steering or retries."""
+        if self.pending_feedback_from is None or position < self.pending_feedback_from:
+            self.pending_feedback_from = position
 
     def record_request(self, position: int, text: str, execution_input: str, *,
                        continuation: bool = False, attachment_paths=()) -> str:
@@ -62,10 +68,11 @@ class ConversationContext:
             paths = ', '.join(entry['attachment_paths'])
             view = f"{original}\n[Frozen files: {paths}. Full input: {ref}:input (recall or tf-python ref).]"
             updated = {**message, 'content': view + message['content'][len(execution):]}
-            if '_thinkflow_reads' in message:
-                shift = len(view) - len(execution)
-                updated['_thinkflow_reads'] = [{**s, 'start': s['start'] + shift, 'end': s['end'] + shift}
-                                               for s in message['_thinkflow_reads']]
+            shift = len(view) - len(execution)
+            for key in ('_thinkflow_reads', '_thinkflow_writes'):
+                if key in message:
+                    updated[key] = [{**s, 'start': s['start'] + shift, 'end': s['end'] + shift}
+                                    for s in message[key]]
             result[index] = updated
         return result
 
@@ -112,6 +119,8 @@ class ConversationContext:
             "summary": self.summary,
             "compacted_messages": self.compacted_messages,
             **({"active_refs": list(self.active_refs)} if self.active_refs else {}),
+            **({"pending_feedback_from": self.pending_feedback_from}
+               if self.pending_feedback_from is not None else {}),
         }
 
     @classmethod
@@ -123,4 +132,5 @@ class ConversationContext:
             summary=data.get("summary", ""),
             compacted_messages=data.get("compacted_messages", 0),
             active_refs=list(data.get('active_refs', [])),
+            pending_feedback_from=data.get('pending_feedback_from'),
         )

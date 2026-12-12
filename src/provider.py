@@ -114,6 +114,18 @@ class ProviderConfig:
         validate_prompt_cache_settings(self)
 
 
+def request_path(config: ProviderConfig | dict, provider_format: Optional[str] = None) -> str:
+    """Resolve the inference path relative to the configured HTTP client base."""
+    if isinstance(config, dict):  # Desktop connection probe uses the saved settings.
+        base, path, protocol = config['base_url'], config.get('api_path'), config.get('provider')
+    else:
+        base, path, protocol = config.base_url, config.api_path, config.format
+    if path:
+        return path
+    suffix = '/messages' if (provider_format or protocol) == 'anthropic' else '/chat/completions'
+    return suffix if urlsplit(base).path.rstrip('/').endswith('/v1') else '/v1' + suffix
+
+
 class AnthropicProvider:
     """Anthropic API 适配"""
 
@@ -155,7 +167,7 @@ class AnthropicProvider:
         return await self.client.send(
             self.client.build_request(
                 "POST",
-                self.config.api_path or "/v1/messages",
+                request_path(self.config, "anthropic"),
                 json=body,
             ),
             stream=True,
@@ -214,7 +226,7 @@ class OpenAIProvider:
         return await self.client.send(
             self.client.build_request(
                 "POST",
-                self.config.api_path or "/v1/chat/completions",
+                request_path(self.config, "openai"),
                 json=body,
             ),
             stream=True,

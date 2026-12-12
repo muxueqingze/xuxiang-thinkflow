@@ -44,9 +44,17 @@ BUILTIN_SYSTEM_PROMPT = """你在续想 ThinkFlow 中完成工程任务。先了
 最终简短说明实际改动、产物位置和验证结果。"""
 
 
-def build_protocol_prompt(native_tools: set[str]) -> str:
+def build_protocol_prompt(native_tools: set[str], *, file_checks: str = "", execute_thinking: bool = True) -> str:
     """Describe the actual runtime interface, independently of user guidance."""
     parts = [STREAM_PROTOCOL_PROMPT]
+    if not execute_thinking:
+        parts[0] = STREAM_PROTOCOL_PROMPT.replace('在思考或正文中按顺序执行', '仅在回复正文中按顺序执行，思考通道里的命令不会执行')
+    parts.append('只知文件名时可用 <tf-read id="15" path="src" glob="**/theme.css" />，唯一匹配就直接读取，多份则返回候选。')
+    if file_checks:
+        parts.append(
+            '已知条件成立后的动作时，直接发 <tf-check id="16">{"path":"notes.txt","contains":"ready"}</tf-check> '
+            '并在同一轮紧接后续动作和答复。核对一个 UTF-8 文件，path 加一个条件，支持' + file_checks +
+            '。不授予编辑基线。条件不成立会停止后续动作并反馈。只发一次指令，讨论标签时用反引号。')
     if native_tools:
         parts.append(NATIVE_PROTOCOL_PROMPT)
     if "load_tools" in native_tools:

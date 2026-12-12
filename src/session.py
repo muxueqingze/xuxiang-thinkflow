@@ -9,6 +9,7 @@ import os
 import time
 import tempfile
 import uuid
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +21,10 @@ from .session_delta import snapshot_changes, apply_changes
 
 
 DEFAULT_SESSION_DIR = ".thinkflow"
+
+
+class StaleSessionError(OSError):
+    """Another writer advanced the live session after it was loaded."""
 
 
 def transcript_text(content) -> str:
@@ -68,6 +73,8 @@ class SessionStore:
             self.unbind()
         self._agent = agent
         agent.session_store = self
+        if self._saved_source is None and self.path.exists():
+            self._saved_source = self._revision()
         agent.bind_output_store(self.output_dir)
         agent.events.observers.append(self._on_event)
 
@@ -97,13 +104,16 @@ class SessionStore:
 
     def _on_event(self, event):
         kind = event["type"]
-        if kind == "tool_started":
-            self._journal({**event, "session_id": self._agent.session_id})
-            self.save(self._agent.to_snapshot(), history=False, incremental=True)
-        elif kind == "tool_completed":
-            # The receipt is committed before the journal marks the intent done.
-            self.save(self._agent.to_snapshot(), history=False, incremental=True)
-            self._journal({**event, "session_id": self._agent.session_id})
+        if kind in ("tool_started", "tool_completed"):
+            snapshot = self._agent.to_snapshot()
+            entry = {**event, "session_id": snapshot["session_id"]}
+            with self._write_access(snapshot):
+                if kind == "tool_started":
+                    self._journal(entry)
+                self._save_snapshot(snapshot, history=False, incremental=True)
+                if kind == "tool_completed":
+                    # The receipt is committed before the journal marks the intent done.
+                    self._journal(entry)
         elif kind in ("turn_started", "turn_finished", "run_finished", "plan_updated", "steering_applied"):
             self.save(self._agent.to_snapshot(), history=kind == "run_finished")
 
@@ -172,13 +182,20 @@ class SessionStore:
         return self.path.with_suffix('.changes.jsonl')
 
     @staticmethod
-    def _source_signature(path):
+    def _source_signature(path, *, file_id=False):
         stat = path.stat()
         changes = path.with_suffix('.changes.jsonl')
         delta_stat = changes.stat() if changes.exists() else None
-        return [stat.st_mtime_ns, stat.st_size,
-                delta_stat.st_mtime_ns if delta_stat else 0,
-                delta_stat.st_size if delta_stat else 0]
+        signature = [stat.st_mtime_ns, stat.st_size,
+                     delta_stat.st_mtime_ns if delta_stat else 0,
+                     delta_stat.st_size if delta_stat else 0]
+        if file_id:
+            # Atomic replacement can retain both the byte count and timestamp.
+            signature.append(stat.st_ino)
+        return signature
+
+    def _revision(self):
+        return str(self.path), self._source_signature(self.path, file_id=True)
 
     @staticmethod
     def _read_snapshot(path):
@@ -295,13 +312,27 @@ class SessionStore:
             "mtime": mtime,
             "timestamp": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S") if mtime else "",
         }
+
     def load(self, *, settle_intents: bool = True) -> dict:
-        snapshot, _ = self._read_snapshot(self.path)
+        source = self._revision()
+        snapshot, checkpoint = self._read_snapshot(self.path)
+        if 'desktop' not in snapshot:
+            # Keep the exact on-disk base, before resolving paths and recovering intents.
+            self._saved_snapshot = deepcopy(snapshot)
+            self._saved_source = source
+            self._checkpoint_id = checkpoint
         outputs = snapshot.get("outputs")
         if outputs and outputs.get("root"):
             outputs["root"] = str((self.path.parent / outputs["root"]).resolve())
         self._recover_intents(snapshot, settle_intents=settle_intents)
         return snapshot
+
+    def adopt(self, selected: 'SessionStore'):
+        """Move the bound observer to the exact revision selected by /resume."""
+        self.path = selected.path
+        self._saved_snapshot = selected._saved_snapshot
+        self._saved_source = selected._saved_source
+        self._checkpoint_id = selected._checkpoint_id
 
     def fork_archive(self, snapshot: dict) -> tuple['SessionStore', dict]:
         """Prepare a separate live session for a selected history checkpoint."""
@@ -318,7 +349,44 @@ class SessionStore:
         branch.pop('_history_saved_at', None)
         return SessionStore(str(path), cwd=self.cwd), branch
 
+    @contextmanager
+    def _write_access(self, snapshot):
+        """Serialize the revision check, rollover and commit, including tool intents."""
+        if 'desktop' in snapshot:
+            # Desktop owns its per-session paths and journal.
+            yield
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # The live JSON itself is replaced atomically. Lock a stable sibling
+        # instead. Closing the descriptor also releases the lock after a crash.
+        with self.path.with_suffix('.lock').open('a+b') as lock:
+            if os.name == 'nt':
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            source = self._revision() if self.path.exists() else None
+            if self._saved_source and self._saved_source[0] == str(self.path) and self._saved_source != source:
+                raise StaleSessionError("会话已被其他实例更新，请用 /resume 重新载入后继续。")
+            if source:
+                if source != self._saved_source or self._saved_snapshot is None:
+                    self._saved_snapshot, self._checkpoint_id = self._read_snapshot(self.path)
+                    self._saved_source = source
+                if self._saved_snapshot.get('session_id') != snapshot.get('session_id'):
+                    # A killed run has no run_finished archive. Freeze its last
+                    # committed state and unresolved intents before reusing this path.
+                    previous = deepcopy(self._saved_snapshot)
+                    self._recover_intents(previous, settle_intents=False)
+                    self._save_history_snapshot(previous)
+            yield
+
     def save(self, snapshot: dict, *, history: bool = True, incremental: bool = False):
+        with self._write_access(snapshot):
+            self._save_snapshot(snapshot, history=history, incremental=incremental)
+
+    def _save_snapshot(self, snapshot: dict, *, history: bool, incremental: bool):
         snapshot = dict(snapshot)
         if "outputs" in snapshot:
             outputs = OutputStore(root=self.output_dir)
@@ -327,17 +395,16 @@ class SessionStore:
             snapshot["outputs"]["root"] = Path(os.path.relpath(self.output_dir, self.path.parent)).as_posix()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if incremental and not history and self.path.exists():
-            source = (str(self.path), self._source_signature(self.path))
-            if source != self._saved_source:
+            if 'desktop' in snapshot and self._revision() != self._saved_source:
                 self._saved_snapshot, self._checkpoint_id = self._read_snapshot(self.path)
-            if self._checkpoint_id:
+            if self._checkpoint_id and self._saved_snapshot.get('session_id') == snapshot.get('session_id'):
                 changes = list(snapshot_changes(self._saved_snapshot, snapshot))
                 if changes:
                     self._append_changes(changes)
                     self._write_index(self.path, snapshot,
                                       f'journal:{self._checkpoint_id}:{self.changes_path.stat().st_size}')
                 self._saved_snapshot = deepcopy(snapshot)
-                self._saved_source = (str(self.path), self._source_signature(self.path))
+                self._saved_source = self._revision()
                 return
         # A full checkpoint also replaces the base for future appended changes.
         checkpoint_id = uuid.uuid4().hex
@@ -345,7 +412,7 @@ class SessionStore:
         self.changes_path.write_bytes(b'')
         self._checkpoint_id = checkpoint_id
         self._saved_snapshot = deepcopy(snapshot)
-        self._saved_source = (str(self.path), self._source_signature(self.path))
+        self._saved_source = self._revision()
         digest = self._snapshot_digest(snapshot)
         self._write_index(self.path, snapshot, digest)
         if history:

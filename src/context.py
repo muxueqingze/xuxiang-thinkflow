@@ -56,6 +56,8 @@ class CommandRecord:
     read_note: str = ""
     result_content: str | None = None  # Process confirmation text, separate from stdout; None for content-only results.
     match: str | None = None
+    native_fingerprint: str = ""  # Native JSON can have fields outside the text Command.
+    glob: str | None = None
 
     @staticmethod
     def _clip_text(text: str, max_chars: int = 4000) -> str:
@@ -72,7 +74,7 @@ class CommandRecord:
         )
 
     def to_injection_string(self, max_content_chars: int = 4000, *, include_payload: bool = True,
-                            read_spans: list | None = None) -> str:
+                            read_spans: list | None = None, write_spans: list | None = None) -> str:
         """Build text injected into the model context."""
         lines = []
 
@@ -87,6 +89,8 @@ class CommandRecord:
         if self.dest:
             attrs.append(f'dest="{self.dest}"')
         if self.tool == 'read':
+            if self.glob is not None:
+                attrs.append(f'glob="{escape(self.glob)}"')
             for name in ('offset', 'limit'):
                 value = getattr(self, name)
                 if value is not None:
@@ -150,6 +154,13 @@ class CommandRecord:
             if self.stderr:
                 lines.append(self._clip_text(self.stderr, max_content_chars))
 
+        if (write_spans is not None and include_payload and self.status == 'success'
+                and self.tool in ('write', 'append', 'edit') and not self.payload_clipped):
+            # Only the closing angle, body and end tag can be replaced by " />".
+            # Keep their exact locations, never a second copy of the payload.
+            write_spans.append({'start': len(lines[0]) - 1, 'end': len('\n'.join(lines)),
+                                'tool': self.tool, 'id': self.id, 'path': self.path})
+
         if self.read_note:
             lines.append(self.read_note)
         if self.output_summary and self.status == "success" and not (self.stdout or self.stderr):
@@ -186,6 +197,7 @@ class ContextManager:
         self.output_index: dict[str, str] = {}
         self.has_archived_output = False
         self.records: list[CommandRecord] = []
+        self._originals: dict[str, CommandRecord] = {}
         self.skipped_ids: set[str] = set()
         self._auto_replays: set[str] = set()
         self.next_stamp: int = start_stamp
@@ -200,7 +212,8 @@ class ContextManager:
         """当前起始戳记（告诉模型从这开始递增）。"""
         return self.next_stamp
 
-    def record(self, command: Command, result: ExecutionResult, flow: str = "delayed", risk: str = "low"):
+    def record(self, command: Command, result: ExecutionResult, flow: str = "delayed", risk: str = "low",
+               *, native_fingerprint: str = ""):
         """记录一条已执行的命令。"""
         for name in ("stdout", "stderr", "content", "error"):
             setattr(result, name, self.redact_output(getattr(result, name)))
@@ -227,7 +240,7 @@ class ContextManager:
             id=command.id,
             tool=command.tool,
             evidence_ref=evidence_ref,
-            path=command.path,
+            path=result.path if command.tool == "check" and result.path else command.path,
             dest=command.dest,
             cmd=command.cmd,
             content=command.content,
@@ -238,6 +251,8 @@ class ContextManager:
             flow=flow,
             risk=risk,
             content_hash=_command_hash(command),
+            native_fingerprint=native_fingerprint,
+            glob=command.glob,
             output_summary=_result_summary(command, result),
             created_at=time.time(),
             completed_at=time.time(),
@@ -262,6 +277,8 @@ class ContextManager:
         self.records.append(rec)
         if rec.status == 'skipped':
             self.skipped_ids.add(rec.id)
+        else:
+            self._originals.setdefault(rec.id, rec)
         self.next_receipt_ref += 1
 
         # 更新戳记
@@ -285,13 +302,21 @@ class ContextManager:
             raise ValueError(f"Unknown output reference: {ref}")
         return self.outputs.recall(self.output_index[ref], offset, limit, display_ref=ref, query=query)
 
+    def original_receipt(self, command_id: str) -> CommandRecord | None:
+        return self._originals.get(command_id)
+
     def evidence_ref_for(self, command_id: str) -> Optional[str]:
-        """Reuse the original receipt reference, excluding unexecuted skips."""
-        original = next((record for record in self.records
-                         if record.id == command_id and record.status != "skipped"), None)
-        if original is None:
-            return None
-        return original.evidence_ref or None
+        original = self.original_receipt(command_id)
+        return original.evidence_ref if original else None
+
+    def _index_receipts(self):
+        self._originals.clear()
+        self.skipped_ids.clear()
+        for record in self.records:
+            if record.status == "skipped":
+                self.skipped_ids.add(record.id)
+            else:
+                self._originals.setdefault(record.id, record)
 
     @property
     def last_failure(self) -> Optional[CommandRecord]:
@@ -329,7 +354,8 @@ class ContextManager:
                 rec.injected = 1
                 return
 
-    def build_injection(self, *, retained_text: str = "", read_spans: list | None = None) -> Optional[str]:
+    def build_injection(self, *, retained_text: str = "", read_spans: list | None = None,
+                        write_spans: list | None = None) -> Optional[str]:
         """
         构建注入文本。把所有 injected=0 的命令构建为注入块。
         注入后标记为 injected=1。
@@ -343,16 +369,18 @@ class ContextManager:
         position = len(lines[0]) + 1
 
         for rec in pending:
-            # Compare the complete payload before compact_history clips receipts.
-            # Text-only and restored histories receive missing payloads once.
+            # Direct callers can supply their final text. The agent retains full
+            # bodies and projects duplicates only after choosing the history.
             payloads = ([rec.old_text, rec.new_text] if rec.tool == "edit"
                         else [rec.content] if rec.tool in ("write", "append") else [])
             duplicate = (rec.status == "success" and bool(payloads)
                          and any(payloads) and all(not p or p in retained_text for p in payloads))
-            spans = []
-            fragment = rec.to_injection_string(max_content_chars=0, include_payload=not duplicate, read_spans=spans)
-            if read_spans is not None:
-                read_spans.extend({**span, 'start': span['start'] + position, 'end': span['end'] + position}
+            reads, writes = [], []
+            fragment = rec.to_injection_string(max_content_chars=0, include_payload=not duplicate,
+                                               read_spans=reads, write_spans=writes)
+            for target, spans in ((read_spans, reads), (write_spans, writes)):
+                if target is not None:
+                    target.extend({**span, 'start': span['start'] + position, 'end': span['end'] + position}
                                   for span in spans)
             lines.append(fragment)
             lines.append("")  # 空行分隔
@@ -421,6 +449,7 @@ class ContextManager:
     def reset(self):
         """重置（新会话）。"""
         self.records.clear()
+        self._originals.clear()
         self.skipped_ids.clear()
         self._auto_replays.clear()
         self.output_index.clear()
@@ -442,9 +471,9 @@ class ContextManager:
         retained = [record for i, record in enumerate(self.records)
                     if i >= cutoff or not record.injected or record.id in protected_ids]
         self.archived_records += len(self.records) - len(retained)
-        if self.skipped_ids and len(self.records) != len(retained):
-            self.skipped_ids = {r.id for r in retained if r.status == 'skipped'}
-        self.records = retained
+        if len(self.records) != len(retained):
+            self.records = retained
+            self._index_receipts()
         for record in reversed(self.records):
             for name in ("stdout", "stderr", "result_content", "content", "old_text", "new_text"):
                 value = getattr(record, name) or ""
@@ -495,7 +524,7 @@ class ContextManager:
         counter = data.get("next_receipt_ref", 1)
         if type(counter) is not int or counter < 1:
             raise ValueError("Invalid receipt reference counter in context snapshot")
-        ctx.skipped_ids = {r.id for r in ctx.records if r.status == 'skipped'}
+        ctx._index_receipts()
         used_refs = set()
         for record in ctx.records:
             if record.evidence_ref == "":
@@ -536,8 +565,11 @@ def _command_hash(command: Command) -> str:
                       str(command.limit if command.limit is not None else 8000)])
         if command.query is not None:
             parts.append(command.query)
-    elif command.tool == 'read' and (command.offset is not None or command.limit is not None):
-        parts.extend([str(command.offset), str(command.limit)])
+    elif command.tool == 'read':
+        if command.glob is not None:
+            parts.append("glob=" + command.glob)
+        if command.offset is not None or command.limit is not None:
+            parts.extend([str(command.offset), str(command.limit)])
     elif command.tool == 'edit' and command.match == 'file':
         parts.append('match=file')
     elif command.tool == 'python' and command.ref is not None:

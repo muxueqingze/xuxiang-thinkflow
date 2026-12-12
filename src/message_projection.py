@@ -6,6 +6,14 @@ import json
 
 ANTHROPIC_THINKING_SOURCE = '_thinkflow_anthropic_thinking_source'
 ANTHROPIC_THINKING_BLOCKS = ('thinking', 'redacted_thinking')
+_LOCAL_KEYS = ('_thinkflow_reads', '_thinkflow_writes', ANTHROPIC_THINKING_SOURCE)
+
+
+def strip_feedback_spans(item: dict) -> dict:
+    """Internal locations never belong in provider input or summary excerpts."""
+    if any(key in item for key in _LOCAL_KEYS):
+        return {key: value for key, value in item.items() if key not in _LOCAL_KEYS}
+    return item
 
 
 def project_messages(messages: list[dict], target_format: str, *, anthropic_source: str | None = None,
@@ -25,13 +33,10 @@ def project_messages(messages: list[dict], target_format: str, *, anthropic_sour
                     header = text.partition('\n')[0]
                     if header.startswith('[THINKFLOW RECEIPT ') and 'tool="read" status="success"' in header:
                         delivered_reads.add(native_id)
-        message = ({key: value for key, value in original.items()
-                    if key not in ('_thinkflow_reads', ANTHROPIC_THINKING_SOURCE)}
-                   if '_thinkflow_reads' in original or ANTHROPIC_THINKING_SOURCE in original else original)
+        message = strip_feedback_spans(original)
         content = message.get('content')
-        if isinstance(content, list) and any('_thinkflow_reads' in block for block in content):
-            content = [{key: value for key, value in block.items() if key != '_thinkflow_reads'}
-                       for block in content]
+        if isinstance(content, list):
+            content = [strip_feedback_spans(block) for block in content]
             message = {**message, 'content': content}
         if target_format == 'anthropic':
             if (message.get('role') == 'assistant' and isinstance(content, list)

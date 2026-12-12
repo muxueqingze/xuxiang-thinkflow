@@ -180,11 +180,12 @@ class ToolRegistry:
 BUILTIN_TOOL_SPECS = [
     ToolSpec(
         name="read",
-        description="读取文件；offset为从1开始的行号，limit为行数，省略两者读取全文。",
+        description="读取文件。offset 从第 1 行起，limit 为行数。给出 glob 时，path 为搜索根目录，只读唯一匹配文件。",
         parameters={
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
+                "glob": {"type": "string", "minLength": 1, "description": "可选，查找并读取唯一匹配的文件"},
                 "offset": {"type": "integer", "minimum": 1, "description": "起始行号，从1开始"},
                 "limit": {"type": "integer", "minimum": 1, "description": "读取行数"},
             },

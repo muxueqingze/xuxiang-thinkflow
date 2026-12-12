@@ -262,7 +262,16 @@ function renderLedger() {
   $('ledger-count').textContent = number(ledger.length);
   const latest = ledger.at(-1);
   const active = running(), current = [...activeTools.values()].at(-1);
-  const activity = current ? `${current.tool} · ${current.path || current.input_summary || '执行中'}` : active ? (statusNotice || (activityPhase === 'thinking' ? '正在思考' : activityPhase === 'waiting_feedback' ? '等待工具结果' : '正在生成')) : `${ledger.length} 项操作已结束`;
+  const statuses = { success: '成功', failed: '失败', conflict: '冲突', unknown: '待核对', pending: '排队', running: '执行中', approval: '等待授权', cancelled: '已停止', denied: '已拒绝', error: '错误', skipped: '已跳过' };
+  function summary() {
+    const counts = new Map();
+    for (const item of ledger) {
+      const label = statuses[item.status] || '待核对';
+      counts.set(label, (counts.get(label) || 0) + 1);
+    }
+    return [...counts].map(([label, count]) => `${label} ${count}`).join(' · ');
+  }
+  const activity = current ? `${current.tool} · ${current.path || current.input_summary || '执行中'}` : active ? (statusNotice || (activityPhase === 'thinking' ? '正在思考' : activityPhase === 'waiting_feedback' ? '等待工具结果' : '正在生成')) : summary();
   const activityText = element('span','activity-text',activity);
   $('execution-summary').replaceChildren(element('span',`activity-dot${active ? ' active' : ''}`), activityText,element('span','activity-detail',ledger.length ? `${ledger.length} 项操作 ›` : '查看活动 ›'));
   $('execution-summary').title = latest?.output_summary || latest?.path || '打开执行账本';
@@ -270,14 +279,13 @@ function renderLedger() {
   if (!ledger.length) {
     const empty = element('div', 'ledger-empty'); empty.append(element('span', 'empty-ledger-mark', '≡'), element('h3', '', '尚无工具执行'), element('p', '', '文件读写、命令和联网操作将在这里逐条记录。')); list.append(empty); return;
   }
-  const statuses = { success: '成功', failed: '失败', pending: '排队', running: '执行中', approval: '等待授权', cancelled: '已停止', denied: '已拒绝', error: '错误', skipped: '已跳过' };
   const flows = { delayed: '持续执行', blocking: '等待结果', confirm: '需授权' };
   const risks = { low: '低风险', medium: '中风险', high: '高风险' };
   ledger.forEach((item, index) => {
     const entry = element('details', 'ledger-entry'); entry.dataset.entry = `${item.id}-${index}`; entry.dataset.receiptId = String(item.id || ''); entry.open = openEntries.has(entry.dataset.entry);
     const summary = element('summary'); const top = element('div', 'ledger-top');
     const visibleStatus = state.pending_approval?.tool === item.tool && item.status === 'running' ? 'approval' : item.status;
-    const statusClass = ['failed', 'error', 'denied'].includes(visibleStatus) ? 'failed' : ['pending', 'running', 'approval'].includes(visibleStatus) ? 'pending' : '';
+    const statusClass = ['failed', 'error', 'denied', 'conflict', 'unknown'].includes(visibleStatus) ? 'failed' : ['pending', 'running', 'approval'].includes(visibleStatus) ? 'pending' : '';
     top.append(element('span', 'ledger-tool', item.tool || '工具'), element('span', `ledger-status ${statusClass}`, statuses[visibleStatus] || visibleStatus || '待确认'), element('span', 'ledger-id', `#${item.id || index + 1}`));
     summary.append(top, element('div', 'ledger-path', item.path || item.output_summary || '展开查看执行详情'));
     if (item.dest) summary.append(element('div', 'ledger-path', `→ ${item.dest}`));

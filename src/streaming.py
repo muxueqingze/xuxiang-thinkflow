@@ -5,12 +5,13 @@ ThinkFlow Streaming — SSE 流处理
 """
 
 import json
-import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator
 
 import httpx
+
+from .usage_tracker import TurnUsage
 
 
 class EventType(Enum):
@@ -40,206 +41,164 @@ class StreamEvent:
     literal: bool = False         # Provider markup retained for display/history only.
 
 
-class SSEStreamProcessor:
-    """
-    处理 SSE 流，解析 Anthropic API 格式的事件。
+def _anthropic_event(data: dict) -> StreamEvent | None:
+    kind = data.get("type")
+    if kind == "content_block_delta":
+        delta = data.get("delta", {})
+        if delta.get("type") == "thinking_delta":
+            return StreamEvent(EventType.THINKING_DELTA, thinking_text=delta.get("thinking", ""))
+        if delta.get("type") == "text_delta":
+            return StreamEvent(EventType.TEXT_DELTA, text=delta.get("text", ""))
+        if delta.get("type") == "input_json_delta":
+            return StreamEvent(EventType.TOOL_USE_DELTA, tool_index=data.get("index", 0),
+                               tool_input=delta.get("partial_json", ""))
+    elif kind == "content_block_start":
+        block = data.get("content_block", {})
+        if block.get("type") == "text" and block.get("text"):
+            return StreamEvent(EventType.TEXT_DELTA, text=block["text"])
+        if block.get("type") == "tool_use":
+            return StreamEvent(EventType.TOOL_USE_START, tool_name=block.get("name", ""),
+                               tool_id=block.get("id", ""), tool_index=data.get("index", 0))
+    elif kind == "message_stop":
+        return StreamEvent(EventType.MESSAGE_STOP, finish_reason=data.get("stop_reason") or "stop")
+    elif kind == "message_delta":
+        reason = (data.get("delta") or {}).get("stop_reason") or data.get("stop_reason")
+        if reason:
+            return StreamEvent(EventType.MESSAGE_STOP, finish_reason=reason)
+    elif kind == "error" or data.get("error") is not None:
+        error = data.get("error")
+        message = error.get("message") if isinstance(error, dict) else str(error or "")
+        return StreamEvent(EventType.ERROR, error=message or str(data))
+    return None
 
-    Anthropic SSE 事件格式：
-        event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"..."}}
 
-        event: content_block_delta
-        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"..."}}
+def _collect_block(data, content_blocks, open_blocks, block_inputs):
+    """Only closed Anthropic blocks may be reused in a future request."""
+    kind = data.get("type")
+    if kind == "content_block_start":
+        block = data["content_block"]
+        if block["type"] in ("thinking", "redacted_thinking", "text", "tool_use"):
+            open_blocks[data["index"]] = block.copy()
+    elif kind == "content_block_delta" and data["index"] in open_blocks:
+        index = data["index"]
+        block = open_blocks[index]
+        delta = data["delta"]
+        field = {"thinking_delta": "thinking", "signature_delta": "signature",
+                 "text_delta": "text"}.get(delta["type"])
+        if field:
+            block[field] = block.get(field, "") + delta[field]
+        elif delta["type"] == "input_json_delta":
+            block_inputs[index] = block_inputs.get(index, "") + delta["partial_json"]
+    elif kind == "content_block_stop" and data["index"] in open_blocks:
+        index = data["index"]
+        block = open_blocks.pop(index)
+        if index in block_inputs:
+            try:
+                block["input"] = json.loads(block_inputs.pop(index))
+            except json.JSONDecodeError:
+                # The raw deltas reach the native argument validator for a failed receipt.
+                block["input"] = {}
+        content_blocks.append(block)
 
-        event: content_block_start
-        data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"...","name":"read"}}
 
-        event: message_stop
-        data: {"type":"message_stop"}
-    """
-
-    async def process_stream(
-        self, response: httpx.Response
-    ) -> AsyncIterator[StreamEvent]:
-        """处理 httpx 流式响应，产出 StreamEvent。"""
-        event_type = ""
-
-        async for line in response.aiter_lines():
+async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | None = None,
+                      turn_usage: TurnUsage | None = None) -> AsyncIterator[StreamEvent]:
+    """Decode a single provider response, retaining its closed blocks and reported usage."""
+    pending_finish = ""
+    open_blocks = {}
+    block_inputs = {}
+    lines = response.aiter_lines()
+    try:
+        async for line in lines:
             line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload:
+                continue
+            if payload == "[DONE]":
+                pending_finish = pending_finish or "stop"
+                break
+            try:
+                data = json.loads(payload)
+            except json.JSONDecodeError:
+                yield StreamEvent(EventType.ERROR, error=f"SSE JSON decode error: {payload[:200]}")
+                return
 
-            if not line:
-                # 空行 = 事件分隔
-                event_type = ""
+            if content_blocks is not None:
+                _collect_block(data, content_blocks, open_blocks, block_inputs)
+            kind = data.get("type")
+            event = _anthropic_event(data)
+            if kind in ("message_start", "message_delta") and turn_usage is not None:
+                usage = data.get("message", {}).get("usage") if kind == "message_start" else data.get("usage")
+                if isinstance(usage, dict) and usage:
+                    turn_usage.observe_usage(usage, anthropic=True,
+                                             final=event is not None and event.type == EventType.MESSAGE_STOP)
+            if event is not None:
+                yield event
+                if event.type in (EventType.MESSAGE_STOP, EventType.ERROR):
+                    return
+
+            choices = data.get("choices", [])
+            usage = data.get("usage")
+            if kind not in ("message_start", "message_delta") and isinstance(usage, dict) and usage:
+                if turn_usage is not None:
+                    turn_usage.observe_usage(usage, final=bool(
+                        pending_finish or not choices or choices[0].get("finish_reason")))
+                if pending_finish:
+                    break
+            if not choices:
                 continue
 
-            if line.startswith("event:"):
-                event_type = line[6:].strip()
-                continue
+            delta = choices[0].get("delta", {})
+            reasoning = delta.get("reasoning_content")
+            if reasoning is not None and reasoning != "":
+                yield StreamEvent(EventType.THINKING_DELTA, thinking_text=reasoning)
+            text = delta.get("content")
+            if text is not None and text != "":
+                yield StreamEvent(EventType.TEXT_DELTA, text=text)
+            for call in delta.get("tool_calls") or ():
+                function = call.get("function", {})
+                identifier = call.get("id", "")
+                index = call.get("index", 0)
+                if function.get("name") or identifier:
+                    yield StreamEvent(EventType.TOOL_USE_START, tool_name=function.get("name", ""),
+                                      tool_id=identifier, tool_index=index)
+                if function.get("arguments"):
+                    yield StreamEvent(EventType.TOOL_USE_DELTA, tool_id=identifier, tool_index=index,
+                                      tool_input=function["arguments"])
 
-            if line.startswith("data:"):
-                data_str = line[5:].strip()
-                if not data_str:
-                    continue
+            # OpenAI-compatible providers may send a usage-only frame after the finish reason.
+            if choices[0].get("finish_reason"):
+                pending_finish = choices[0]["finish_reason"]
+    except httpx.TransportError:
+        if not pending_finish:
+            raise
+    finally:
+        await lines.aclose()
+        if isinstance(response, httpx.Response):
+            await response.aclose()
 
-                try:
-                    data = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
+    if pending_finish:
+        yield StreamEvent(EventType.MESSAGE_STOP, finish_reason=pending_finish)
+    else:
+        yield StreamEvent(EventType.ERROR,
+                          error="Stream ended without a finish reason or completion marker; response is incomplete.")
 
-                event = self._parse_event(event_type, data)
-                if event:
-                    yield event
 
-                    if event.type == EventType.MESSAGE_STOP:
-                        return
+class SSEStreamProcessor:
+    """Anthropic SSE entry point, including the original single-event API."""
 
-    def _parse_event(self, event_type: str, data: dict) -> Optional[StreamEvent]:
-        """解析单个 SSE 事件为 StreamEvent。"""
-        data_type = data.get("type", "")
+    process_stream = staticmethod(process_sse)
 
-        # thinking delta
-        if data_type == "content_block_delta":
-            delta = data.get("delta", {})
-            delta_type = delta.get("type", "")
-
-            if delta_type == "thinking_delta":
-                return StreamEvent(
-                    type=EventType.THINKING_DELTA,
-                    thinking_text=delta.get("thinking", ""),
-                    raw=json.dumps(data),
-                )
-
-            if delta_type == "text_delta":
-                return StreamEvent(
-                    type=EventType.TEXT_DELTA,
-                    text=delta.get("text", ""),
-                    raw=json.dumps(data),
-                )
-
-            if delta_type == "input_json_delta":
-                return StreamEvent(
-                    type=EventType.TOOL_USE_DELTA,
-                    tool_input=delta.get("partial_json", ""),
-                    raw=json.dumps(data),
-                )
-
-        # content block start
-        if data_type == "content_block_start":
-            block = data.get("content_block", {})
-            block_type = block.get("type", "")
-
-            if block_type == "tool_use":
-                return StreamEvent(
-                    type=EventType.TOOL_USE_START,
-                    tool_name=block.get("name", ""),
-                    tool_id=block.get("id", ""),
-                    tool_index=data.get("index", 0),
-                    raw=json.dumps(data),
-                )
-
-        # message stop
-        if data_type == "message_stop":
-            return StreamEvent(
-                type=EventType.MESSAGE_STOP,
-                finish_reason=data.get("stop_reason", "") or "stop",
-                raw=json.dumps(data),
-            )
-
-        if data_type == "message_delta":
-            delta = data.get("delta", {}) or {}
-            stop_reason = delta.get("stop_reason") or data.get("stop_reason")
-            if stop_reason:
-                return StreamEvent(
-                    type=EventType.MESSAGE_STOP,
-                    finish_reason=stop_reason,
-                    raw=json.dumps(data),
-                )
-
-        # error
-        if data_type == "error":
-            return StreamEvent(
-                type=EventType.ERROR,
-                error=data.get("error", {}).get("message", str(data)),
-                raw=json.dumps(data),
-            )
-
-        return None
+    def _parse_event(self, event_type: str, data: dict) -> StreamEvent | None:
+        event = _anthropic_event(data)
+        if event is not None:
+            event.raw = json.dumps(data)
+        return event
 
 
 class OpenAISSEProcessor:
-    """
-    处理 OpenAI 兼容 API 的 SSE 流。
+    """OpenAI-compatible SSE entry point."""
 
-    OpenAI 格式：
-        data: {"choices":[{"delta":{"reasoning_content":"..."}}]}  # thinking
-        data: {"choices":[{"delta":{"content":"..."}}]}            # text
-        data: {"choices":[{"delta":{"tool_calls":[...]}}]}         # tool_use
-        data: [DONE]
-    """
-
-    async def process_stream(
-        self, response: httpx.Response
-    ) -> AsyncIterator[StreamEvent]:
-        async for line in response.aiter_lines():
-            line = line.strip()
-
-            if not line:
-                continue
-
-            if line.startswith("data:"):
-                data_str = line[5:].strip()
-
-                if data_str == "[DONE]":
-                    yield StreamEvent(type=EventType.MESSAGE_STOP, finish_reason="stop")
-                    return
-
-                try:
-                    data = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-
-                choices = data.get("choices", [])
-                if not choices:
-                    continue
-
-                delta = choices[0].get("delta", {})
-
-                # thinking / reasoning
-                reasoning = delta.get("reasoning_content", None)
-                if reasoning is not None and reasoning != "":
-                    yield StreamEvent(
-                        type=EventType.THINKING_DELTA,
-                        thinking_text=reasoning,
-                    )
-
-                # text
-                content_val = delta.get("content", None)
-                if content_val is not None and content_val != "":
-                    yield StreamEvent(
-                        type=EventType.TEXT_DELTA,
-                        text=content_val,
-                    )
-
-                # tool calls
-                if "tool_calls" in delta:
-                    for tc in delta["tool_calls"]:
-                        function = tc.get("function", {})
-                        if function.get("name") or tc.get("id"):
-                            yield StreamEvent(
-                                type=EventType.TOOL_USE_START,
-                                tool_name=function.get("name", ""),
-                                tool_id=tc.get("id", ""),
-                                tool_index=tc.get("index", 0),
-                            )
-                        if function.get("arguments"):
-                            yield StreamEvent(
-                                type=EventType.TOOL_USE_DELTA,
-                                tool_index=tc.get("index", 0),
-                                tool_input=function.get("arguments", ""),
-                            )
-
-                # finish reason
-                finish = choices[0].get("finish_reason")
-                if finish and finish != "tool_calls":
-                    yield StreamEvent(type=EventType.MESSAGE_STOP, finish_reason=finish)
-                    return
+    process_stream = staticmethod(process_sse)

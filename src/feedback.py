@@ -3,50 +3,67 @@ from __future__ import annotations
 import json
 
 
-def project_read_results(messages: list[dict], complete_reads: dict[str, int]) -> list[dict]:
+def project_read_results(messages: list[dict], complete_reads: dict[str, int], *,
+                         include_reasoning: bool = False, counts: dict | None = None) -> list[dict]:
     """Reference exact duplicates in the request; keep persisted observations full.
 
     Sources come only from this retained message list. Rebuilding after compaction
     materializes a full result whenever its earlier source is no longer present.
     """
     sources: dict[str, str] = {}
-    retained_text: list[str] = []
+    previous_assistant = None
+    command_text: list[str] = []
 
-    def project_text(content, spans, identifier=None):
+    def project_text(content, item, identifier=None):
         header, separator, _ = content.partition('\n')
-        reads = list(spans)
+        spans = list(item.get('_thinkflow_reads', ()))
+        if item.get('_thinkflow_writes'):
+            spans.extend(item['_thinkflow_writes'])
+            spans.sort(key=lambda s: s['start'])
         if (identifier in complete_reads and separator
                 and header.startswith('[THINKFLOW RECEIPT ') and 'status="success"' in header):
             start = len(header) + 1
-            reads.insert(0, {'id': identifier, 'start': start,
+            spans.insert(0, {'id': identifier, 'start': start,
                              'end': start + complete_reads[identifier]})
         chunks = []
         cursor = 0
-        for span in reads:
+        for span in spans:
             start, end = span['start'], span['end']
             chunks.append(content[cursor:start])
             payload = content[start:end]
+            cursor = end
+            if 'tool' in span:
+                # Only omit an exact, identifiable command that is still present.
+                # Different tag spelling or a vanished source keeps the full body.
+                tool = span['tool']
+                body = payload.removeprefix('>\n').removesuffix(f'\n</{tool}>')
+                command = f'<tf-{tool} id="{span["id"]}" path="{span["path"]}">{body}</tf-{tool}>'
+                omit = any(command in text for text in command_text)
+                if omit and counts is not None:
+                    counts["write_results"] += 1
+                chunks.append(' />' if omit else payload)
+                continue
             source = sources.get(payload)
-            if not source and payload and (any(payload in text for text in retained_text)
-                                           or payload in ''.join(chunks)):
-                source = 'earlier retained message text'
+            if not source and payload == previous_assistant:
+                source = 'the preceding assistant message in full'
             reference = (f'[Read succeeded. Exact same complete content as {source}; '
                          'use that retained content.]')
             if (span['id'] in complete_reads and len(payload) == complete_reads[span['id']]
                     and source and len(reference) < len(payload)):
                 chunks.append(reference)
+                if counts is not None:
+                    counts["read_results"] += 1
             else:
                 chunks.append(payload)
                 if span['id'] in complete_reads:
                     sources.setdefault(payload, f'read result {span["id"]}')
-            cursor = end
         chunks.append(content[cursor:])
-        text = ''.join(chunks)
-        retained_text.append(text)
-        return text
+        return ''.join(chunks)
 
     projected = []
     for message in messages:
+        if include_reasoning and message.get('reasoning_content'):
+            command_text.append(message['reasoning_content'])
         for call in message.get('tool_calls', []):
             function = call.get('function', {})
             if function.get('name') == 'write':
@@ -56,7 +73,7 @@ def project_read_results(messages: list[dict], complete_reads: dict[str, int]) -
                     sources.setdefault(content, f'write call {call["id"]}, content argument')
         content = message.get('content')
         if isinstance(content, str):
-            text = project_text(content, message.get('_thinkflow_reads', ()),
+            text = project_text(content, message,
                                 message.get('tool_call_id') if message.get('role') == 'tool' else None)
             if text != content:
                 message = {**message, 'content': text}
@@ -68,30 +85,33 @@ def project_read_results(messages: list[dict], complete_reads: dict[str, int]) -
                     if isinstance(payload, str):
                         sources.setdefault(payload, f'write call {block["id"]}, content argument')
                 elif block.get('type') == 'tool_result' and isinstance(block.get('content'), str):
-                    text = project_text(block['content'], block.get('_thinkflow_reads', ()),
+                    text = project_text(block['content'], block,
                                         None if block.get('is_error') else block['tool_use_id'])
                     if text != block['content']:
                         block = {**block, 'content': text}
-                elif block.get('type') == 'text':
-                    retained_text.append(block['text'])
+                elif block.get('type') == 'text' and message.get('role') == 'assistant':
+                    command_text.append(block['text'])
                 blocks.append(block)
             if any(before is not after for before, after in zip(content, blocks)):
                 message = {**message, 'content': blocks}
+        previous_assistant = (content if message.get('role') == 'assistant'
+                              and isinstance(content, str) and not message.get('tool_calls') else None)
         projected.append(message)
     return projected
 
 
-def with_observation(messages: list[dict], text: str, *, read_spans=()) -> list[dict]:
+def with_observation(messages: list[dict], text: str, *, read_spans=(), write_spans=()) -> list[dict]:
     """Return a copy; persisted provider messages remain unchanged."""
     if not text:
         return list(messages)
 
     def attach(target, prefix=''):
         updated = {**target, 'content': prefix + text}
-        if read_spans:
-            updated['_thinkflow_reads'] = [*target.get('_thinkflow_reads', ()),
-                *({**span, 'start': span['start'] + len(prefix), 'end': span['end'] + len(prefix)}
-                  for span in read_spans)]
+        for key, spans in (('_thinkflow_reads', read_spans), ('_thinkflow_writes', write_spans)):
+            if spans:
+                updated[key] = [*target.get(key, ()),
+                    *({**span, 'start': span['start'] + len(prefix), 'end': span['end'] + len(prefix)}
+                      for span in spans)]
         return updated
 
     if messages:

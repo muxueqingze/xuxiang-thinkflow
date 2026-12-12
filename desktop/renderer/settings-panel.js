@@ -22,7 +22,7 @@ function syncRuntimeFields() {
   if (!config || typeof config !== 'object' || Array.isArray(config)) return;
   for (const field of document.querySelectorAll('[data-runtime-path]')) {
     const value = field.dataset.runtimePath.split('.').reduce((value,key) => value?.[key],config);
-    field.value = field.dataset.kind === 'lines' && Array.isArray(value) ? value.join('\n') : value ?? '';
+    field.value = field.dataset.kind === 'lines' && Array.isArray(value) ? value.join('\n') : value ?? field.dataset.default ?? '';
   }
 }
 function updateThinkingSettings() {

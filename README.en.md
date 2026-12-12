@@ -10,6 +10,8 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > Predictable tool calls do not have to interrupt model reasoning.
 
+**Development build** · A file check can guard subsequent actions within one response. Reads can resolve a unique glob match. The CLI and desktop offer text-only command execution and optional rereading after a stale edit. [Examples and SDK extensions (Chinese)](docs/conditional-execution.md)
+
 Xuxiang ThinkFlow is an experimental streaming tool-call agent harness. It explores one technical claim: not every tool call should become a model-turn boundary.
 
 Version 0.10.0 admits predictable plan updates to the same stream, respects project ignore rules during search, and adds steering at complete tool-batch boundaries. Optional phase context reuses the existing plan; no summary request is added. With no steering input, enabling the queue hook leaves request bodies and HTTP counts unchanged. [Changes and validation](docs/release-0.10.0.md)

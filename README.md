@@ -8,6 +8,8 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > 可预测式工具调用不需要打断模型的推理与思考。
 
+**开发版**　已知成功后的动作时，续想可以在同一次生成中检查文件、执行操作并确认结果。只知道文件名也能直接读取唯一匹配项。桌面和 CLI 均可选择命令来源、启用局部编辑冲突后的重读。[示例、设置与 SDK 扩展](docs/conditional-execution.md)
+
 **安装 0.11.1：** [Windows 桌面安装版](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.1/ThinkFlow-0.11.1-Windows-x64-Setup.exe) · [便携 ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.1/ThinkFlow-0.11.1-Windows-x64.zip) · CLI：`npm install -g xuxiang-agent`。桌面自带运行时，npm 只安装 CLI。[版本说明](docs/release-0.11.1.md)
 
 日常开发与发布使用 `main`。[待发布改动](docs/unreleased.md) · [参与贡献](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/CONTRIBUTING.md) · [仓库管理](docs/repository-management.md) · [私密漏洞报告](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new)

@@ -3,8 +3,18 @@
 import codecs
 from dataclasses import dataclass, field
 import hashlib
+from typing import NamedTuple
 
 from .changes import MAX_GUARDED_FILE_BYTES
+
+
+class PendingRead(NamedTuple):
+    """A possible grant, conditional on this result reaching the model."""
+    path: str
+    revision: str
+    start: int
+    end: int
+    full: bool
 
 
 @dataclass

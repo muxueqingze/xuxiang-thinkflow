@@ -1,13 +1,13 @@
 # ThinkFlow — 命令格式协议
 
-> 版本：1.14
-> 日期：2026-11-18
+> 版本：1.15
+> 日期：2026-12-12
 
 ---
 
 ## 一、设计原则
 
-1. **主路径扫描 thinking 流，正文 parser 只做兼容兜底。** 职责上仍鼓励模型只在 thinking 输出命令；DeepSeek 等模型偶尔漏到正文时，框架负责执行并从显示/消息历史剥离命令块。
+1. **默认识别思考与正文中的完整命令。** `tool_protocol.execute_thinking=false` 只识别回复正文中的流式命令，保留供应商要求的推理信息。原生工具独立配置。
 2. **默认只执行 canonical `tf-` 标签。** `<tf-write>` 才是执行协议；普通 `<write>` 更像文档/XML 示例，默认不会被 agent 执行。
 3. **工具语义决定反馈要求，信息依赖决定反馈时机。** 独立read/bash/python在同次生成中集中声明，批次结束后一起反馈；后续依赖结果的操作等下一轮。显式`need_result`或`confirm`立即反馈。纯信息批次中的读取失败与其余结果一起反馈，涉及写入/执行的链条失败时停止。
 4. **流式扫描 + 结构化解析。** 开标签用逐字符 scanner 找不在引号里的 `>`，属性用 quoted-attribute parser，避免 `>`、引号转义和跨 chunk 截断导致误判；不用 LLM 做格式转换，降低延迟和成本。
@@ -95,7 +95,7 @@ ThinkFlow 不把所有工具都旁路化。工具按执行语义分流：
 
 | flow | 含义 | 默认工具 |
 |------|------|----------|
-| `delayed` | 可预测副作用，不需要中间观察结果，默认不中断推理 | `write`、`append`、`mkdir`、`touch`、`copy`、`edit` |
+| `delayed` | 已知成功后的动作，默认不中断推理 | `write`、`append`、`mkdir`、`touch`、`copy`、`edit`、`check`、`update_plan` |
 | `blocking` | 独立调用集中声明，完整批次结果返回后再判断 | `read`、`recall`、`bash`、`python`、搜索、联网、skills、custom command tools |
 | `confirm` | 必须经反馈边界处理的扩展工具类型 | 由工具注册表声明 |
 
@@ -268,11 +268,24 @@ print(len(sys.stdin.read().splitlines()))</tf-python>
 
 ---
 
+### 4.11 文件条件与唯一匹配读取
+
+```xml
+<tf-check id="1">{"path":"build.log","not_contains":"ERROR:"}</tf-check>
+<tf-write id="2" path="ok.txt">passed</tf-write>
+```
+
+`check` 需要单个 UTF-8 文件的 path 与一个条件。内建 `contains`、`not_contains` 按非空字面量比较，`equals` 精确比较全文及换行。检查不授予读取基线。条件不成立时停止后续动作并反馈。成功只在本响应中有效，后续副作用前复核源文件版本，已完成的动作不回滚。
+
+`<tf-read id="3" path="src" glob="**/rates.py" />` 从目录中读取唯一可读匹配项，保留路径和行范围。无匹配或存在多个候选时不读取正文。原生调用使用相同的 `read` 参数。
+
+局部编辑因已知全文版本过期失败时，可用 `tool_protocol.refresh_on_conflict=true` 在下一轮通过正常读取一并反馈新内容。默认关闭。[详细规则与扩展](docs/conditional-execution.md)
+
 ## 五、解析规则
 
 ### 5.1 状态机
 
-解析器逐字符扫描 thinking 流，状态转换：
+解析器逐字符扫描启用的流式通道。下图列举部分内建标签。
 
 ```
 IDLE → 检测到 '<' → 可能是命令开始
@@ -395,6 +408,7 @@ EDIT_NEW = r'<new>(?P<new>.*?)</new>'
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.15 | 2026-12-12 | 同一响应内的文件条件、read 唯一匹配、可选正文执行与冲突重读。 |
 | 1.14 | 2026-11-19 | Python 标准输入可绑定会话原文。恢复同工作区已确认的文件版本及已读范围，修改前继续按磁盘版本核对。 |
 | 1.13 | 2026-11-18 | 两通道跳过 Markdown 示例；延迟操作按回执辨认重发；用户界面以正文交付结束，静默宿主可配置。 |
 | 1.12 | 2026-11-18 | edit 支持按完整旧正文验证的整文件替换；原生调用形成同响应文本命令的执行边界。 |

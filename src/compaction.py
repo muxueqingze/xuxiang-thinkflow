@@ -13,7 +13,7 @@ from typing import Any
 
 from .context_budget import estimate_message_tokens
 from .conversation import ConversationContext
-from .message_projection import ANTHROPIC_THINKING_BLOCKS
+from .message_projection import ANTHROPIC_THINKING_BLOCKS, strip_feedback_spans
 
 
 COMPACTION_HEADER = "[THINKFLOW COMPACTED CONTEXT]"
@@ -101,7 +101,12 @@ def compact_messages(
     active_inputs = history.active_inputs
     active_positions = {position: ref for position, ref in history.request_positions.items()
                         if ref in active_inputs}
-    last_batch = _adjust_split_for_tool_messages(messages, before_messages - 1)
+    # A user correction may follow a just-finished batch before its first send.
+    # Keep the whole unsent suffix, including native calls paired with results.
+    # An explicit /compact can still discard an unacknowledged observation.
+    pending = history.pending_feedback_from
+    protected_start = before_messages - 1 if force or pending is None else pending
+    last_batch = _adjust_split_for_tool_messages(messages, protected_start)
     # The newest native call/results and all active user inputs are indivisible.
     # Reserve space for both before choosing the rolling history window.
     pinned_inputs = {i: {"role": "user", "content": active_inputs[ref]}
@@ -138,7 +143,7 @@ def compact_messages(
         # the boundary. Always keep the final batch intact.
         while split_at < last_batch and _is_tool_result(messages[split_at]):
             split_at += 1
-    split_at = _adjust_split_for_tool_messages(messages, split_at)
+    split_at = _adjust_split_for_tool_messages(messages, min(split_at, last_batch))
 
     older = messages[:split_at]
     recent = messages[split_at:]
@@ -188,6 +193,8 @@ def compact_messages(
                  for position, ref in history.request_positions.items() if position >= split_at}
     positions.update({index: ref for index, ref in enumerate(pinned.values(), start=1)})
     history.request_positions = positions
+    if pending is not None:
+        history.pending_feedback_from = len(prefix) + max(0, pending - split_at)
 
     return compacted, CompactionStats(
         changed=True,
@@ -311,6 +318,8 @@ def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int
         # A flattened provider block could replay to a different endpoint as
         # ordinary summary text, outside the wire projection's source check.
         content = [block for block in content if block.get("type") not in ANTHROPIC_THINKING_BLOCKS] or None
+    elif isinstance(content, list):
+        content = [strip_feedback_spans(block) for block in content]
     if content not in (None, ""):
         parts.append(f"content={_clip(_content_to_text(content), max_chars)}")
 

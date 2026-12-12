@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .model_registry import extract_model_ids, openai_models_path
+from .provider import request_path
 
 
 def _settings(config):
@@ -75,8 +76,7 @@ async def probe(config):
     if not model:
         raise ValueError('请先保存模型名称。')
     anthropic = config.get('provider') == 'anthropic'
-    suffix = '/messages' if anthropic else '/chat/completions'
-    path = config.get('api_path') or (suffix if urlsplit(base).path.endswith('/v1') else '/v1' + suffix)
+    path = request_path(config)
     body = {'model': model, 'max_tokens': 64, 'stream': False,
             'messages': [{'role': 'user', 'content': 'Reply with OK only.'}]}
     if not anthropic and urlsplit(base).hostname == 'api.deepseek.com':
