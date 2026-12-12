@@ -4,6 +4,33 @@ from test_stream_completion_regression import Stream, choice
 
 
 class AnswerTests(DecisionFixture):
+    async def test_independent_requirements_recheck_disk_after_correcting_reply(self):
+        a = await self.setup_agent(["DONE"], [WRITE + "extra"], ["DONE"])
+        seen = []
+        def disk():
+            seen.append(self.out.exists())
+            if not seen[-1]:
+                return "Write the missing file."
+        def reply():
+            if a.last_answer != "DONE":
+                return "Correct only the answer."
+        await a.run("Do it.", check_completion=[disk, reply])
+        self.assertEqual(seen, [False, True, True])
+        self.assertEqual(a.last_answer, "DONE")
+        self.assertEqual(len(a.context.records), 1)
+
+    async def test_failed_requirement_cannot_keep_looping_or_pass_a_regression(self):
+        a = await self.setup_agent(["First."], [WRITE + "extra"],
+                                   ['<tf-write id="3" path="ok.txt">changed</tf-write>DONE'])
+        def disk():
+            if not self.out.exists() or self.out.read_bytes()!=b"passed":
+                return "Need the correct file."
+        await a.run("Do it.", check_completion=(disk, lambda: None if a.last_answer=="DONE" else "Wrong reply."))
+        self.assertEqual(a.stopped_reason, "incomplete_response")
+        self.assertEqual(a.last_error, "Need the correct file.")
+        self.assertIsNone(a.last_answer)
+        self.assertEqual(len(self.bodies), 3)
+
     async def test_final_only_after_progress_and_length_continuation(self):
         a = await self.setup_agent(['Looking.<tf-read id="1" path="build.log"/>'],
                                    Stream(choice({"content":"One  \n"}, "length"), "[DONE]"),

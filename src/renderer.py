@@ -322,46 +322,65 @@ def _record_detail(rec) -> str:
     return getattr(rec, "path", None) or getattr(rec, "dest", None) or getattr(rec, "cmd", None) or ""
 
 
+def _render_receipt(record):
+    detail = _record_detail(record)
+    console.print(Text(f"{record.evidence_ref}  {record.request_ref}  {record.tool}#{record.id}  {record.status}  {detail}".rstrip()))
+    if record.error:
+        console.print(Text(record.error, style="fail"))
+    elif record.output_summary:
+        console.print(Text(record.output_summary))
+    if record.read_note:
+        console.print(Text(record.read_note))
+    if record.truncated:
+        if record.tool in ("read", "grep", "glob", "list_files"):
+            render_info("只保存了本次返回的片段。其余内容须继续读取或缩小查询范围。")
+        else:
+            render_info("工具结果有截断。下方字符数为本次实际保存的输出长度。")
+    for name, ref in record.output_refs.items():
+        console.print(Text(f"  {name} · {record.output_sizes[name]} 字符 · /cmds {ref}", style="tag"))
+
+
 def render_tool_details(context, argument: str):
-    if not argument:
-        if not context.records:
+    if not argument or re.fullmatch(r'request:[1-9][0-9]*', argument):
+        records = context.receipts_for_request(argument) if argument else context.records
+        if not records:
             render_info("暂无工具记录")
             return
-        for record in context.records:
+        for record in records:
             style = "ok" if record.status == "success" else "fail"
             detail = _record_detail(record)
-            console.print(Text(f"  {record.status}  {record.tool}#{record.id}  {detail}".rstrip(), style=style))
-        render_info("/cmds 编号 查看记录及输出引用")
+            console.print(Text(f"  {record.evidence_ref}  {record.status}  {record.tool}#{record.id}  {detail}".rstrip(), style=style))
+        render_info("/cmds request:N 按请求筛选，/cmds receipt:N 查看详情。搜索可用 /cmds receipt:N:stderr --find 错误信息")
         return
 
-    args = argument.split()
-    if len(args) > 3:
-        render_error("用法：/cmds 编号 [输出名 [偏移]]")
-        return
-    command_id = args[0].removeprefix("#")
-    record = next((item for item in reversed(context.records) if item.id == command_id), None)
-    if record is None:
-        render_error(f"没有工具记录 #{command_id}")
-        return
-    if len(args) == 1:
-        detail = _record_detail(record)
-        console.print(Text(f"{record.tool}#{record.id}  {record.status}  {detail}".rstrip()))
-        if record.error:
-            console.print(Text(record.error, style="fail"))
-        if record.output_summary:
-            console.print(Text(record.output_summary))
-        for name, ref in record.output_refs.items():
-            console.print(Text(f"  {name} · {ref} · /cmds {record.id} {name}", style="tag"))
-        return
-
-    name = args[1]
-    ref = record.output_refs.get(name)
-    if ref is None:
-        render_error(f"工具 #{command_id} 没有输出 {name}")
-        return
+    # Preserve internal whitespace and quotes in the literal search string.
+    parts = re.split(r"\s+--find(?:\s+|$)", argument, maxsplit=1)
+    query = parts[1] if len(parts) == 2 else None
+    args = parts[0].split()
+    usage = "用法：/cmds 编号 [输出名 [偏移]] 或 /cmds receipt:N:输出名 [偏移] [--find 字面文本]"
     try:
-        offset = int(args[2]) if len(args) == 3 else 0
-        output = context.recall(ref, offset=offset)
+        if not args or args[0] == "--find" or query == "":
+            raise ValueError(usage)
+        key, *tail = args
+        if re.fullmatch(r"receipt:[1-9][0-9]*:\S+", key):
+            # The immutable output can outlive the receipt window.
+            ref = key
+        else:
+            record = context.resolve_receipt(key)
+            if not tail:
+                if query is not None:
+                    raise ValueError(usage)
+                _render_receipt(record)
+                return
+            name = tail.pop(0)
+            ref = record.output_refs.get(name)
+            if ref is None:
+                raise ValueError(f"{record.evidence_ref} 没有输出 {name}")
+        if len(tail) > 1:
+            raise ValueError(usage)
+        if tail and not tail[0].isdecimal():
+            raise ValueError("偏移必须为非负整数，按字符计数。")
+        output = context.recall(ref, offset=int(tail[0]) if tail else 0, query=query)
     except (OSError, ValueError) as exc:
         render_error(str(exc))
     else:

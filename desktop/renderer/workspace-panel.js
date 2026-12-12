@@ -18,6 +18,7 @@ const changeReasonNames = {
 function changeReason(value) { return changeReasonNames[value] || (value?.startsWith('revision_conflict') ? '文件版本已变化，回退被拒绝。请刷新并核对当前文件。' : value || ''); }
 function normalizeChange(value) { return { ...value, revertible: value.can_revert ?? value.revertible ?? false, after_revision: value.expected_revision ?? value.after_revision ?? value.after_hash, before_revision: value.before_revision ?? value.before_hash }; }
 function resetWorkspacePanel({ workspaceChanged = true } = {}) {
+  resetReceiptView();
   changeRequest++; previewChange = null; changeLoading = false; workspaceDirty = true;
   $('changes-list').replaceChildren(); $('changes-list').hidden = false; $('change-preview').hidden = true;
   $('changes-count').textContent = '0'; $('changes-feedback').textContent = '';
@@ -231,7 +232,11 @@ function renderTaskPlan() {
     entry.append(element('span','task-plan-status',names[step.status] || '待处理'),element('h3','',step.title),element('p','task-acceptance',`验收条件：${step.acceptance || '未填写'}`));
     if (step.evidence?.length) {
       const evidence = element('div','task-evidence'); evidence.append(element('span','','工具回执：'));
-      for (const id of step.evidence) { const button = element('button','text-button',String(id)); button.addEventListener('click', () => { selectWorkspaceTab('execution'); toggleLedger(true); const target = [...$('ledger-list').querySelectorAll('.ledger-entry')].find(node => node.dataset.receiptId === String(id)); if (target) { target.open = true; $('ledger-list').scrollTop = target.offsetTop - $('ledger-list').offsetTop; target.querySelector('summary').focus(); } else toast('该回执不在当前账本窗口，可导出会话核对完整记录'); }); evidence.append(button); }
+      for (const id of step.evidence) {
+        const button = element('button','text-button',String(id));
+        button.addEventListener('click', () => openReceipt(state.plan_receipts?.[id] || '#' + id));
+        evidence.append(button);
+      }
       entry.append(evidence);
     }
     list.append(entry);

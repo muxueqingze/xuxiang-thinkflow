@@ -27,7 +27,8 @@ async function main() {
       '<old>INFO in fixture</old><new>external line</new></tf-edit>两行已互换。',
     '<tf-edit id="9" path="build.log"><old>external line</old><new>partial</new>' +
       '<old>absent line</old><new>missing</new></tf-edit>错误的成功断言',
-    '其中一处没有匹配，保留原文件。'
+    '其中一处没有匹配，保留原文件。',
+    '<tf-read id="10" path="trace.txt" />', '已读。'
   ];
   const server = http.createServer((request, response) => {
     let body = '';
@@ -160,6 +161,47 @@ async function main() {
     await page.locator('#revert-dialog').waitFor({state:'hidden',timeout:5000});
     assert.equal(fs.readFileSync(path.join(cwd,'build.log'),'utf8'),'external line\nINFO in fixture');
     assert.ok((await changes()).some(x=>x.undo_of===added[0].id));
+    const trace = Array.from({length:620}, (_, i) =>
+      `${String(i+1).padStart(4,'0')}    分镜 ${Math.floor(i/17)+1}    帧 ${i%17+1}    ${[3,397].includes(i) ? '素材 未对齐' : '时间轴核对通过'}`).join('\r\n');
+    fs.writeFileSync(path.join(cwd,'trace.txt'),trace);
+    await run('读取分镜导出记录',14);
+    await page.locator('#tab-execution').click();
+    const row = page.locator('.ledger-entry[data-receipt-id="10"]');
+    await row.locator('summary').click();
+    assert.match(await row.locator('.ledger-detail').innerText(),/读取/);
+    await row.locator('.ledger-output').click();
+    await page.locator('#receipt-next').click();
+    await page.waitForFunction(()=>document.querySelector('#receipt-range').textContent.includes('8,001'));
+    await page.locator('#receipt-query').fill('素材 未对齐');
+    await page.locator('#receipt-find').click();
+    await page.waitForFunction(()=>document.querySelector('#receipt-text mark')?.textContent==='素材 未对齐');
+    assert.ok((await page.locator('#receipt-text').textContent()).includes('0004'));
+    await page.locator('#receipt-find').click();
+    await page.waitForFunction(()=>document.querySelector('#receipt-text').textContent.includes('0398'));
+    assert.equal(await page.locator('#receipt-text mark').textContent(),'素材 未对齐');
+    assert.equal(await page.locator('#receipt-prev').isEnabled(),true);
+    assert.equal(await page.locator('#receipt-next').isEnabled(),false);
+    await page.evaluate(() => Promise.all(document.querySelector('#receipt-dialog').getAnimations({subtree:true})
+      .filter(animation => animation.effect.getComputedTiming().iterations !== Infinity).map(animation=>animation.finished)));
+    await page.screenshot({path:path.join(work,'receipt.png')});
+    await page.locator('#receipt-find').click();
+    await page.waitForFunction(()=>document.querySelector('#receipt-text').textContent.includes('已到最后'));
+    assert.equal(await page.locator('#receipt-text mark').count(),0);
+    await page.locator('#receipt-close').click();
+    await page.locator('#receipt-reference').fill('#10');
+    await page.locator('#receipt-reference').press('Enter');
+    await page.locator('#receipt-dialog').waitFor({state:'visible'});
+    assert.ok((await page.locator('#receipt-text').textContent()).includes('0001'));
+    await page.locator('#receipt-close').click();
+    await page.locator('#receipt-reference').fill('#9');
+    await page.locator('#receipt-reference').press('Enter');
+    await page.locator('#receipt-dialog').waitFor({state:'visible'});
+    assert.match(await page.locator('#receipt-title').textContent(),/失败/);
+    assert.equal(await page.locator('#receipt-part').inputValue(),'error');
+    assert.match(await page.locator('#receipt-text').textContent(),/oldText/);
+    assert.match(await page.locator('#receipt-description').textContent(),/请求 6/);
+    await page.locator('#receipt-close').click();
+    assert.equal(requests.length,12);
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({info,work,settings:box,requests:requests.length,
       statuses:after.ledger.map(x=>x.status),batchChanges:added.length,reverted:true}));

@@ -58,6 +58,7 @@ class CommandRecord:
     match: str | None = None
     native_fingerprint: str = ""  # Native JSON can have fields outside the text Command.
     glob: str | None = None
+    request_ref: str = ""  # The instruction in force when this operation settled.
 
     @staticmethod
     def _clip_text(text: str, max_chars: int = 4000) -> str:
@@ -171,7 +172,9 @@ class CommandRecord:
 
         if self.error and self.error not in (self.stdout, self.stderr):
             lines.append(f'  ERROR: {self.error}')
-        if self.truncated or self.payload_clipped:
+        if self.truncated and self.tool in ("read", "grep", "glob", "list_files"):
+            lines.append("[THINKFLOW TRUNCATED] 只保存了本次返回的片段。其余内容须继续读取或缩小查询范围。")
+        elif self.truncated or self.payload_clipped:
             lines.append('[THINKFLOW TRUNCATED] 此处为部分正文；已有原文引用可用 recall 回取。')
         for name, ref in self.output_refs.items():
             if self.truncated or self.payload_clipped or self.output_sizes[name] > 8000:
@@ -190,7 +193,8 @@ class CommandRecord:
     def from_dict(cls, data: dict) -> "CommandRecord":
         if data.get('tool') == 'read' and data.get('offset') == 0 and data.get('limit') == 8000:
             data = {**data, 'offset': None, 'limit': None}
-        return cls(**data)
+        return cls(**{**data, "output_refs": dict(data.get("output_refs", {})),
+                      "output_sizes": dict(data.get("output_sizes", {}))})
 
 
 class ContextManager:
@@ -202,6 +206,7 @@ class ContextManager:
         self.output_index: dict[str, str] = {}
         self.has_archived_output = False
         self.records: list[CommandRecord] = []
+        self.current_request = ""
         self._originals: dict[str, CommandRecord] = {}
         self.skipped_ids: set[str] = set()
         self._auto_replays: set[str] = set()
@@ -228,7 +233,7 @@ class ContextManager:
         preview = result.stdout if process_output else result.content
         if self.outputs is not None and command.tool != "recall":
             refs = dict(result.output_refs)
-            parts = [("stdout", preview), ("stderr", result.stderr)]
+            parts = [("stdout", preview), ("stderr", result.stderr), ("error", result.error)]
             if process_output and result.content:
                 parts.append(('result_content', result.content))
             for name, text in parts:
@@ -245,6 +250,7 @@ class ContextManager:
             id=command.id,
             tool=command.tool,
             evidence_ref=evidence_ref,
+            request_ref=self.current_request,
             path=result.path if command.tool == "check" and result.path else command.path,
             dest=command.dest,
             cmd=command.cmd,
@@ -306,6 +312,28 @@ class ContextManager:
         if ref not in self.output_index:
             raise ValueError(f"Unknown output reference: {ref}")
         return self.outputs.recall(self.output_index[ref], offset, limit, display_ref=ref, query=query)
+
+    def receipts_for_request(self, reference: str) -> list[CommandRecord]:
+        """Retained evidence only. Old checkpoints without provenance stay unattributed."""
+        if not re.fullmatch(r"request:[1-9][0-9]*", reference):
+            raise ValueError("请输入 request:编号。")
+        return [record for record in self.records if record.request_ref == reference]
+
+    def resolve_receipt(self, reference: str) -> CommandRecord:
+        """User-facing lookup. A command id can have several distinct outcomes."""
+        if re.fullmatch(r"receipt:[1-9][0-9]*", reference):
+            for record in self.records:
+                if record.evidence_ref == reference:
+                    return record
+        else:
+            command_id = reference.removeprefix("#")
+            matches = [r for r in self.records if r.id == command_id]
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                choices = "、".join(f"{r.evidence_ref} ({r.status})" for r in matches)
+                raise ValueError(f"编号 #{command_id} 对应多条记录，请指定回执 {choices}")
+        raise ValueError(f"没有工具记录 {reference}。已整理的输出可用完整引用查询。")
 
     def original_receipt(self, command_id: str) -> CommandRecord | None:
         return self._originals.get(command_id)
@@ -434,7 +462,7 @@ class ContextManager:
             return None
         lines = [
             "[THINKFLOW RESULTS — 本批工具结果]",
-            "根据以下新信息判断下一步；任务要求已满足时直接交付。",
+            "根据以下结果继续。若要求修改文件，先完成实际操作，再给出答复。",
             "",
         ]
         position = len('\n'.join(lines)) + 1
@@ -454,6 +482,7 @@ class ContextManager:
 
     def reset(self):
         """重置（新会话）。"""
+        self.current_request = ""
         self.records.clear()
         self._originals.clear()
         self.skipped_ids.clear()
@@ -481,7 +510,7 @@ class ContextManager:
             self.records = retained
             self._index_receipts()
         for record in reversed(self.records):
-            for name in ("stdout", "stderr", "result_content", "content", "old_text", "new_text"):
+            for name in ("stdout", "stderr", "error", "result_content", "content", "old_text", "new_text"):
                 value = getattr(record, name) or ""
                 if not value:
                     continue

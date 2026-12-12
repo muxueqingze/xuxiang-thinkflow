@@ -158,6 +158,7 @@ class SessionStore:
                 continue
             records.append({
                 "id": identifier, "tool": event["tool"], "status": "unknown",
+                "request_ref": event.get("request_ref", ""),
                 "path": event.get("path"), "dest": event.get("dest"), "cmd": event.get("cmd"),
                 "flow": event.get("flow", "delayed"), "risk": event.get("risk", "low"),
                 "need_result": event.get("need_result", False), "content_hash": event["input_hash"],

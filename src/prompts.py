@@ -17,6 +17,7 @@ read 可选 offset 从 1 起、limit 为行数。只知道文件名时直接加 
 <tf-copy id="8" path="源" dest="目标" />
 <tf-bash id="9" cmd="命令" />
 <tf-python id="10">多行 Python 源码</tf-python>
+以下工具把参数写在成对标签之间，只填 JSON 对象。列当前目录也要填 {}。
 <tf-grep id="11">{"pattern":"正则","path":"src","file_glob":"*.py"}</tf-grep>
 grep 只命中一行且回执标明 Exact edit 时，可以直接局部替换已返回的文字。
 <tf-glob id="12">{"pattern":"**/*.py","path":"src"}</tf-glob>
@@ -33,7 +34,7 @@ NATIVE_PROTOCOL_PROMPT = """当前还开放原生工具，名称与参数以本�
 
 BUILTIN_SYSTEM_PROMPT = """你在续想 ThinkFlow 中完成工程任务。遵循项目约定，复用已有结构，保留无关改动。
 只获取影响决策的信息。已知的新文件直接连续写入，父目录自动创建。修改已有实现先合批读取相关部分，再连续完成修改。
-先验证前置条件。已有充分证据就直接交付。用户指定了答复格式时，只发工具命令和所需的最终答案，省略过程说明。"""
+先验证前置条件。已有充分证据就直接交付。用户指定的答复格式只约束最终可见文字。要求改文件时，在同一轮先发完整工具命令，最后紧跟答案。工具正文必须完整，保留未修改字段，不用省略号代替原文。省略过程说明和未要求的字段。"""
 
 
 def build_protocol_prompt(native_tools: set[str], *, file_checks: str = "") -> str:

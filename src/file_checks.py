@@ -1,9 +1,10 @@
-"""Deterministic checks over one complete input, scoped to the current response."""
+"""Checks over complete inputs and candidate writes on a single agent."""
 from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 import re
 import json
 
@@ -29,6 +30,7 @@ def decode_file_arguments(raw: str) -> dict:
 class FileChecks:
     def __init__(self):
         self._rules: dict[str, Callable[[str, str], bool]] = {}
+        self._write_validators: list[Callable[[Path, bytes], str | None]] = []
         self._versions: ContextVar[dict[str, str] | None] = ContextVar("checked_versions", default=None)
         self.schema = {"type": "object", "required": ["path"], "properties": {
             "path": {"type": "string", "description": "单个 UTF-8 文件"}
@@ -43,6 +45,16 @@ class FileChecks:
             raise ValueError(f"Invalid or duplicate check: {name}")
         self._rules[name] = predicate
         self.schema["properties"][name] = {"type": "string", "description": description}
+
+    def register_write_validator(self, validator: Callable[[Path, bytes], str | None]):
+        """The host inspects proposed complete file bytes synchronously before replacement."""
+        self._write_validators.append(validator)
+
+    def validate_write(self, path: str, data: bytes):
+        for validator in self._write_validators:
+            issue = validator(Path(path), data)
+            if issue:
+                raise ValueError(f"write_rejected: {Path(path).name} 未写入。{issue}")
 
     def describe(self):
         return "、".join(f"{k}（{self.schema['properties'][k]['description']}）" for k in self._rules)

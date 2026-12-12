@@ -94,7 +94,7 @@ SLASH_COMMAND_SPECS = (
     SlashCommandSpec("/verbose", "切换 thinking 流显示", "runtime"),
     SlashCommandSpec("/save", "保存当前会话快照", "session"),
     SlashCommandSpec("/stamps", "显示当前戳记状态", "inspect"),
-    SlashCommandSpec("/cmds", "查看工具记录：/cmds [编号 [输出名 [偏移]]]", "inspect"),
+    SlashCommandSpec("/cmds", "按编号或 receipt:N 查看回执，按输出引用查原文，如 /cmds receipt:1:stdout 0 --find 构建失败", "inspect"),
 )
 
 SLASH_COMMANDS = {spec.name: spec.description for spec in SLASH_COMMAND_SPECS}

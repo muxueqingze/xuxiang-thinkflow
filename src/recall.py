@@ -31,6 +31,29 @@ def _find(source: TextIO, query: str, offset: int) -> int:
     return -1
 
 
+def output_page(source: TextIO, total: int, offset: int, query: str) -> dict:
+    """A bounded display page. Character positions count CR and LF separately."""
+    if type(offset) is not int or not 0 <= offset <= total:
+        raise ValueError(f"起点须在 0 到 {total} 之间。")
+    if not isinstance(query, str) or len(query) > 2048:
+        raise ValueError("查找内容最多 2048 个字符。")
+    match = None
+    start = offset
+    if query:
+        match = _find(source, query, offset)
+        if match < 0:
+            return dict(start=offset, end=offset, total=total, text="", match=-1)
+        start = max(0, match - 200)
+        source.seek(0)
+    _skip(source, start)
+    text = source.read(min(8000, total - start))
+    if match is not None and start > 0:
+        boundary = text.find("\n", 0, match - start) + 1
+        start += boundary
+        text = text[boundary:]
+    return dict(start=start, end=start + len(text), total=total, text=text, match=match)
+
+
 def recall_text(
     source: TextIO, total: int, ref: str, kind: str,
     offset: int, limit: int, query: str | None,

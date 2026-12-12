@@ -24,6 +24,7 @@ from .provider import normalize_max_tokens, thinking_kind, thinking_setting, thi
 from .model_registry import merge_active_provider
 from .configuration import RUNTIME_CONFIG_FIELDS, validate_runtime_settings
 from .desktop_terminal import DesktopTerminals
+from .desktop_receipts import receipt_view
 from .desktop_catalog import runtime_catalog, read_catalog_skill
 from .session import SessionStore
 from .workspace_git import git_diff, git_status
@@ -197,6 +198,10 @@ class DesktopService:
         if kind in ("run_finished", "approval_required"):
             # The service emits these only after its own lifecycle state is ready.
             return
+        if kind == "turn_started" and event.get("request_ref"):
+            # The queue was saved before run(). Commit the admitted model input
+            # and its frozen attachments before the first network request.
+            self._save(incremental=True)
         if kind == "turn_started" and self._reply_index is not None and self.agent.usage.turns:
             # The next turn starts before its usage entry is allocated. Keep a
             # length continuation together, even if a tool preceded the cut.
@@ -292,7 +297,8 @@ class DesktopService:
             usage = {**totals, "commands": len(self.agent.context.records) + self.agent.context.archived_records,
                      "reported": totals['usage_complete']}
             fields = ("id", "tool", "path", "dest", "status", "flow", "risk", "error",
-                      "bytes_written", "output_summary", "content_hash", "exit_code")
+                      "bytes_written", "output_summary", "content_hash", "exit_code",
+                      "evidence_ref", "request_ref", "read_note", "truncated", "payload_clipped", "output_sizes")
             ledger = [{name: (getattr(record, name, None)[:4000] if isinstance(getattr(record, name, None), str)
                               else getattr(record, name, None)) for name in fields}
                       for record in self.agent.context.records[-500:]]
@@ -335,6 +341,9 @@ class DesktopService:
             "thinking": {"kind": thinking_kind(provider), "setting": thinking_setting(provider),
                          "label": thinking_label(provider), "output_limit": provider.max_tokens},
             "task_plan": copy.deepcopy(getattr(self.agent, "task_plan", {"explanation": "", "steps": []})),
+            "plan_receipts": {key: self.agent.context.evidence_ref_for(key)
+                              for step in getattr(self.agent, "task_plan", {}).get("steps", [])
+                              for key in step.get("evidence", [])},
             "last_error": self.last_error, "recovery_required": bool(self.recovery),
             "recovery": self.recovery,
         })
@@ -415,6 +424,8 @@ class DesktopService:
             raise ValueError("请先选择工作区。")
         session_id = uuid.uuid4().hex
         store = SessionStore(str(self._session_path(session_id)), cwd=self.cwd)
+        if snapshot is not None:
+            snapshot = {**snapshot, "session_id": session_id}
         await self._replace_agent(snapshot, close_previous=close_previous, output_dir=store.output_dir)
         self.session_id = session_id
         self.store = store
@@ -476,7 +487,7 @@ class DesktopService:
                 receipt = receipts.get(event.get("id"), {})
                 # Agent receipts precede completion appends. UI reverts have no
                 # ledger receipt; cancelled/unknown results still need review.
-                if (event.get("type") == "tool_started" and event.get("channel") in ("text", "native")
+                if (event.get("type") == "tool_started" and event.get("channel") in ("text", "native", "refresh")
                         and receipt.get("status") in ("success", "failed", "conflict")
                         and fingerprints.get(event.get("id")) == event.get("input_hash")):
                     self._journal({**event, "type": "tool_completed", "status": receipt["status"]},
@@ -959,6 +970,15 @@ class DesktopService:
             raise ValueError("请先初始化服务。")
         if method == "get_state":
             return self.state()
+        if method == "receipt_view":
+            if not self.agent or params.get("session_id") != self.session_id:
+                raise ValueError("当前会话已切换，请重新选择回执。")
+            agent = self.agent
+            result = await receipt_view(agent.context, params.get("reference"), params.get("output", ""),
+                                        params.get("offset", 0), params.get("query", ""))
+            if self.agent is not agent:
+                raise ValueError("当前会话已切换，请重新选择回执。")
+            return self._clean(result)
         if method in ('runtime_catalog', 'read_catalog_skill'):
             if not self.agent:
                 raise ValueError('请先选择工作区。')
@@ -1118,9 +1138,10 @@ class DesktopService:
             for message in self.transcript:
                 label = "用户" if message["role"] == "user" else "续想"
                 content += [f"\n## {label}", message["content"]]
-            content.append("\n## 执行账本（最近500条；旧正文可能已摘录）\n")
-            for record in self.state()["ledger"]:
-                content.append(f"- {record['id']} · {record['tool']} · {record['status']} · {record['path'] or ''}")
+            content.append("\n## 执行账本（保留的回执，已整理的输出见索引）\n")
+            for record in self.agent.context.records if self.agent else ():
+                content.append(f"- {record.evidence_ref} · {record.request_ref or '未关联'} · #{record.id} · {record.tool} · {record.status}"
+                               f" · {record.path or ''} {record.read_note}".rstrip())
             if self.agent and self.agent.outputs.entries:
                 content.append("\n## 完整工具输出（本地文件索引）\n")
                 for ref, original in self.agent.context.output_index.items():

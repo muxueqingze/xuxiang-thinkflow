@@ -32,6 +32,9 @@ from .changes import (
     read_optional_bytes, reject_symbolic_path,
 )
 
+# Bound work at a new user input, independently of the size of the workspace.
+RECENT_FILE_LIMIT = 8
+
 
 @dataclass
 class ExecutionResult:
@@ -141,6 +144,7 @@ class Executor:
         self.file_checks = FileChecks()
         self._read_revisions: dict[str, str] = {}
         self._read_observations: dict[str, ReadObservation] = {}
+        self._recent_files: dict[str, None] = {}
         self._pending_reads: dict[str, PendingRead] = {}
         # Explicit legacy opt-out for trusted direct callers only. Agent defaults
         # stay strict; no read/list/grep fallback silently authorizes overwriting.
@@ -186,6 +190,7 @@ class Executor:
             del self._pending_reads[identifier]
 
     def _grant_full_read(self, key: str, revision: str) -> None:
+        self._remember_file(key)
         self._discard_pending_reads(key)
         self._read_revisions[key] = revision
         self._read_observations.pop(key, None)
@@ -195,6 +200,7 @@ class Executor:
             self._read_revisions.clear()
             self._read_observations.clear()
             self._pending_reads.clear()
+            self._recent_files.clear()
 
     def snapshot_read_baselines(self) -> dict:
         """Keep pending reads separate from acknowledged character ranges."""
@@ -202,6 +208,7 @@ class Executor:
             return {
                 'workspace': self._revision_key(self.cwd),
                 'full': dict(self._read_revisions),
+                'recent': list(self._recent_files),
                 'partial': {path: {'revision': obs.revision, 'ranges': [list(pair) for pair in obs.ranges]}
                             for path, obs in self._read_observations.items()},
                 'pending': {identifier: item._asdict() for identifier, item in self._pending_reads.items()},
@@ -216,6 +223,12 @@ class Executor:
                     path: ReadObservation(item['revision'], [tuple(pair) for pair in item['ranges']])
                     for path, item in saved['partial'].items()
                 })
+                recent = saved.get("recent")
+                if recent is None:
+                    recent = [*self._read_revisions, *(key for key, value in self._read_observations.items()
+                                                       if value.ranges)]
+                for key in recent[-RECENT_FILE_LIMIT:]:
+                    self._remember_file(key)
                 self._pending_reads.update({
                     identifier: PendingRead(**item) for identifier, item in saved.get('pending', {}).items()
                 })
@@ -223,6 +236,68 @@ class Executor:
     @staticmethod
     def _revision_key(path: str) -> str:
         return os.path.normcase(os.path.abspath(path))
+
+    def _remember_file(self, key: str) -> None:
+        self._recent_files.pop(key, None)
+        self._recent_files[key] = None
+        if len(self._recent_files) > RECENT_FILE_LIMIT:
+            self._recent_files.pop(next(iter(self._recent_files)))
+
+    async def changed_inputs(self, pending_ids=()) -> list[dict[str, str]]:
+        """Compare known versions and pending results on this request, without granting edits."""
+        known = {}
+        with self._io_lock:
+            for identifier in reversed(self._pending_reads):
+                if identifier in pending_ids:
+                    item = self._pending_reads[identifier]
+                    known.setdefault(item.path, item.revision)
+                if len(known) == RECENT_FILE_LIMIT:
+                    break
+            for path in reversed(self._recent_files):
+                if len(known) == RECENT_FILE_LIMIT:
+                    break
+                if path in known:
+                    continue
+                if path in self._read_revisions:
+                    known[path] = self._read_revisions[path]
+                else:
+                    observed = self._read_observations.get(path)
+                    if observed and observed.ranges:
+                        known[path] = observed.revision
+        if not known:
+            return []
+        return await self._file_io(self._compare_inputs, known)
+
+    def _compare_inputs(self, known: dict[str, str]) -> list[dict[str, str]]:
+        remaining = MAX_GUARDED_FILE_BYTES
+        changes = []
+        for path, revision in known.items():
+            try:
+                resolved = self._resolve_path(path, "read")
+                relative = os.path.relpath(resolved, self.cwd)
+            except (PermissionError, ValueError):
+                continue  # The current workspace or read policy no longer admits this path.
+            if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+                continue
+            try:
+                reject_symbolic_path(resolved)
+                if os.stat(resolved).st_size > remaining:
+                    status = "unverified"
+                else:
+                    data = read_optional_bytes(resolved)
+                    if data is None:
+                        status = "missing"
+                    else:
+                        remaining -= len(data)
+                        if content_revision(data) == revision:
+                            continue
+                        status = "changed"
+            except FileNotFoundError:
+                status = "missing"
+            except (OSError, ValueError):
+                status = "unverified"
+            changes.append({"path": relative.replace(os.sep, "/"), "status": status, "baseline": revision})
+        return changes
 
     async def execute(self, command: Command, *, bash_cwd: str | None = None) -> ExecutionResult:
         """执行命令，返回结果。"""
@@ -400,6 +475,7 @@ class Executor:
                     self._discard_pending_reads(key)
                     self._read_revisions.pop(key, None)
                     self._read_observations.pop(key, None)
+                    self._recent_files.pop(key, None)
             return ExecutionResult(
                 success=True,
                 tool="read",
@@ -423,6 +499,7 @@ class Executor:
         with self._io_lock:
             key = self._revision_key(path)
             if self._read_revisions.get(key) == revision:
+                self._remember_file(key)
                 return
             if full and defer_until_feedback is None:
                 self._grant_full_read(key, revision)
@@ -435,6 +512,7 @@ class Executor:
                 observed = self._read_observations[key] = ReadObservation(revision)
             if defer_until_feedback is None:
                 observed.include(start, end)
+                self._remember_file(key)
             else:
                 self._pending_reads[defer_until_feedback] = PendingRead(key, revision, start, end, full)
 
@@ -696,6 +774,8 @@ class Executor:
         self._discard_pending_reads(target_key)
         self._read_revisions.pop(target_key, None)
         self._read_observations[target_key] = ReadObservation(revision, ranges)
+        if ranges:
+            self._remember_file(target_key)
 
     async def _write(self, command: Command) -> ExecutionResult:
         return await self._file_command(command)
@@ -783,6 +863,8 @@ class Executor:
                         raise ValueError("unsupported file mutation")
                     if len(after) > MAX_GUARDED_FILE_BYTES:
                         raise ValueError("file_too_large: guarded file operations are limited to 8 MiB")
+                    if command.tool != "touch" or before is None:
+                        self.file_checks.validate_write(path, after)
                 if self.file_checks.active:
                     self.file_checks.verify()
                 if self.change_store:
@@ -820,6 +902,7 @@ class Executor:
                     key = self._revision_key(path)
                     if observed is not None:
                         self._discard_pending_reads(key)
+                        self._remember_file(key)
                         # Reverse offsets keep all yet-to-be-updated spans in
                         # the coordinates of the observed original.
                         for start, end, new, _ in reversed(spans):

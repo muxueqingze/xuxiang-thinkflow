@@ -160,6 +160,27 @@ asyncio.run(main())
 
 CLI 和 SDK 持久存储在写入时校验快照版本。若原文件已由其他实例更新，CLI 用 `/resume` 重新载入，SDK 重新读取并装载快照后再继续。保留会话旁的 `.lock` 文件。
 
+### 写入前检查完整候选文件
+
+下面给单个 SDK 实例装一条项目规则。模型若尝试把 `...kits2...` 当作字段写进 JSON，文件工具返回具体错误，原文件保持不变。校验器只看即将写入的完整字节，可以用项目自己的解析器或类型检查替换示例。
+
+```python
+import json
+
+def validate_candidate(path, data):
+    if path.suffix == ".json":
+        try:
+            json.loads(data)
+        except json.JSONDecodeError as exc:
+            return f"第 {exc.lineno} 行，第 {exc.colno} 列无法解析，请保留完整字段。"
+
+agent.file_checks.register_write_validator(validate_candidate)
+```
+
+- 宿主在运行前注册可信的只读同步函数。入参是绝对路径 `Path` 和完整 `bytes`。按注册顺序运行，返回 `None` 放行，返回非空说明则拒绝。函数在文件工作线程持锁期间执行，应保持快速，不做写入、网络请求或模型调用。说明会进入工具反馈。
+- 内置 write、append、copy 目标、edit、touch 新建文件共用这一入口。已有文件的 touch、目录操作、手工回退、shell、Python 与自定义工具自己写盘不经过此处。自定义工具需要自行调用 `agent.file_checks.validate_write(path, data)`，拒绝时抛出 `ValueError`。项目规则不进入快照，创建新实例时重新注册。
+- 只校验一次操作的结果。分多次追加不完整文档会被此例拒绝，宜一次写入或使用多处 edit。语法通过仍需核对业务结果。
+
 ### 固定任务的收尾验收
 
 `agent.last_answer` 直接提供最后一轮已确认的可见答复，保留长度续写。收尾检查可读取它来核对格式。运行未通过验收、加载快照、重置会话或开始下一任务时清空。它不写入快照。
@@ -179,11 +200,13 @@ await agent.run("生成只含一行 ready 的 release.txt，使用 LF 换行。"
                 check_completion=check_release)
 ```
 
-检查发生在工具与回执处理完、原本准备结束时。通过就交付，检查本身不调用模型。缺项时在现有预算内最多提示一次，补做后仍未通过则返回 `incomplete_response`。当前请求采用的计划明确标为 `blocked`、需要用户输入时，运行返回 `awaiting_input`。运行中采纳新的用户指令会解除原任务的检查，下一次 `run` 可以指定新的条件。
+检查发生在工具与回执处理完、原本准备结束时。通过就交付，检查本身不调用模型。单个检查最多提示一次，补做后仍未通过则返回 `incomplete_response`。当前请求采用的计划明确标为 `blocked`、需要用户输入时，运行返回 `awaiting_input`。运行中采纳新的用户指令会解除原任务的检查，下一次 `run` 可以指定新的条件。
+
+有独立交付条件时可传 `check_completion=[check_files, check_reply]`。按列表顺序在第一处不满足时提示模型。每个位置最多反馈一次，仍受总轮数、时间和自动继续预算限制。每次修正后都从头检查，避免答复改好了却把已验收的文件改坏。建议先验收文件内容，最后验收答复。
 
 可选的 `delivery_verify` 逐一构建本次文件工具修改过的工作区 npm 包。构建沿用 shell 的权限、环境与取消处理；失败的包需要修复并通过复验。可选的 `auto_verify_runnable_artifacts` 跟踪已写入脚本的运行回执，例如用一条 bash 工具调用直接执行 `python report.py`。更改脚本后需要再次运行。两项默认关闭。
 
-任务明确要求实际读取某个文件时，宿主也可用 `event_sink` 收集本次任务的成功读取回执，让 `check_completion` 核对指定路径。普通问答可以直接结束。
+任务需要证据时可用 `agent.context.receipts_for_request(agent.conversation.current_ref)` 查看最近一次用户输入下仍保留的回执。插话合批时按最后一条输入归类，历史档案中缺失来源的记录保持未关联。可用 `event_sink` 收集完整工具事件。文件是否真正符合要求由宿主检查内容，不能只判断有写入或答复字段齐全。[跨模型示例](../bench/workflows/stage.py)
 
 普通 CLI 或桌面会话中，多步骤任务可以要求模型用现有任务计划记录要做的检查，完成项引用真实工具回执。没有计划、工具调用或宿主验收条件时，一句普通正文仍可能被模型当作最终答复。
 

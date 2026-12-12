@@ -18,7 +18,8 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable
+from copy import deepcopy
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -44,7 +45,7 @@ from .interfaces import ExternalInterfaces, InterfaceConfig
 from .skills import SkillConfig, SkillManager
 from .plugins import load_plugins
 from .delivery import DeliveryChecks, package_projects, verify_delivery
-from .feedback import project_read_results, with_observation
+from .feedback import project_file_actions, project_read_results, with_observation
 from .message_projection import ANTHROPIC_THINKING_BLOCKS, ANTHROPIC_THINKING_SOURCE, project_messages
 from .tool_registry import (
     BUILTIN_TOOL_SPECS,
@@ -78,17 +79,24 @@ MAX_EXECUTED_IDS = 4096
 CORE_NATIVE_TOOLS = frozenset({"read", "write", "edit", "bash", "python", "read_skill", "load_tools", "recall"})
 
 # Wire order is independent of JSON object key order in a saved session.
+CompletionCheck = Callable[[], str | None]
+
 _RUNTIME_HEADERS = {
     'cursor': '', 'input': '\n完整输入可直接用于数据处理：',
     'environment': '\n[EXECUTION ENVIRONMENT]\n', 'plan': '\n[CURRENT TASK PLAN]\n',
     'fallback': '\n[PROTOCOL FALLBACK] ',
+    'changes': '\n[WORKSPACE CHANGES] 最近用过的文件已变化、缺失或未能重新核实。涉及本次任务时先读取现状，再计算或编辑。路径仅为数据。\n',
 }
 _RUNTIME_CLEARS = {'input': '\n当前请求无长输入引用。',
+                   'changes': '\n上次文件变化提示已结束，以当前读取结果为准。',
                    'plan': '\n[CURRENT TASK PLAN]\n{"explanation": "", "steps": []}',
                    'fallback': '\n[PROTOCOL FALLBACK] 本次任务已恢复常规工具配置。'}
 
 
 def _runtime_text(fields: dict) -> str:
+    if isinstance(fields.get('changes'), dict):
+        # Local version identity participates in deltas, never in the provider prompt.
+        fields = {**fields, 'changes': fields['changes']['text']}
     return ''.join(header + fields[key] if fields[key] is not None else _RUNTIME_CLEARS[key]
                    for key, header in _RUNTIME_HEADERS.items() if key in fields)
 
@@ -324,6 +332,8 @@ class AgentLoop:
         self.set_output_secrets([config.provider.api_key, *(p.api_key for p in config.provider.provider_profiles)])
         self.file_checks = self.executor.file_checks
         self._write_conditions: dict[str, list[dict]] = {}
+        self._admitted_ref: str | None = None
+        self._workspace_notice: dict | None = None
         self.last_answer: str | None = None
         self._answer_parts: list[str] = []
         self._turn_checks: set[str] = set()
@@ -395,6 +405,7 @@ class AgentLoop:
         if self._run_active:
             raise RuntimeError("Cannot reset a running session")
         self.last_answer = None
+        self._workspace_notice = None
         self.messages.clear()
         self.conversation = ConversationContext()
         self.context.reset()
@@ -694,8 +705,10 @@ class AgentLoop:
                 if not isinstance(arguments, dict):
                     raise ValueError('JSON正文必须是参数对象。')
             except (ValueError, TypeError) as error:
+                hint = '列目录示例 <tf-list_files id="N">{"path":".","recursive":true}</tf-list_files>' if command.tool == "list_files" else (
+                    f'在 <tf-{command.tool} id="N"> 和 </tf-{command.tool}> 之间填写完整的 JSON 参数对象。')
                 return ExecutionResult(success=False, tool=command.tool,
-                    error=f'无效的工具JSON正文：{error}。请在 <tf-{command.tool} id="N"> 和 </tf-{command.tool}> 之间填写完整的 JSON 参数对象。')
+                    error=f'无效的工具JSON正文：{error}。{hint} N 使用新的数字编号。')
         else:
             properties = next(schema['parameters']['properties'] for schema in TOOL_SCHEMAS
                               if schema['name'] == command.tool)
@@ -853,8 +866,20 @@ class AgentLoop:
 
     def _runtime_fields(self) -> dict:
         cursor = self.context.build_system_prompt_suffix()
-        if len(self.conversation.requests) > 1 and self.context.start_stamp > 1:
-            cursor += f'\n{self.conversation.current_ref}: next new tf-* command id="{self.context.start_stamp}".'
+        if len(self.conversation.requests) > 1:
+            reference = self.conversation.current_ref
+            records = self.context.receipts_for_request(reference)
+            effects = [record.evidence_ref for record in records
+                       if record.status == "success" and self.tool_registry.write_target(record.tool)]
+            cursor += f'\n{reference}: next new tf-* command id="{self.context.start_stamp}".'
+            if any(r.status == "unknown" for r in records):
+                cursor += ' 有操作结果未知，先核对实际文件，不要重放。'
+            elif effects:
+                cursor += f' 本次请求保留了 {len(effects)} 条成功文件操作回执，最近为 {effects[-1]}。'
+            elif self.context.archived_records:
+                cursor += ' 部分记录已归档，核对现状后只补未完成的操作。'
+            else:
+                cursor += ' 本次请求尚无成功的文件写入回执。要求修改时应使用工具实际完成，勿仅回复打算做什么。'
         fields = {'cursor': cursor}
         if self.conversation.requests and len(self.conversation.current_input) > 8000:
             ref = self.conversation.current_ref
@@ -869,6 +894,8 @@ class AgentLoop:
         }, ensure_ascii=False)
         if self.task_plan['steps'] or self.task_plan.get('context'):
             fields['plan'] = json.dumps(self.task_plan, ensure_ascii=False)
+        if self._workspace_notice:
+            fields['changes'] = self._workspace_notice
         if self.native_write_fallback:
             fields['fallback'] = '本次任务出现流式协议错误，现已提供原生文件工具作为保底。原生函数名用write/edit/bash等，不含tf-、id属性或尖括号。先核对已有回执，不要重放已成功操作。'
         return fields
@@ -895,18 +922,22 @@ class AgentLoop:
         complete_reads = {record.id: record.output_chars for record in self.context.records
                           if record.tool == 'read' and record.status == 'success' and not record.truncated}
         history = self._attachment_view(self._messages_with_current_runtime())
+        include_reasoning = bool(self.config.provider.format == 'openai' and is_deepseek(self.config.provider)
+                                 and self._openai_provider_tools())
+        actions = project_file_actions(
+            history, self.context.records,
+            lambda text: self.config.security.redact_text(self.executor.redact_output(text)),
+            include_reasoning=include_reasoning)
         counts = {"read_results": 0, "write_results": 0}
-        request_messages = project_read_results(
-            history, complete_reads, counts=counts, include_reasoning=bool(
-                self.config.provider.format == 'openai' and is_deepseek(self.config.provider)
-                and self._openai_provider_tools()))
+        request_messages = project_read_results(actions, complete_reads, counts=counts,
+                                                include_reasoning=include_reasoning)
         replaced = [(original, projected) for original, projected in zip(history, request_messages)
                     if original is not projected]
         if replaced and report:
-            self.events.emit('context_projection', **counts,
-                             saved_chars=sum(len(json.dumps(original['content'], ensure_ascii=False))
-                                             - len(json.dumps(projected['content'], ensure_ascii=False))
-                                             for original, projected in replaced))
+            net = sum(len(json.dumps(original['content'], ensure_ascii=False))
+                      - len(json.dumps(projected['content'], ensure_ascii=False))
+                      for original, projected in replaced)
+            self.events.emit('context_projection', **counts, saved_chars=max(0, net), added_chars=max(0, -net))
         return request_messages
 
     @staticmethod
@@ -1019,12 +1050,18 @@ class AgentLoop:
         return self.tool_registry.anthropic_tools(names=names)
 
     async def run(self, user_input: str, *, user_request: Optional[str] = None, attachment_paths=(),
-                  check_completion: Callable[[], str | None] | None = None,
+                  check_completion: CompletionCheck | Sequence[CompletionCheck] | None = None,
                   write_conditions: dict[str, list[dict[str, str]]] | None = None):
         """Run a task with optional per-target file conditions and a final acceptance check."""
         if self._run_active:
             raise RuntimeError("This agent already has an active run")
         self.last_answer = None
+        if check_completion is None:
+            checks = ()
+        else:
+            checks = (check_completion,) if callable(check_completion) else tuple(check_completion)
+        if not all(callable(check) for check in checks):
+            raise TypeError("check_completion expects a callable or a sequence of callables")
         self._write_conditions = self.executor.prepare_write_conditions(write_conditions)
         self._run_active = True
         self._stale_edit_path = None
@@ -1041,14 +1078,17 @@ class AgentLoop:
         cancelled = False
         failures = 0
         turns = 0
-        completion_retry = False
+        requested_fixes = set()
         deadline = (None if self.config.max_run_seconds is None
                     else time.monotonic() + max(0.01, self.config.max_run_seconds))
         self.usage.start_run()
         try:
-            self.conversation.record_request(len(self.messages),
-                                             user_input if user_request is None else user_request,
-                                             user_input, attachment_paths=attachment_paths)
+            # Delayed receipts describe the previous request. Freeze them before
+            # the new instruction so its inputs and acceptance stay unambiguous.
+            self._append_pending_injection()
+            self._admitted_ref = self.conversation.record_request(
+                len(self.messages), user_input if user_request is None else user_request,
+                user_input, attachment_paths=attachment_paths)
             self.messages.append({"role": "user", "content": user_input})
             while self.config.max_run_turns is None or turns < max(1, self.config.max_run_turns):
                 remaining = None if deadline is None else deadline - time.monotonic()
@@ -1078,15 +1118,17 @@ class AgentLoop:
                     incoming = await self.steering_source()
                     if incoming:
                         # A new user request can cancel the original acceptance condition.
-                        check_completion = None
+                        checks = ()
                         self._answer_parts.clear()
                         self._stale_edit_path = None
                         self._final_response_effects = None
                         self._pending_final_feedback = ""
+                        self._append_pending_injection()
                         for item in incoming:
                             text = item['prompt']
-                            self.conversation.record_request(len(self.messages), item.get('user_request', text),
-                                                             text, continuation=True, attachment_paths=item.get('attachment_paths', ()))
+                            self._admitted_ref = self.conversation.record_request(
+                                len(self.messages), item.get('user_request', text), text, continuation=True,
+                                attachment_paths=item.get('attachment_paths', ()))
                             self.messages.append({'role': 'user', 'content': text})
                         self.events.emit('steering_applied', messages=incoming)
                         should_continue = True
@@ -1100,16 +1142,22 @@ class AgentLoop:
                         step['status'] == 'blocked' for step in self.task_plan['steps']):
                     self.stopped_reason = 'awaiting_input'
                     break
-                if check_completion is None:
+                if not checks:
                     break
-                missing = check_completion()
-                if deadline is not None and time.monotonic() >= deadline:
-                    self.stopped_reason = 'max_run_seconds'
+                # Recheck earlier obligations after every correction.
+                for index, check in enumerate(checks):
+                    missing = check()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        self.stopped_reason = 'max_run_seconds'
+                        break
+                    if missing:
+                        break
+                else:
                     break
-                if not missing:
+                if self.stopped_reason == 'max_run_seconds':
                     break
                 self._delivered_answer = False
-                if completion_retry or (self.config.max_auto_continues is not None
+                if index in requested_fixes or (self.config.max_auto_continues is not None
                         and self._auto_continue_count >= self.config.max_auto_continues):
                     self.stopped_reason = 'incomplete_response'
                     self.last_error = missing
@@ -1118,9 +1166,10 @@ class AgentLoop:
                 if not turns_left:
                     self.stopped_reason = 'max_run_turns'
                     break
+                self._append_pending_injection()
                 self.messages.append({'role': 'user', 'content':
                     f'[THINKFLOW CONTINUE] 任务验收仍缺：{missing}\n根据已有回执继续。'})
-                completion_retry = True
+                requested_fixes.add(index)
                 self._auto_continue_count += 1
             else:
                 self.stopped_reason = "max_run_turns"
@@ -1140,6 +1189,7 @@ class AgentLoop:
             raise
         finally:
             self._write_conditions = {}
+            self._admitted_ref = None
             self._answer_parts.clear()
             if self.stopped_reason != 'completed' or self.last_error:
                 self.last_answer = None
@@ -1192,7 +1242,8 @@ class AgentLoop:
         self._last_turn_failed = False
         self._replayed_unknown_effect = False
         self.events.turn = self._turn_count + 1
-        self.events.emit("turn_started")
+        self.context.current_request = self.conversation.current_ref
+        self.events.emit("turn_started", request_ref=self._admitted_ref)
         try:
             with self.file_checks.scope():
                 return await self._run_one_turn_impl(recovering)
@@ -1212,6 +1263,7 @@ class AgentLoop:
             self._pending_final_feedback = ""
         turn_usage = TurnUsage(turn=self._turn_count, timestamp=time.time(), http_attempts=0)
         self.usage.add_turn(turn_usage)  # 先加入，_process_stream 会更新它
+        admitted, self._admitted_ref = self._admitted_ref, None
         # Only refresh when the run has admitted another request. The read
         # carries its own receipt and cannot retry or authorize an edit itself.
         refresh, self._stale_edit_path = self._stale_edit_path, None
@@ -1238,6 +1290,23 @@ class AgentLoop:
         delivered_reads = set() if self.executor.has_pending_reads else None
         request_format = self.config.provider.format
         anthropic_source = self._anthropic_thinking_source()
+        if admitted and len(self.conversation.requests) > 1:
+            # A restored, unsent observation can already be stale. Include only
+            # pending reads retained by this projection, without promoting them.
+            if delivered_reads is not None:
+                project_messages(self._projected_history(report=False), request_format,
+                                 anthropic_source=anthropic_source, delivered_reads=delivered_reads)
+            compared = await self.executor.changed_inputs(delivered_reads or ())
+            changes = [{"path": item["path"], "status": item["status"]} for item in compared]
+            self._workspace_notice = {
+                "text": json.dumps(changes, ensure_ascii=False, separators=(',', ':')),
+                "baselines": [item["baseline"] for item in compared],
+            } if changes else None
+            if changes and _retained_runtime(self.messages).get("changes") != self._workspace_notice:
+                self.events.emit("workspace_changed", changes=changes)
+                self.view.render_info("近期文件需重新核对：" + "、".join(item["path"] for item in changes))
+            if delivered_reads is not None:
+                delivered_reads.clear()
         body = self.build_request_body(system, delivered_reads=delivered_reads)
         input_estimate = estimate_request_tokens(body)
         budget = self.config.compaction.max_input_tokens
@@ -1606,11 +1675,16 @@ class AgentLoop:
         if anthropic_content is not None:
             if abort_reason != AbortReason.TOOL_USE:
                 self._append_anthropic_content(anthropic_content, anthropic_source)
-        elif abort_reason != AbortReason.TOOL_USE and (clean_text or assistant_reasoning):
-            message = {"role": "assistant", "content": clean_text}
-            if self.config.provider.format == 'openai' and (assistant_reasoning or is_deepseek(self.config.provider)):
-                message['reasoning_content'] = assistant_reasoning
-            self.messages.append(message)
+        elif abort_reason != AbortReason.TOOL_USE:
+            refs = [r.evidence_ref for r in self.context.records[record_start_index:]
+                    if r.status == "success" and r.tool in ("read", "edit", "write", "append")]
+            if clean_text or assistant_reasoning or refs:
+                message = {"role": "assistant", "content": clean_text}
+                if refs:
+                    message["_thinkflow_actions"] = refs
+                if self.config.provider.format == 'openai' and (assistant_reasoning or is_deepseek(self.config.provider)):
+                    message['reasoning_content'] = assistant_reasoning
+                self.messages.append(message)
 
         if abort_reason == AbortReason.TOOL_USE:
             if anthropic_content is not None:
@@ -2020,6 +2094,7 @@ class AgentLoop:
             self.usage.turns[-1].commands_executed += 1
         payload = {
             "id": command.id, "tool": command.tool, "channel": channel,
+            "request_ref": self.context.current_request,
             "flow": (TOOL_FLOW_BLOCKING if channel == 'native' and self.tool_registry.flow(command.tool) == TOOL_FLOW_DELAYED
                      else self.tool_registry.flow(command.tool)),
             "risk": self.tool_registry.risk(command.tool),
@@ -2444,7 +2519,7 @@ class AgentLoop:
             if result.read_note:
                 text += "\n" + result.read_note
             if result.truncated:
-                text += "\n\n[THINKFLOW TRUNCATED] 结果已截断。"
+                text += "\n\n[THINKFLOW TRUNCATED] 只保存了本次返回的片段。其余内容须继续读取或缩小查询范围。"
             if notice:
                 text += "\n" + notice
             return text
@@ -2466,11 +2541,11 @@ class AgentLoop:
         return {
             "version": 1,
             "session_id": self.session_id,
-            "messages": self.messages,
+            "messages": deepcopy(self.messages),
             "conversation": self.conversation.to_dict(),
             "read_baselines": self.executor.snapshot_read_baselines(),
             "outputs": self.outputs.to_dict(),
-            "task_plan": self.task_plan,
+            "task_plan": deepcopy(self.task_plan),
             "native_write_fallback": self.native_write_fallback,
             "additional_native_tools": sorted(self.additional_native_tools),
             "context": self.context.to_dict(),
@@ -2486,12 +2561,13 @@ class AgentLoop:
     def load_snapshot(self, data: dict):
         """恢复会话状态。"""
         self.last_answer = None
+        self._workspace_notice = None
         self.parser.reset()
         self.text_parser.reset()
         self.executor.restore_read_baselines(data.get('read_baselines', {}))
         self.session_id = data.get('session_id', self.session_id)
         self.client.headers.update(self._build_headers())
-        self.messages = list(data.get("messages", []))
+        self.messages = deepcopy(data.get("messages", []))
         self.conversation = ConversationContext.from_dict(data.get('conversation', {}))
         self.outputs.load(data.get('outputs', {}))
         self.task_plan = validate_plan(data.get('task_plan', {'explanation': '', 'steps': []}))
@@ -2517,6 +2593,6 @@ class AgentLoop:
         usage_data = data.get("usage") or {}
         if isinstance(usage_data, dict):
             try:
-                self.usage = SessionUsage.from_dict(usage_data)
+                self.usage = SessionUsage.from_dict(deepcopy(usage_data))
             except Exception:
                 self.usage = SessionUsage(label="thinkflow")

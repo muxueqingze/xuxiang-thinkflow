@@ -8,6 +8,8 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > 可预测式工具调用不需要打断模型的推理与思考。
 
+**长任务**　继续交办时，续想会核对最近使用的文件。桌面可直接从计划打开执行回执，命令行用 `/cmds request:2` 查第二次要求之后的操作。嵌入项目可以在文件替换前[检查完整候选内容](docs/configuration.md#写入前检查完整候选文件)。[跨进程实测](bench/workflows/README.md)
+
 **开发版**　唯一搜索命中可直接局部编辑。同一文件的多处替换能一次提交，任何一处不匹配就保持原文。已有全文版本过期时，续想按权限重读。SDK 宿主可把文件条件绑定到本次任务的写入目标，并用 `agent.last_answer` 验收答复。[用法和扩展](docs/conditional-execution.md)
 
 **安装 0.11.1：** [Windows 桌面安装版](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.1/ThinkFlow-0.11.1-Windows-x64-Setup.exe) · [便携 ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.11.1/ThinkFlow-0.11.1-Windows-x64.zip) · CLI：`npm install -g xuxiang-agent`。桌面自带运行时，npm 只安装 CLI。[版本说明](docs/release-0.11.1.md)
@@ -247,7 +249,7 @@ thinkflow --config config.json --sandbox balanced
 - `/compact`：手动压缩旧上下文
 - `/btw`、`/steer`：补充当前任务，在当前响应和工具批次结束后进入下一次请求
 - `/queue`：查看、编辑、移除和继续发送待发消息
-- `/cmds`：查看工具详情与已保存的原始输出
+- `/cmds` 查看回执，`/cmds receipt:3` 打开详情，`/cmds receipt:3:stderr --find build failed` 查找原文
 - `/cancel` 或 `Esc`：停止当前任务并暂停后续队列，保留草稿
 
 ## 技术路线

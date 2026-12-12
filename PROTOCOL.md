@@ -384,6 +384,8 @@ EDIT_PAIR_RE = r'</new>\s*<old>'
 
 ## 七、注入格式
 
+新要求前先补入上一批延迟回执。继续任务时的 `[WORKSPACE CHANGES]` 仅含相对路径和状态。分别用 `changed`、`missing`、`unverified` 表示已变化、缺失、未核实。关联本次任务的文件应重新读取。提示本身没有文件正文，也不提供编辑权限。已保存的错误可通过 `receipt:N:error` 回取，实际可用通道以回执为准。
+
 下一轮 API 调用时，未注入（injected=0）的命令会作为 command ledger 注入上下文。ledger 不只是“成功/失败日志”，还包含 flow、risk、hash 和 summary，方便模型稳定对账，也方便 session 恢复后继续长程任务。
 
 ```text

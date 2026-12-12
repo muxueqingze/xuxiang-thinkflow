@@ -271,7 +271,10 @@ function renderLedger() {
   list.replaceChildren();
   const ledger = [...(state.ledger || [])];
   for (const item of activeTools.values()) if (!ledger.some(record => String(record.id) === String(item.id) && record.tool === item.tool)) ledger.push(item);
-  $('ledger-count').textContent = number(ledger.length);
+  const count = Math.max(ledger.length, state.usage?.commands || 0);
+  const caption = count > ledger.length ? `最近 ${number(ledger.length)} / ${number(count)}` : number(count);
+  $('ledger-count').textContent = number(count);
+  $('ledger-count').title = caption;
   const latest = ledger.at(-1);
   const active = running(), current = [...activeTools.values()].at(-1);
   const statuses = { success: '成功', failed: '失败', conflict: '冲突', unknown: '待核对', pending: '排队', running: '执行中', approval: '等待授权', cancelled: '已停止', denied: '已拒绝', error: '错误', skipped: '已跳过' };
@@ -285,7 +288,7 @@ function renderLedger() {
   }
   const activity = current ? `${current.tool} · ${current.path || current.input_summary || '执行中'}` : active ? (statusNotice || (activityPhase === 'thinking' ? '正在思考' : activityPhase === 'waiting_feedback' ? '等待工具结果' : '正在生成')) : summary();
   const activityText = element('span','activity-text',activity);
-  $('execution-summary').replaceChildren(element('span',`activity-dot${active ? ' active' : ''}`), activityText,element('span','activity-detail',ledger.length ? `${ledger.length} 项操作 ›` : '查看活动 ›'));
+  $('execution-summary').replaceChildren(element('span',`activity-dot${active ? ' active' : ''}`), activityText,element('span','activity-detail',ledger.length ? `${caption} 项操作 ›` : '查看活动 ›'));
   $('execution-summary').title = latest?.output_summary || latest?.path || '打开执行账本';
   $('execution-summary').hidden = Boolean(state.pending_approval) || (!ledger.length && !active);
   if (!ledger.length) {
@@ -294,7 +297,7 @@ function renderLedger() {
   const flows = { delayed: '持续执行', blocking: '等待结果', confirm: '需授权' };
   const risks = { low: '低风险', medium: '中风险', high: '高风险' };
   ledger.forEach((item, index) => {
-    const entry = element('details', 'ledger-entry'); entry.dataset.entry = `${item.id}-${index}`; entry.dataset.receiptId = String(item.id || ''); entry.open = openEntries.has(entry.dataset.entry);
+    const entry = element('details', 'ledger-entry'); entry.dataset.entry = item.evidence_ref || `${item.id}-${index}`; entry.dataset.receiptId = String(item.id || ''); entry.open = openEntries.has(entry.dataset.entry);
     const summary = element('summary'); const top = element('div', 'ledger-top');
     const visibleStatus = state.pending_approval?.tool === item.tool && item.status === 'running' ? 'approval' : item.status;
     const statusClass = ['failed', 'error', 'denied', 'conflict', 'unknown'].includes(visibleStatus) ? 'failed' : ['pending', 'running', 'approval'].includes(visibleStatus) ? 'pending' : '';
@@ -303,9 +306,18 @@ function renderLedger() {
     if (item.dest) summary.append(element('div', 'ledger-path', `→ ${item.dest}`));
     const meta = element('div', 'ledger-meta');
     meta.append(element('span', '', flows[item.flow] || item.flow || '工具调用'), element('span', '', risks[item.risk] || item.risk || ''));
+    if (item.request_ref) meta.append(element('span', '', item.request_ref.replace('request:', '请求 ')));
     summary.append(meta); entry.append(summary);
-    const detail = [item.output_summary, item.error ? `错误：${item.error}` : '', item.bytes_written ? `写入 ${number(item.bytes_written)} 字节` : '', item.exit_code != null ? `退出码：${item.exit_code}` : ''].filter(Boolean).join('\n');
-    entry.append(element('div', 'ledger-detail', detail || '没有额外执行详情')); list.append(entry);
+    const size = item.bytes_written ? `${item.tool === 'read' ? '读取' : '写入'} ${number(item.bytes_written)} 字节` : '';
+    const detail = [item.output_summary, item.read_note, item.error, size, item.exit_code != null ? `退出码 ${item.exit_code}` : ''].filter(Boolean).join('\n');
+    entry.append(element('div', 'ledger-detail', detail || '没有额外执行详情'));
+    if (item.evidence_ref) {
+      const action = item.output_sizes?.error ? '查看错误' : Object.keys(item.output_sizes || {}).length ? '查看输出' : '查看回执';
+      const button = element('button', 'ledger-output', action + ' · ' + item.evidence_ref);
+      button.addEventListener('click', () => openReceipt(item.evidence_ref));
+      entry.append(button);
+    }
+    list.append(entry);
   });
 }
 function renderApproval() {
@@ -466,6 +478,10 @@ api.onEvent(event => {
   else if (event.type === 'stream_started') { activityPhase = 'generating'; statusNotice = ''; renderLedger(); }
   else if (event.type === 'stream_finished') { activityPhase = 'waiting_feedback'; renderLedger(); }
   else if (event.type === 'status_notice') { statusNotice = event.message || ''; renderLedger(); }
+  else if (event.type === 'workspace_changed') {
+    const names = event.changes.map(item => item.path).slice(0, 2).join('、');
+    toast('已提醒模型重新核对 ' + names + (event.changes.length > 2 ? ' 等 ' + event.changes.length + ' 个文件' : ''));
+  }
   else if (event.type === 'error') { showError(event.message || event.error || '本次运行发生错误，请查看执行详情。'); scheduleRefresh(); }
   else if (event.type === 'approval_required') { state.pending_approval = event; state.status = 'approval'; renderApproval(); updateControls(); scheduleRefresh(); }
   else if (event.type === 'tool_started') { activeTools.set(`${event.channel}:${event.id}`, { ...event, status: 'running' }); renderLedger(); scheduleRefresh(); }
@@ -546,6 +562,7 @@ initializeGitPanel();
 initializeComposerControls();
 initializeNavigation();
 initializeInputController();
+initializeReceiptView();
 initializeWorkspacePanel();
 initializeModelTools();
 updateControls();

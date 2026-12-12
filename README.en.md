@@ -190,7 +190,7 @@ Interactive slash commands include:
 - `/compact`: compact old context
 - `/btw`, `/steer`: add instructions to the current run after the current response and tool batch
 - `/queue`: inspect, edit, remove, and resume queued input
-- `/cmds`: inspect local tool records and archived output
+- `/cmds` lists retained records. Filter by user input with `/cmds request:2`, inspect `/cmds receipt:3`, or search `/cmds receipt:3:stderr --find build failed`.
 - `/cancel` or `Esc`: stop the active run and pause queued input while preserving the draft
 
 ## Documents

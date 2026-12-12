@@ -210,6 +210,14 @@ class DecisionChecks(DecisionFixture):
         self.assertEqual(self.out.read_bytes(), b"passed")
         self.assertEqual(len(self.bodies), 1)
 
+    async def test_empty_directory_call_teaches_body_without_guessing_a_path(self):
+        a = await self.setup_agent(['<tf-list_files id="1" path="src" />'],
+            ['<tf-list_files id="2">{}</tf-list_files>'], ["Done."])
+        await a.run("List the workspace.")
+        self.assertEqual([r.status for r in a.context.records], ["failed", "success"])
+        self.assertIn('{"path":".","recursive":true}', str(self.bodies[1]))
+        self.assertIn("build.log", str(self.bodies[2]))
+
     async def test_distinct_ids_preserve_intentional_duplicate_writes(self):
         first = '<tf-append id="1" path="ok.txt">x</tf-append>'
         a = await self.setup_agent({"reasoning_content": first, "content": first.replace('"1"', '"2"') + "Done."})

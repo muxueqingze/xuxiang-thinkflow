@@ -8,7 +8,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .recall import recall_text
+from .recall import output_page, recall_text
 
 
 def _filename(ref: str) -> str:
@@ -104,6 +104,10 @@ class OutputStore:
         total = self.entries[ref]["chars"]
         with path.open("r", encoding="utf-8", newline="") as source:
             return recall_text(source, total, display_ref or ref, "output", offset, limit, query)
+
+    def page(self, ref: str, offset: int, query: str) -> dict:
+        with self.path_for(ref).open("r", encoding="utf-8", newline="") as source:
+            return output_page(source, self.entries[ref]["chars"], offset, query)
 
     def to_dict(self) -> dict:
         return {

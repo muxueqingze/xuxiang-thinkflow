@@ -23,6 +23,7 @@
     <script defer="" src="composer-controls.js"></script>
     <script defer="" src="developer-settings.js"></script>
     <script defer="" src="message-markdown.js"></script>
+    <script defer="" src="receipt-view.js"></script>
     <script defer="" src="app.js"></script>
   </head>
   <body>
@@ -505,6 +506,10 @@
               id="panel-execution"
               role="tabpanel"
             >
+              <form id="receipt-jump" class="receipt-tools">
+                <input id="receipt-reference" aria-label="命令编号或回执" placeholder="编号或回执，如 receipt:3" maxlength="2048" required />
+                <button class="quiet-button">查看</button>
+              </form>
               <div class="ledger-list" id="ledger-list">
                 <div class="ledger-empty">
                   <span aria-hidden="true" class="empty-ledger-mark">≡</span>
@@ -666,6 +671,25 @@
         </section>
       </div>
     </div>
+    <dialog id="receipt-dialog" aria-labelledby="receipt-title">
+      <div class="dialog-header">
+        <h2 id="receipt-title">工具回执</h2>
+        <button class="close-button" id="receipt-close" aria-label="关闭回执">×</button>
+      </div>
+      <div id="receipt-description"></div>
+      <form id="receipt-search" class="receipt-tools">
+        <select id="receipt-part" aria-label="输出类型"></select>
+        <input id="receipt-query" type="search" aria-label="在存档中查找" placeholder="查找原文，区分大小写" maxlength="2048" />
+        <button class="quiet-button" id="receipt-find">查找</button>
+      </form>
+      <pre id="receipt-text" tabindex="0" aria-label="工具输出"></pre>
+      <div class="dialog-footer">
+        <span id="receipt-range" role="status"></span>
+        <button class="quiet-button" id="receipt-prev">上一页</button>
+        <button class="quiet-button" id="receipt-next">下一页</button>
+        <button class="primary-button" id="receipt-copy">复制本页</button>
+      </div>
+    </dialog>
     <dialog aria-labelledby="settings-title" id="settings-dialog">
       <form id="settings-form">
         <div class="dialog-header">

@@ -1,6 +1,63 @@
 """Attach harness observations to tool results without inventing a user turn."""
 from __future__ import annotations
+from html import escape
 import json
+
+
+def _file_action(record, remaining, redact):
+    """Reconstruct a short file call from confirmed arguments, never a reasoning block."""
+    if record.status != "success" or record.payload_clipped or record.native_fingerprint:
+        return ""
+    if record.tool not in ("read", "edit", "write", "append") or not record.id.isdecimal():
+        return ""
+    if not record.path or any(len(value or "") > remaining for value in
+                              (record.path, record.old_text, record.new_text, record.content, record.glob)):
+        return ""
+    if any(redact(value) != value for value in (record.path, record.glob) if value):
+        return ""
+    args = f'id="{record.id}" path="{escape(record.path, quote=True)}"'
+    if record.need_result:
+        args += ' need_result="true"'
+    if record.tool == "read":
+        for name in ("offset", "limit", "glob"):
+            value = getattr(record, name)
+            if value is not None:
+                args += f' {name}="{escape(str(value), quote=True)}"'
+        return f'<tf-read {args} />'
+    if record.tool == "edit":
+        if record.match == "file":
+            args += ' match="file"'
+        pairs = json.loads(record.content) if record.content else [
+            {"old_text": record.old_text, "new_text": record.new_text}]
+        body = ''.join(f'<old>{pair["old_text"]}</old><new>{pair["new_text"]}</new>' for pair in pairs)
+    else:
+        body = record.content
+    if not body or '</tf-' in body or '<\\/tf-' in body:
+        return ""
+    return f'<tf-{record.tool} {args}>{body}</tf-{record.tool}>'
+
+
+def project_file_actions(messages, records, redact, *, include_reasoning=False):
+    """The agent's final answer alone hides how it changed files. Link that turn to its receipts."""
+    if not any('_thinkflow_actions' in item for item in messages):
+        return messages
+    by_ref = {record.evidence_ref: record for record in records}
+    result = []
+    for item in messages:
+        if '_thinkflow_actions' in item:
+            item = item.copy()
+            actions = []
+            visible_reasoning = (item.get("reasoning_content") or "") if include_reasoning else ""
+            remaining = 4000
+            for ref in item.pop('_thinkflow_actions'):
+                if ref in by_ref:
+                    text = _file_action(by_ref[ref], remaining, redact)
+                    if text and len(text) <= remaining and text not in visible_reasoning and redact(text) == text:
+                        actions.append(text)
+                        remaining -= len(text)
+            item['content'] = ''.join(actions) + item['content']
+        result.append(item)
+    return result
 
 
 def project_read_results(messages: list[dict], complete_reads: dict[str, int], *,
@@ -73,6 +130,8 @@ def project_read_results(messages: list[dict], complete_reads: dict[str, int], *
                     sources.setdefault(content, f'write call {call["id"]}, content argument')
         content = message.get('content')
         if isinstance(content, str):
+            if message.get('role') == 'assistant':
+                command_text.append(content)
             text = project_text(content, message,
                                 message.get('tool_call_id') if message.get('role') == 'tool' else None)
             if text != content:
