@@ -86,10 +86,15 @@ _FILE_COUNT = re.compile(r'(?:只|仅)(?:答|回复|返回|输出)文件(?:总�
                          r'(?:return|reply with) only the file count (?:in|as) digits$', re.I)
 _VALUE = re.compile(r'^(?:(?:请|最后|最终)*[只仅](?:需)?(?:回答|回复|答|返回|输出)\s*(.{1,100}?)'
                     r'|(?:reply with|return|give|output) (?:(?:just|only) (.{1,100})|(.{1,100}) alone))$', re.I)
-_NUMBER = re.compile(r'(?:整数(?:结果|值|分数)?|数字|数值|分值|，以\w{1,10}为单位|\b(?:integer|count))$', re.I)
+_NUMBER = re.compile(r'(?:(?P<integer>(?<!非)整数(?:结果|值|分数|表示|即可|输出)?|\binteger)|'
+                     r'数字|数值|分值|(?:秒|分钟|小时|天)数|，以\w{1,10}为单位|\bcount)$', re.I)
 _LABEL = re.compile(r'(?:名字|名|号|标识符?|标签|(?<![a-z])ID|\b(?:name|identifier|tag))$', re.I)
-_MULTIPLE = re.compile(r'多个|[两二三四五六七八九\d](?:个|项)|前\s*\d+\s*名|分隔|各自|分别|每个|所有|和|以及|、|'
+_MULTIPLE = re.compile(r'多个|(?:[两二三四五六七八九]|[2-9]|[1-9]\d+)\s*[个项段组条份]|'
+                       r'前\s*\d+\s*名|分别|所有|全部|[每各和与及、/]|'
                        r'\b(?:each|and|both|two|separated)\b', re.I)
+_OTHER_LAYOUT = re.compile(r'(?<!不)(?:带|附|保留|标注|包含)上?单位|(?:[用以].{1,6})?分隔|'
+                           r'(?:[按逐每]行|分[两二三四五六七八九\d]?行)(?:输出|回复|列出|返回)?')
+_GIVEN_NUMBERS = re.compile(r'(?:分别)?[为是=]\s*[+-]?\d[\d\s.、至到~–-]*(?=的|，|$)')
 _CANCEL_REPLY = re.compile(r'^(?:请)?(?:不必|不用|无需|不要|不再)(?:再)?[只仅](?:需)?(?:回答|回复|答|返回|输出)'
                            r"|(?:^|,\s*)(?:please )?(?:don't|do not|no longer) (?:reply with|return|give|output) "
                            r"(?:(?:just|only)\b|[^,]+ alone\b)", re.I)
@@ -103,6 +108,7 @@ class ReplyRequirement:
     description: str
     accepts: Callable[[str, int | None], bool]
     request: str = ""
+    number_kind: str = ""
 
 
 def _reply_requirement(clause, paired, request):
@@ -125,11 +131,14 @@ def _reply_requirement(clause, paired, request):
                                 lambda text, n: text.isascii() and text.isdecimal() and (n is None or text == str(n)))
     if m := _VALUE.fullmatch(clause):
         label = m[1] or m[2] or m[3]
-        if _MULTIPLE.search(label) or 'json' in label.casefold():
+        # A list of supplied numbers does not request a list of answers.
+        if _MULTIPLE.search(_GIVEN_NUMBERS.sub("", label)) or _OTHER_LAYOUT.search(label) or 'json' in label.casefold():
             return
-        if _NUMBER.search(label):
-            digits = r'[+-]?[0-9]+' if re.search(r'整数|\binteger\b', label, re.I) else r'[+-]?[0-9]+(?:\.[0-9]+)?'
-            return ReplyRequirement(label, lambda text, _: bool(re.fullmatch(digits, text)), request)
+        if number := _NUMBER.search(label):
+            integer = number["integer"]
+            digits = r'[+-]?[0-9]+' if integer else r'[+-]?[0-9]+(?:\.[0-9]+)?'
+            return ReplyRequirement(label, lambda text, _: bool(re.fullmatch(digits, text)), request,
+                                    "整数" if integer else "数值")
         if _LABEL.search(label):
             def single(text, _):
                 return (bool(text) and not re.search(r'[\r\n。！？；：]|:\s', text)
@@ -166,7 +175,7 @@ def _clauses(sentences):
         if sentence.startswith(('关于', '对于')):
             # Preserve the topic marker. "关于修改" is a reference, not a direct order.
             sentence = sentence[:2] + ' ' + sentence[2:].replace('，', ' ', 1).lstrip()
-        for part in _split(sentence, r'，(?!以\w{1,10}为单位|用阿拉伯数字|如果|若|假如|\w{0,6}才)'):
+        for part in _split(sentence, r'，(?!以\w{1,10}为单位|用(?:阿拉伯数字|整数)|如果|若|假如|\w{0,6}才)'):
             if re.match(r'^(?:如果|若|假如|例如|比如|if\b|for example\b)', part, re.I):
                 break
             yield part
@@ -358,7 +367,16 @@ class DeliveryScope:
     def admit(self, text: str, *, continuation=False, ref=None):
         """Only original user turns contribute requirements. Corrections share one delivery."""
         sentences = list(_sentences(text))
-        clauses = list(_clauses(sentences))
+        clauses, replies = [], []
+        for sentence in sentences:
+            parts = list(_clauses((sentence,)))
+            clauses.extend(parts)
+            # Input values can precede the requested result and unit. Keep
+            # such a question intact without joining distinct file actions.
+            if len(parts) > 1 and _VALUE.fullmatch(sentence) and _NUMBER.search(sentence) and _GIVEN_NUMBERS.search(sentence):
+                replies.append(sentence)
+            else:
+                replies.extend(parts)
         cancelled = any(_CANCEL.match(c) and not _CANCEL_VERIFY.match(c) for c in clauses)
         if cancelled:
             self.reserved.pop('user', None)
@@ -387,6 +405,11 @@ class DeliveryScope:
             self.summary_requested = bool(_SUMMARY.search(text))
         elif continuation and self.batch:
             self.batch[0].add(ref)
+        for phrase in replies:
+            if requirement := _reply_requirement(phrase, self.batch, text):
+                self.reply = requirement
+            elif _CANCEL_REPLY.search(phrase) or (self.reply and self.reply.request and _OTHER_LAYOUT.fullmatch(phrase)):
+                self.reply = None
         for clause in clauses:
             base = self.root
             if (m := _VERIFY.search(clause)) and m.end() == len(clause):
@@ -395,10 +418,6 @@ class DeliveryScope:
                     self.commands.add(m[1].strip())
             elif _CANCEL_VERIFY.fullmatch(clause):
                 self.commands.clear()
-            if requirement := _reply_requirement(clause, self.batch, text):
-                self.reply = requirement
-            elif _CANCEL_REPLY.search(clause):
-                self.reply = None
             self._final_folder(clause, base)
             if event := _event(clause):
                 if event.startswith("after "):

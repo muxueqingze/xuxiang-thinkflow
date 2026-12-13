@@ -37,6 +37,9 @@ _DIRECT_INVOCATION = re.compile(rf"[ \t]*{_LITERAL_WORD}(?:[ \t]+{_LITERAL_WORD}
 
 
 def direct_arguments(cmd):
+    # Merging stderr leaves the program, arguments and exit status unchanged.
+    # Ignore only a standalone trailing merge, never a pipe or a file redirect.
+    cmd = re.sub(r"[ \t]+2>&1[ \t]*\Z", "", cmd)
     if not _DIRECT_INVOCATION.fullmatch(cmd):
         return ()
     args = shlex.split(cmd, posix=os.name != "nt")
@@ -432,7 +435,7 @@ class DeliveryChecks:
         observed = {}
         versions = {}
         work = set()
-        diagnostics = set()
+        diagnostics = {}
         changed_at = process_at = -1
         for index, item in enumerate(context.records):
             if item.request_ref not in refs:
@@ -465,10 +468,10 @@ class DeliveryChecks:
                     continue
             # A project investigation can yield new evidence before the first test.
             # Compare stored output content, not command IDs or progress messages.
-            if ((self.scope.guides or self.scope.batch) and item.status == "success"
-                    and item.tool in ("read", "grep", "python", "bash") and item.stdout):
+            if (item.status == "success" and item.stdout and (item.tool in ("read", "grep", "glob", "list_files")
+                    or (item.tool in ("python", "bash") and (self.scope.guides or self.scope.batch)))):
                 if output := context.output_index.get(item.output_refs.get("stdout")):
-                    diagnostics.add(output)
+                    diagnostics[output] = item.evidence_ref
             # A failing generator can already have changed files. Keep denials
             # until superseded, but never carry earlier success across a change.
             if affects_workspace(item.tool) and (item.status == "success" or
@@ -498,25 +501,38 @@ class DeliveryChecks:
                 if current == before:
                     del missing[argv]
         key = ("commands", "")
-        if work - self.check_evidence:
+        gaps = list(missing.values())
+        self.gaps = frozenset(missing)
+        if work - self.check_evidence or (key in self.requested_fixes and self.gaps < self.requested_fixes[key][0]):
             self.used_diagnostic = False
             self.requested_fixes.pop(key, None)
-        elif key in self.requested_fixes and not self.used_diagnostic and diagnostics - self.check_evidence:
-            # One investigation can help the next repair. Changing stdout alone
-            # cannot keep the same outstanding test alive indefinitely.
-            self.used_diagnostic = True
-            self.requested_fixes.pop(key)
-        self.check_evidence.update(work, diagnostics)
-        self.gaps = frozenset(missing)
-        return list(missing.values()), denied
+            self.check_evidence.update(diagnostics)
+        elif key in self.requested_fixes and not self.used_diagnostic and missing and not denied:
+            # A discovery may precede the first stall. Point to its actual receipt
+            # once, until a new file version or test failure advances the work.
+            ref = next((diagnostics[k] for k in reversed(diagnostics) if k not in self.check_evidence), None)
+            if ref:
+                self.used_diagnostic = True
+                self.requested_fixes.pop(key)
+                gaps.append(f"已有调查结果 {ref}，仍缺实际操作或验收，请从这里继续")
+        self.check_evidence.update(work)
+        return gaps, denied
 
     def reply_gap(self, answer):
         requirement = self.scope.reply
         count = len(self.cohort) if self.cohort is not None else None
         value = (answer or "").strip()
         if not requirement.accepts(value, count):
+            if requirement.number_kind:
+                # Removing an ambiguity advances a repair once. Never select
+                # a candidate number or rewrite the model's own transcript.
+                single = len(re.findall(r"[0-9]+(?:\.[0-9]+)?", value)) == 1
+                self.gaps = frozenset(("format",) if single else ("format", "count"))
+                return (f"只答{requirement.description}。需要单个{requirement.number_kind}，使用阿拉伯数字，"
+                        "不带单位、标签或解释。只修正答复，不要重放已完成的操作。")
             return f"只回复{requirement.description}。不要附带解释，也不要重放已完成的操作。"
-        if self.cell is not None and self.cell != value:
+        # A unit-bearing cell cannot be the exact answer to a digits-only request.
+        if self.cell is not None and requirement.accepts(self.cell, count) and self.cell != value:
             return f"答复与已核对表格中指定编号的字段不符。只回复{requirement.description}，不要重复修改文件。"
 
     @property

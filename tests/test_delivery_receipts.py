@@ -4,6 +4,7 @@ import os
 from unittest.mock import AsyncMock
 
 from src import Command
+from src.delivery import direct_arguments
 from tests.decision_fixture import DecisionFixture, WRITE, SUCCESS, FIXED
 from tests.stream_fixtures import Stream, choice, native, plan, steering, tag
 
@@ -27,6 +28,56 @@ class NamedVerificationTests(DecisionFixture):
         self.assertIn(self.cmd, json.dumps(self.bodies[2]))
         self.assertEqual([r.tool for r in agent.context.records], ["bash", "write", "bash"])
         self.assertEqual([r.exit_code for r in agent.context.records if r.tool == "bash"], [0, 0])
+
+    async def test_merged_stderr_keeps_only_the_same_direct_invocation(self):
+        for status in (0, 1):
+            cmd = self.cmd if status == 0 else self.cmd + " unknown_test"
+            call = f'<tf-bash id="1" cmd="{cmd} 2>&1"/>'
+            a = await self.setup_agent([call], ["Done."], ["Still done."])
+            await a.run(f"运行 `{cmd}` 验收。")
+            self.assertEqual([r.exit_code for r in a.context.records], [status])
+            if status:
+                self.assertIn("exit_code=1", a.last_error)
+            else:
+                self.assertEqual(a.last_answer, "Done.")
+                self.assertEqual(len(self.bodies), 2)
+        for tail in (' "2>&1"', "2>&1", " 2>&1 | other", " >log", " && other 2>&1", " 2>&1 2>&1"):
+            self.assertNotEqual(direct_arguments(self.cmd + tail), direct_arguments(self.cmd))
+
+    async def test_source_inspection_without_a_guide_can_reach_the_project_test(self):
+        read = '<tf-read id="1" path="test_build.py" />'
+        check = f'<tf-bash id="3" cmd="{self.cmd}" />'
+        a = await self.setup_agent(["Preparing."], [read], ["Read the source."],
+                                   [WRITE + "Saved."], [check], [FIXED])
+        await a.run(f"修好这个项目。运行 `{self.cmd}` 验收。")
+        self.assertEqual(self.answer(), FIXED)
+        self.assertEqual([r.tool for r in a.context.records], ["read", "write", "bash"])
+
+    async def test_discovery_before_a_text_stall_can_supply_one_unused_receipt(self):
+        files = '<tf-list_files id="1"/>'
+        find = '<tf-glob id="2">{"pattern":"*.py"}</tf-glob>'
+        check = f'<tf-bash id="3" cmd="{self.cmd}"/>'
+        a = await self.setup_agent([files], [find], ["I will read the files."], ["I will check."],
+                                   [check], [FIXED])
+        await a.run(f"运行 `{self.cmd}` 验收。")
+        self.assertEqual(self.answer(), FIXED)
+        self.assertEqual([r.tool for r in a.context.records], ["list_files", "glob", "bash"])
+        self.assertIn("receipt:2", self.bodies[4]["messages"][-1]["content"])
+
+        b = await self.setup_agent([files], ["I will check."], ["Soon."], ["Soon."])
+        await b.run(f"运行 `{self.cmd}` 验收。")
+        self.assertEqual(b.stopped_reason, "incomplete_response")
+        self.assertEqual(len(self.bodies), 4)
+        self.assertEqual(self.answer(), "")
+
+    async def test_rereading_the_same_source_does_not_turn_into_progress(self):
+        read = '<tf-read id="1" path="test_build.py" />'
+        a = await self.setup_agent(["Preparing."], [read], ["Looking."], [read.replace('"1"', '"2"')],
+                                   ["Still looking."])
+        await a.run(f"运行 `{self.cmd}` 验收。")
+        self.assertEqual(a.stopped_reason, "incomplete_response")
+        self.assertEqual(len(self.bodies), 5)
+        self.assertEqual(self.answer(), "")
 
     async def test_sentence_punctuation_in_test_arguments_and_a_joined_request(self):
         cmd = self.python + " -B -m unittest discover -s . -q"
@@ -312,6 +363,19 @@ class NamedVerificationTests(DecisionFixture):
         self.assertEqual([r.exit_code for r in agent.context.records], [1, 1])
         self.assertEqual(len(self.bodies), 5)
         self.assertEqual(self.answer(), "")
+
+    async def test_smaller_test_gap_does_not_consume_the_next_investigation(self):
+        files = '<tf-list_files id="1"/>'
+        first = f'<tf-bash id="2" cmd="{self.python} -V"/>'
+        read = '<tf-read id="3" path="test_build.py" />'
+        second = f'<tf-bash id="4" cmd="{self.cmd}"/>'
+        a = await self.setup_agent([files], ["Checking."], [first], ["First check passed."],
+                                   [read], ["Read the second check."], [second], [FIXED])
+        await a.run(f"运行 `{self.python} -V` 验收。运行 `{self.cmd}` 验收。")
+        self.assertEqual(self.answer(), FIXED)
+        self.assertNotIn("receipt:1", self.bodies[4]["messages"][-1]["content"])
+        self.assertIn("receipt:3", self.bodies[6]["messages"][-1]["content"])
+        self.assertEqual([r.tool for r in a.context.records], ["list_files", "bash", "read", "bash"])
 
     async def test_two_checks_allow_repair_of_only_the_unsatisfied_one(self):
         cmds = [self.python + " -V", self.cmd]
@@ -644,6 +708,104 @@ Path("ok.txt").write_bytes(b'early')</tf-python>"""
                 self.assertEqual((self.root / f"{i}.txt").read_bytes(), b'passed')
                 self.assertEqual([m["content"] for m in agent.messages if m.get("_thinkflow_rejected")], [wrong])
 
+    async def test_duration_and_unit_answers_must_be_single_numbers(self):
+        for task, wrong, right in [
+            ("最后只答新的截单分钟数。", "新的截单分钟数是 1065。", "1065"),
+            ("只回复总耗时，以毫秒为单位。", "总计 14.3 毫秒。", "14.3"),
+            ("只答剩余分钟数，用整数。", "还有 20 分钟。", "20"),
+        ]:
+            a = await self.setup_agent([wrong], [right])
+            await a.run(task)
+            self.assertEqual(a.last_answer, right)
+            self.assertEqual(self.answer(), right)
+            self.assertIn("不带单位", json.dumps(self.bodies[1], ensure_ascii=False))
+
+    async def test_reply_layout_in_the_same_or_later_clause_takes_precedence(self):
+        for task, text in [
+            ("只答剩余分钟数，用整数，带单位。", "20 分钟"),
+            ("只答带单位的剩余分钟数，用整数。", "20 分钟"),
+            ("只答总耗时，以毫秒为单位，保留单位。", "14.3 毫秒"),
+            ("只答超时秒数，用逗号分隔。", "10, 20"),
+            ("只答截单分钟数，按行输出。", "1065\n1125"),
+            ("只答每条任务的分钟数。", "10\n20"),
+            ("只答各阶段的超时秒数，用整数。", "60，90"),
+            ("只答全部工单的等待天数。", "2、5"),
+            ("只答这 3 组测试的耗时，以毫秒为单位。", "15、17、24"),
+            ("只答最小/最大分钟数。", "4/16"),
+        ]:
+            with self.subTest(task=task):
+                a = await self.setup_agent([text])
+                await a.run(task)
+                self.assertEqual(self.answer(), text)
+                self.assertEqual(len(self.bodies), 1)
+
+    async def test_integer_is_a_requested_format_not_a_word_in_the_question(self):
+        for task in ("最后只答非整数分钟数。", "只答该整数对应的耗时，以毫秒为单位。", "只答除以整数后的秒数。"):
+            with self.subTest(task=task):
+                a = await self.setup_agent(["14.3"])
+                await a.run(task)
+                self.assertEqual(a.last_answer, "14.3")
+        for task in ("只答续费分值，用整数表示。", "只答剩余分钟数，用整数即可。", "只答秒数，用整数输出。",
+                     "最后只答一个整数。源表用逗号分隔。"):
+            with self.subTest(task=task):
+                a = await self.setup_agent(["1.5"], ["2"])
+                await a.run(task)
+                self.assertEqual(self.answer(), "2")
+
+    async def test_cell_evidence_has_to_match_the_requested_representation(self):
+        for unit in (" 分钟", ""):
+            path = self.root / "schedule.csv"
+            path.write_bytes(("id,分钟数\nA1,10" + unit + "\n").encode())
+            old, new = "A1,10" + unit, "A1,20" + unit
+            edit = f'<tf-edit id="2" path="schedule.csv"><old>{old}</old><new>{new}</new></tf-edit>'
+            a = await self.setup_agent(['<tf-read id="1" path="schedule.csv"/>'],
+                                       [edit + ("20 分钟" if unit else "21")], ["20"])
+            await a.run("把 A1 的时长改为 20 分钟。最后只答 A1 的分钟数。")
+            self.assertEqual(self.answer(), "20")
+            self.assertEqual([r.tool for r in a.context.records], ["read", "edit"])
+            self.assertEqual(path.read_bytes(), ("id,分钟数\n" + new + "\n").encode())
+
+    async def test_number_lists_in_the_question_do_not_cancel_a_scalar_result(self):
+        for task, text, answer in [
+            ("最后只答营业从 500 到 600，预约分别是 550 到 590、510 到 570 的剩余空闲分钟数，用整数。",
+             "空闲为 500 到 510 和 590 到 600。\n\n20", "20"),
+            ("只答分值分别为 12、14、18 的平均值，用整数表示。", "合计 44，四舍五入后为 15。", "15"),
+            ("只答开始时间为 12，结束时间为 40 的时长，以秒为单位。", "时长 28 秒。", "28"),
+        ]:
+            with self.subTest(task=task):
+                a = await self.setup_agent([text], [answer])
+                await a.run(task)
+                self.assertEqual(self.answer(), answer)
+                self.assertEqual(len(self.bodies), 2)
+
+    async def test_result_lists_and_separate_actions_survive_numbered_inputs(self):
+        a = await self.setup_agent(["6，7"])
+        await a.run("只答时长分别为 360、420 的两段分钟数，用整数。")
+        self.assertEqual(self.answer(), "6，7")
+        b = await self.setup_agent(["3"], [WRITE + "3"])
+        await b.run("只答结果，创建 ok.txt，最后只答整数。")
+        self.assertEqual(self.out.read_bytes(), b"passed")
+        self.assertEqual(self.answer(), "3")
+
+    async def test_a_narrower_number_can_drop_its_unit_without_replaying_work(self):
+        for protocol in ("openai", "anthropic"):
+            a = await self.setup_agent([WRITE.replace("ok.txt", protocol) + "超重 401 克的续费为 220 分。"],
+                                       ["220 分"], ["220"], protocol=protocol)
+            await a.run("最后只答超重 401 克的续费分值。")
+            self.assertEqual(a.last_answer, "220")
+            self.assertEqual(self.answer(), "220")
+            self.assertEqual([r.tool for r in a.context.records], ["write"])
+            self.assertEqual(len(self.bodies), 3)
+
+    async def test_ambiguous_numbers_are_never_selected_or_retried_indefinitely(self):
+        for before, after in [("650，7200", "7200 和 650"), ("220 分", "应收 220 分。"),
+                              ("650，7200", "没有结论")]:
+            a = await self.setup_agent([before], [after])
+            await a.run("最后只答预览环境的新门槛，以分为单位。")
+            self.assertEqual(a.stopped_reason, "incomplete_response")
+            self.assertEqual(self.answer(), "")
+            self.assertEqual(len(self.bodies), 2)
+
     async def test_explicit_reply_after_a_tool_survives_length_and_optional_prose(self):
         expected = '{"id":1,"state":"ok"}'
         for length in (False, True):
@@ -663,6 +825,9 @@ Path("ok.txt").write_bytes(b'early')</tf-python>"""
             ("只回复一个整数。", "-135"),
             ("只回复调整后的数值。", "0.75"),
             ("只回答两个整数，分两行。", "3\n7"),
+            ("只答设备甲与设备乙的分钟数。", "10、20"),
+            ("只答甲及乙的小时数。", "1，2"),
+            ("只答前后两段的秒数。", "45\n53"),
             ("只回复每个项目的姓名。", "周一\n张二"),
             ("只回复前 3 名。", "1. 张三\n2. 李四\n3. 王五"),
             ("只回复以逗号分隔的数字。", "1, 2, 3"),
