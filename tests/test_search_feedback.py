@@ -3,7 +3,6 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import httpx
 
@@ -46,8 +45,8 @@ class SearchFeedback(unittest.IsolatedAsyncioTestCase):
                 config=ProviderConfig(base_url='https://fixture.invalid', model='fixture', max_tokens=1024,
                             format='anthropic' if wire=='anthropic' else 'openai',enable_native_tools=wire!='text')
                 client=httpx.AsyncClient(base_url=config.base_url,transport=httpx.MockTransport(receive))
-                with patch.object(AgentLoop, '_new_http_client', return_value=client):
-                    a=AgentLoop(AgentConfig(cwd=str(self.root),provider=config),event_sink=lambda _:None)
+                a=AgentLoop(AgentConfig(cwd=str(self.root),provider=config),event_sink=lambda _:None)
+                a.client = client
                 self.addAsyncCleanup(a.close)
                 await a.run('Find a value.')
                 self.assertEqual(len(requests),2)
@@ -76,8 +75,8 @@ class SearchFeedback(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(a.executor.has_pending_reads)
             return script.pop(0)
         client=httpx.AsyncClient(base_url='https://fixture.invalid', transport=httpx.MockTransport(receive))
-        with patch.object(AgentLoop, '_new_http_client', return_value=client):
-            a=AgentLoop(AgentConfig(cwd=str(self.root),provider=ProviderConfig(model='fixture')),event_sink=lambda _:None)
+        a=AgentLoop(AgentConfig(cwd=str(self.root),provider=ProviderConfig(model='fixture')),event_sink=lambda _:None)
+        a.client = client
         self.addAsyncCleanup(a.close)
         await a.run('Find and change.')
         self.assertEqual([r.status for r in a.context.records],['success','conflict','success'])

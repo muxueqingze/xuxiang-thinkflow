@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -10,7 +11,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .changes import content_revision, read_optional_bytes
+from .context_budget import clip_excerpt
 from .executor import ExecutionResult
+from .parser import FILE_WRITES
 
 
 _SCRIPT_RUNNERS = {
@@ -38,6 +41,8 @@ def executed_script(cmd: str, cwd: str) -> Path | None:
         args = [arg.removeprefix('"').removesuffix('"') for arg in args]
     executable = Path(args[0])
     runner = os.path.normcase(executable.name).removesuffix(".exe")
+    if re.fullmatch(r"python3\.[0-9]+", runner):
+        runner = "python3"
     if executable.suffix.lower() in _SCRIPT_RUNNERS:
         # POSIX shells search PATH for bare names. cmd directly invokes batch files.
         if os.name == "nt" and executable.suffix.lower() not in {".bat", ".cmd"}:
@@ -69,10 +74,22 @@ def executed_script(cmd: str, cwd: str) -> Path | None:
     return None
 
 
-def package_projects(cwd: str, changed_paths: set[Path]) -> list[Path]:
+def _declares_build(project: Path) -> bool:
+    try:
+        package = json.loads((project / "package.json").read_text(encoding="utf-8-sig"))
+    except (ValueError, OSError):
+        # Invalid manifests must still reach npm for a real diagnostic and repair.
+        return True
+    scripts = package.get("scripts", {}) if isinstance(package, dict) else None
+    return not isinstance(scripts, dict) or "build" in scripts
+
+
+def package_projects(cwd: str, changed_paths: set[Path], *, failed=()) -> list[Path]:
+    """Build changed packages before failed ancestors that depend on their output."""
     root = Path(cwd).resolve()
     projects = set()
-    for path in changed_paths:
+    affected = {parent for parent in failed if any(path.is_relative_to(parent) for path in changed_paths)}
+    for path in changed_paths | affected:
         if not path.is_relative_to(root):
             continue
         directory = path if path.is_dir() else path.parent
@@ -84,7 +101,7 @@ def package_projects(cwd: str, changed_paths: set[Path]) -> list[Path]:
             if directory == root:
                 break
             directory = directory.parent
-    return sorted(projects)
+    return sorted(filter(_declares_build, projects), key=lambda path: (-len(path.parts), path))
 
 
 @dataclass
@@ -110,12 +127,7 @@ class VerificationResult:
                 lines.extend(("--- stdout ---", result.stdout))
             if result.stderr:
                 lines.extend(("--- stderr ---", result.stderr))
-        text = "\n".join(lines)
-        if len(text) <= max_chars:
-            return text
-        head = max_chars // 2
-        tail = max_chars - head - 80
-        return text[:head] + f"\n...[THINKFLOW DELIVERY FEEDBACK CLIPPED {len(text) - max_chars} CHARS]...\n" + text[-tail:]
+        return clip_excerpt("\n".join(lines), max_chars, label="THINKFLOW DELIVERY FEEDBACK")
 
 
 async def verify_delivery(project_dir: Path, run: Callable[[str, Path], Awaitable[ExecutionResult | None]]
@@ -143,11 +155,28 @@ class DeliveryChecks:
         self.scripts: dict[Path, str] = {}
         self.verified_scripts: dict[Path, str] = {}
         self.prompted_scripts: dict[Path, str] = {}
+        self.response_effects: set[str] = set()
+        self.prompted_without_progress = False
+
+    @property
+    def awaiting_response(self) -> bool:
+        return self.prompted_without_progress or bool(self.response_effects)
+
+    def request_response(self, effects: set[str], *, empty: bool) -> bool:
+        """Accept each new effect once. Only a genuinely empty reply gets a fresh prompt."""
+        if effects - self.response_effects:
+            self.response_effects.update(effects)
+            self.prompted_without_progress = False
+        elif self.prompted_without_progress or (self.response_effects and not empty):
+            return False
+        else:
+            self.prompted_without_progress = True
+        return True
 
     def observe(self, name: str, arguments: dict, result: ExecutionResult, *, cwd: str, builds: bool, scripts: bool):
         if not result.success:
             return
-        if name in {"write", "append", "edit", "copy", "touch", "mkdir"}:
+        if name in FILE_WRITES:
             path = Path(result.path).resolve()  # Executor returns the actual destination, including for copy.
             if self.revisions.get(path) != result.revision:
                 self.revisions[path] = result.revision
@@ -174,7 +203,8 @@ class DeliveryChecks:
         return changed
 
     def script_feedback(self) -> str:
+        python = "python" if os.name == "nt" else "python3"
         paths = "\n".join(f"- {path}" for path in self.scripts)
         return ("[THINKFLOW DELIVERY VERIFY REQUIRED — 可运行脚本等待验证]\n"
-                f"{paths}\n请核对脚本当前版本。用 bash 工具逐个直接运行以上文件，例如 python \"脚本路径\" 或 node \"脚本路径\"。"
-                "每次调用只运行一个脚本；失败后根据回执修复并重新运行。")
+                f"{paths}\n请核对脚本当前版本。用 bash 工具逐个直接运行以上文件，例如 {python} \"脚本路径\" 或 node \"脚本路径\"。"
+                "每次调用只运行一个脚本。失败后根据回执修复并重新运行。")

@@ -29,10 +29,12 @@
         "max_summary_chars": 16000,
         "max_item_chars": 900,
         "max_input_tokens": 0,
-        "keep_recent_tokens": 0
+        "keep_recent_tokens": 0,
+        "prior_attachment_chars": 8000
     },
     "tool_protocol": {
-        "allow_legacy_tags": false
+        "allow_legacy_tags": false,
+        "require_final_response": true
     },
     "interfaces": {
         "web": {
@@ -61,31 +63,13 @@
             "max_list_chars": 8000,
             "max_body_chars": 24000
         },
-        "custom_tools": []
+        "custom_tools": [],
+        "plugins": []
     },
     "security": {
         "profile": "balanced",
-        "allowed_roots": [
-            "."
-        ],
-        "allow_sensitive_paths": false,
-        "bash_policy": "safe",
-        "approval_mode": "auto",
         "bash_timeout_seconds": 120,
-        "max_bash_output_chars": 80000,
-        "env_passthrough": [
-            "PATH",
-            "PATHEXT",
-            "SystemRoot",
-            "WINDIR",
-            "COMSPEC",
-            "HOME",
-            "USERPROFILE",
-            "TEMP",
-            "TMP",
-            "SHELL",
-            "TERM"
-        ]
+        "max_bash_output_chars": 80000
     },
     "delivery_verify": false,
     "auto_verify_runnable_artifacts": false,
@@ -98,5 +82,7 @@
     "max_run_turns": 40,
     "max_run_seconds": 1800,
     "native_tools": [],
-    "disabled_native_tools": []
+    "disabled_native_tools": [],
+    "anthropic_prompt_cache": false,
+    "max_consecutive_failures": null
 }

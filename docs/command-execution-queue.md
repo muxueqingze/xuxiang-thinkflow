@@ -1,95 +1,30 @@
-# ThinkFlow Command Execution Queue
+# 流中命令的执行顺序
 
-## Purpose
+模型可以在一次响应里连续写入多个文件，再发出检查命令。前面的操作成功时生成继续，文件仍按模型给出的顺序落盘。一次响应里的独立信息工具可以合批回传结果。
 
-ThinkFlow parses executable `<tf-*>` tags from a streaming model response. The model can emit text much faster than tools can safely run, so parsed commands must not be handed to the executor as independent background tasks.
+## 从流到回执
 
-The execution queue preserves ThinkFlow's core contract:
+1. [StreamingParser](../src/parser.py) 分别解析推理和可见文本里的完整命令。未闭合的条件不能被另一个通道的操作超越。Markdown 示例由文本过滤器识别。
+2. [AgentLoop._dispatch_channel](../src/agent_loop.py) 把已解析的命令交给本次响应的 [CommandExecutionQueue](../src/command_queue.py)。队列按到达顺序执行，一次只运行一条。队列清空后工作协程退出，下一批命令到达时再启动。
+3. 审批、宿主写入条件、工具注册及文件版本在现有调用路径中检查。执行器返回结构化结果，账本保存工具参数、归属、状态、内容指纹和可用的输出引用。
+4. 到达反馈边界时 `drain()` 等待同一队列。取消时 `abort()` 先等待正在执行的操作结算，再记录仍排队的命令已跳过。会话在落盘前后分别记录意图与结果。
+5. [ReplyDelivery](../src/reply_delivery.py) 暂存有待确认的文字。用户可见的进度和已确认的最后答复分开。失败操作后紧随的成功断言不会作为结果交付。
 
-- The parser accepts only complete, valid commands.
-- The dispatcher keeps command order exactly as the model emitted it.
-- The executor receives only `Command` objects, never raw model text.
-- Tool bodies remain part of the command ledger/global context.
-- Fast model output creates queue depth, not concurrent dependent side effects.
+## 一批命令在何处停下
 
-## Components
+| 事件 | 后续行为 |
+|---|---|
+| 连续的可预测操作成功 | 继续生成，按序执行，延迟交付回执 |
+| 独立信息查询失败 | 仍可完成同批后续独立查询。遇到依赖操作时跳过它和余下操作 |
+| 写入、命令或条件失败 | 后续已入队命令记为 `skipped`，保留已完成的效果 |
+| 结果不确定 | 立即停止该批次，保留 `unknown`，接续前核对实际状态 |
+| 显式 `need_result` 或注册时声明 `confirm` | 前序结算后执行到该边界，忽略同一分片中已经解析出的后续操作并记录跳过原因 |
+| 首个原生调用出现 | 先结算其前已闭合的文本命令。原生批次之后同一响应中的文本命令不得抢跑 |
 
-### Parser
+例如 `read A` 失败后，可以继续读取独立的 B。接下来的 `edit C` 依赖这一批信息，会被跳过。即使再跟着 `read D`，它也不能越过被跳过的修改。模型收到结果后，仍需执行的操作应使用新编号。
 
-`StreamingParser` scans the stream and emits complete `Command` objects. It owns syntax validation, id validation, required attributes, duplicate-id rejection, and incomplete-tag detection.
+原生工具和文本命令共用 `CommandBatch` 的失败规则。原生协议保留调用与结果的配对，文本命令走流中队列。混合响应、截断、重复编号和反馈格式见 [PROTOCOL.md](../PROTOCOL.md)。
 
-If parsing fails, the current model turn is interrupted and a parser error is injected into the next API call. Commands already accepted before the parser error keep their normal ledger receipts.
+## 长会话
 
-### Dispatcher
-
-`AgentLoop._dispatch_text_commands()` is the boundary between parsing and execution. It does not parse raw text. It receives parser-approved `Command` objects and either:
-
-- enqueues normal commands into `CommandExecutionQueue`, or
-- waits for the queue barrier before executing a `need_result=true` command.
-
-### CommandExecutionQueue
-
-`CommandExecutionQueue` is a single-worker FIFO queue.
-
-Rules:
-
-- One command runs at a time.
-- Commands execute in stream order.
-- `barrier()` waits for all commands enqueued so far.
-- `close()` drains the queue at turn end.
-- The first failed command becomes the queue failure result.
-- After a failure, later queued commands are recorded as `status="skipped"` and are not executed.
-- Skipped commands are cancellation receipts, not side effects.
-
-This prevents dependency races such as:
-
-```xml
-<tf-bash id="1" cmd="npm install" />
-<tf-bash id="2" cmd="npm run build" />
-```
-
-The model may output both tags in one fast stream chunk, but `npm run build` cannot start until `npm install` has finished successfully. If `npm install` fails, `npm run build` is recorded as skipped and never runs.
-
-## Transaction Feedback
-
-Command tags are executable protocol, not durable assistant prose:
-
-- commands emitted in the thinking/reasoning stream are parsed but are not stored as assistant messages;
-- commands emitted in the visible text fallback are stripped from assistant history before the message is saved;
-- the next model call learns tool state from ThinkFlow's injected ledger/error messages, not from raw command tags in assistant history.
-
-Therefore the queue must report transaction boundaries explicitly. When a queued command fails, the failure feedback includes:
-
-- commands that completed before the failure (`success` ledger entries),
-- the failed command (`failed`),
-- commands that had already been emitted and queued but were not executed (`skipped`).
-
-The model should treat skipped commands as abandoned patches: they produced no side effects and must be re-planned with new ids if still needed.
-
-### Executor
-
-`Executor` performs the actual side effect for each command. It does not know about stream buffering or parser state. It reports `ExecutionResult`, and the context ledger records the result with flow/risk/hash/summary and tool body where applicable.
-
-## Blocking Semantics
-
-`need_result=true` is a barrier:
-
-1. Wait for all earlier queued commands.
-2. If any earlier command failed, interrupt with `tool_failed`.
-3. Execute the result-bearing command.
-4. Inject the result into the next model call.
-
-Information-bearing tools such as `tf-read` are also treated as blocking by flow metadata, so successful output can be injected automatically when required by the agent loop.
-
-## Cache Semantics
-
-The queue does not remove command bodies from context. Tool outputs and write/edit bodies remain in the command ledger because they are part of ThinkFlow's global context design.
-
-Cost control should come from cache-friendly request layout:
-
-- stable system prompt,
-- stable historical prefix,
-- dynamic runtime state appended at the request tail,
-- error feedback appended after the cached prefix.
-
-Do not reduce cost by deleting tool bodies from global context.
+观察结果保留在原来的请求位置。下一次请求只投影当前需要的内容，长输出通过 `receipt:N` 或指定通道回取。历史回执能解释做过什么，文件修改仍须满足当前版本和条件。回归入口见 [工具派发](../tests/test_dispatch_contracts.py)、[流边界](../tests/test_stream_wire_boundaries.py) 和 [写入条件](../tests/test_write_conditions.py)。

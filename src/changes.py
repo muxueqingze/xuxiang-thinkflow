@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import tempfile
@@ -22,6 +23,7 @@ import uuid
 from .security import SecurityPolicy
 
 
+_CHANGE_ID = re.compile(r"[0-9a-f]{32}")
 MISSING_REVISION = "missing"
 MAX_SNAPSHOT_BYTES = 1024 * 1024
 MAX_GUARDED_FILE_BYTES = 8 * 1024 * 1024
@@ -142,7 +144,7 @@ class ChangeStore:
         return Path(disk_spelling(target))
 
     def _entry_path(self, change_id: str) -> Path:
-        if not isinstance(change_id, str) or len(change_id) != 32 or any(c not in "0123456789abcdef" for c in change_id):
+        if not isinstance(change_id, str) or not _CHANGE_ID.fullmatch(change_id):
             raise ValueError("invalid_change_id")
         reject_symbolic_path(self.root)
         path = self.root / f"{change_id}.json"
@@ -158,8 +160,11 @@ class ChangeStore:
         if path.stat().st_size > 3 * MAX_SNAPSHOT_BYTES + 64_000:
             raise ValueError("invalid_change_receipt: oversized")
         entry = json.loads(path.read_text(encoding="utf-8"))
-        if entry.get("id") != change_id or entry.get("workspace") != os.path.normcase(str(self.cwd)):
+        if (not isinstance(entry, dict) or entry.get("id") != change_id
+                or entry.get("workspace") != os.path.normcase(str(self.cwd))):
             raise ValueError("invalid_change_receipt: foreign identity")
+        if not isinstance(entry.get("path"), str) or type(entry.get("created_at")) not in (int, float):
+            raise ValueError("invalid_change_receipt: invalid metadata")
         self._target(entry["path"])
         return entry
 
@@ -207,7 +212,13 @@ class ChangeStore:
                     "before": base64.b64encode(before).decode("ascii") if before is not None else None,
                     "after": base64.b64encode(after).decode("ascii") if after is not None else None,
                 }
-            self._save(entry)
+            try:
+                self._save(entry)
+            except ReplacementSyncError:
+                # Only this new private intent was replaced. No workspace
+                # operation can start until begin() actually returns its id.
+                self._entry_path(entry["id"]).unlink(missing_ok=True)
+                raise
             return entry["id"]
 
     def complete(self, change_id: str) -> dict:
@@ -221,10 +232,15 @@ class ChangeStore:
                     raise ValueError("revision_conflict: file changed before receipt completion")
             elif not target.is_dir():
                 raise ValueError("revision_conflict: directory was not created")
-            entry["status"] = "success"
-            entry["completed_at"] = time.time()
-            self._save(entry)
-            return self._metadata(entry)
+            completed = {**entry, "status": "success", "completed_at": time.time()}
+            try:
+                self._save(completed)
+            except ReplacementSyncError:
+                # Replacement was visible but not durably acknowledged. Restore
+                # the intent so the UI cannot offer an unconfirmed rollback.
+                self._save(entry)
+                raise
+            return self._metadata(completed)
 
     @staticmethod
     def _metadata(entry: dict) -> dict:
@@ -245,10 +261,24 @@ class ChangeStore:
         value["expected_revision"] = entry["after_hash"]
         return value
 
-    def list_changes(self) -> list[dict]:
+    def change_ids(self) -> set[str]:
+        """Observe intent creation without reopening every historical file and snapshot."""
         with self.lock:
             reject_symbolic_path(self.root)
-            entries = [self._metadata(self._load(path.stem)) for path in self.root.glob("*.json")]
+            return {p.stem for p in self.root.glob("*.json") if _CHANGE_ID.fullmatch(p.stem)}
+
+    def list_changes(self) -> list[dict]:
+        with self.lock:
+            entries = []
+            for identifier in self.change_ids():
+                try:
+                    entry = self._metadata(self._load(identifier))
+                except (OSError, ValueError, KeyError):
+                    # Do not publish paths or snapshot data from an invalid receipt.
+                    entry = dict(id=identifier, path=f"#{identifier[:8]}", status="unavailable",
+                                 created_at=0, can_diff=False, can_revert=False,
+                                 unavailable_reason="invalid_change_receipt")
+                entries.append(entry)
             return sorted(entries, key=lambda entry: (entry["created_at"], entry["id"]))
 
     def _snapshots(self, entry: dict) -> tuple[bytes | None, bytes | None]:

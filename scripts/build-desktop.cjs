@@ -22,7 +22,7 @@ async function main() {
   const output = path.join(root, 'artifacts', `desktop-${stamp}`);
   const work = path.join(root, 'temp', 'desktop-build', stamp);
   fs.mkdirSync(work, { recursive: true });
-  const python = process.env.THINKFLOW_PYTHON || 'python';
+  const python = require('../bin/python').resolvePython().command;
   // pywinpty loads this executable beside its ConPTY DLL.
   const openConsole = execFileSync(python, [
     '-X', 'utf8', '-c', 'from pathlib import Path; import winpty; print(Path(winpty.__file__).with_name("OpenConsole.exe"))',

@@ -39,12 +39,6 @@ class DecisionFixture(unittest.IsolatedAsyncioTestCase):
             if on_event:
                 on_event(event)
 
-        a = create_agent(dict(base_url="https://fixture.invalid", model="offline", max_tokens=4096,
-                              provider=protocol, context={"enabled": False}, **config),
-                         cwd=str(self.root), event_sink=sink)
-        self.addAsyncCleanup(a.close)
-        await a.client.aclose()
-
         def receive(request):
             self.bodies.append(json.loads(request.content))
             reply = scripts[len(self.bodies) - 1]
@@ -55,7 +49,11 @@ class DecisionFixture(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, text=f"data: {data}\n\ndata: [DONE]\n\n")
             return httpx.Response(200, stream=Wire(reply, protocol))
 
-        a.client = httpx.AsyncClient(base_url="https://fixture.invalid", transport=httpx.MockTransport(receive))
+        a = create_agent(dict(base_url="https://fixture.invalid", model="offline", max_tokens=4096,
+                              provider=protocol, context={"enabled": False}, **config),
+                         cwd=str(self.root), event_sink=sink,
+                         client_factory=lambda **kwargs: httpx.AsyncClient(**kwargs, transport=httpx.MockTransport(receive)))
+        self.addAsyncCleanup(a.close)
         return a
 
     def answer(self):
@@ -119,6 +117,27 @@ class DecisionChecks(DecisionFixture):
                     self.assertFalse((self.root/"result.txt").exists())
                     self.assertIn("PARSER ERROR", json.dumps(self.bodies[1]))
 
+    async def test_released_channel_must_not_overtake_a_second_partial_check(self):
+        for owner, other in (("reasoning_content", "content"), ("content", "reasoning_content")):
+            for split in (1, 7):
+                with self.subTest(owner=owner, split=split):
+                    frames = Stream(choice({owner: "<tf-c"}), choice({other: CHECK[:split]}),
+                                    choice({owner: "x\n" + WRITE}), choice({other: CHECK[split:]}, "stop"),
+                                    "[DONE]")
+                    a = await self.setup_agent(frames, [FIXED])
+                    await a.run("Check before saving.")
+                    self.assertFalse(self.out.exists())
+                    self.assertIn("interrupted_check", [e.get("kind") for e in self.events])
+                    self.assertEqual(self.answer(), FIXED)
+
+    async def test_disproved_prefixes_release_plain_actions_in_order(self):
+        frames = Stream(choice({"reasoning_content": "<tf-c"}), choice({"content": "<tf-c"}),
+                        choice({"reasoning_content": "x\n" + WRITE}), choice({"content": "x\nDone."}, "stop"))
+        a = await self.setup_agent(frames)
+        await a.run("Save.")
+        self.assertEqual(self.out.read_bytes(), b"passed")
+        self.assertEqual(self.answer(), "<tf-cx\nDone.")
+
     async def test_less_than_and_unrelated_prefix_do_not_swallow_following_action(self):
         for before,after in [('a <',' b'), ('a <',''), ('<tf-c','ategory>')]:
             with self.subTest(before=before,after=after):
@@ -130,6 +149,16 @@ class DecisionChecks(DecisionFixture):
                 await a.run("Write.")
                 self.assertEqual((self.root/target).read_bytes(),b"done")
                 self.assertEqual(self.answer(),SUCCESS)
+
+    async def test_absent_extension_cannot_confirm_a_claim_about_its_effect(self):
+        call = choice({"tool_calls": [{"index": 0, "id": "ship", "function": {
+            "name": "publish", "arguments": "{}"}}]})
+        a = await self.setup_agent(Stream(call, choice({"content": SUCCESS}, "tool_calls"), "[DONE]"),
+                                   [FIXED], enable_native_tools=True)
+        await a.run("Use the project extension.")
+        self.assertEqual([r.status for r in a.context.records], ["failed"])
+        self.assertEqual(self.answer(), FIXED)
+        self.assertNotIn(SUCCESS, json.dumps(self.bodies[1]))
 
     async def test_native_failure_drops_unsettled_prose_in_ui_and_model_history(self):
         def drift(event):
@@ -143,6 +172,24 @@ class DecisionChecks(DecisionFixture):
         self.assertFalse((self.root / "result.txt").exists())
         self.assertNotIn(SUCCESS, json.dumps(self.bodies[1]))
         self.assertEqual(self.answer(), FIXED)
+
+    async def test_native_read_cannot_confirm_text_about_a_skipped_write(self):
+        read = choice({"tool_calls": [{"index": 0, "id": "reader", "function": {
+            "name": "read", "arguments": json.dumps({"path": "build.log"})}}]})
+        for action in (WRITE, WRITE.replace(' id="2"', '')):
+            for split in (True, False):
+                with self.subTest(action=action, split=split):
+                    reply = [choice({"content": "Before. " + action})] if split else []
+                    reply.append(choice({"content": ("" if split else "Before. " + action) + SUCCESS}, "tool_calls"))
+                    a = await self.setup_agent(Stream(read, *reply, "[DONE]"), [FIXED], enable_native_tools=True)
+                    await a.run("Read then write.")
+                    self.assertFalse(self.out.exists())
+                    self.assertNotIn(SUCCESS, self.answer())
+                    self.assertNotIn(SUCCESS, json.dumps(self.bodies[1]))
+                    self.assertIn(FIXED, self.answer())
+                    if action == WRITE:
+                        self.assertIn("Before.", self.answer())
+                        self.assertEqual([r.status for r in a.context.records], ["success", "skipped"])
 
     async def test_native_success_follows_the_confirmed_effect(self):
         a = await self.setup_agent(Stream(native_write(None), choice({"content": SUCCESS}, "tool_calls"),
@@ -187,6 +234,31 @@ class DecisionChecks(DecisionFixture):
         self.assertEqual(a.usage.turns[0].commands_executed, 1)
         self.assertEqual(a.messages[-1]["reasoning_content"], append)
 
+    async def test_inline_example_retry_uses_available_native_channel_without_executing_sample(self):
+        literal = json.dumps({"source": WRITE}, ensure_ascii=False)
+        submit = native_write("tool_calls")
+        submit["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+            {"path": "samples.json", "content": literal})
+        a = await self.setup_agent({"reasoning_content": literal, "content": SUCCESS},
+                                   Stream(submit, "[DONE]"), [FIXED],
+                                   enable_native_tools=True, native_tools=["write"])
+        await a.run("Store an example without executing it.")
+        self.assertEqual(self.answer(), FIXED)
+        self.assertFalse(self.out.exists())
+        self.assertEqual((self.root / "samples.json").read_text("utf8"), literal)
+        self.assertEqual([r.id for r in a.context.records], ["write-1"])
+        feedback = self.bodies[1]["messages"][-1]["content"]
+        self.assertIn("原生函数", feedback)
+        self.assertNotIn("请使用完整 tf-* 标签", feedback)
+        self.assertEqual([t["function"]["name"] for t in self.bodies[1]["tools"]], ["write"])
+
+    async def test_parser_retry_respects_empty_tool_set(self):
+        a = await self.setup_agent(["<tf-read/>"], [FIXED], enable_native_tools=True,
+                                   native_tools=["unavailable_tool"])
+        await a.run("Read.")
+        self.assertFalse(self.bodies[1].get("tools"))
+        self.assertIn("请使用完整 tf-* 标签", self.bodies[1]["messages"][-1]["content"])
+
     async def test_prose_in_reasoning_cannot_write_before_check(self):
         self.log.write_bytes(b"ERROR: missing asset\n")
         draft = "如果检查成功可以这样写 " + WRITE + "\n" + CHECK
@@ -215,7 +287,8 @@ class DecisionChecks(DecisionFixture):
             ['<tf-list_files id="2">{}</tf-list_files>'], ["Done."])
         await a.run("List the workspace.")
         self.assertEqual([r.status for r in a.context.records], ["failed", "success"])
-        self.assertIn('{"path":".","recursive":true}', str(self.bodies[1]))
+        self.assertIn('{"path":"src"}', str(self.bodies[1]))
+        self.assertNotIn('"recursive":true', str(self.bodies[1]))
         self.assertIn("build.log", str(self.bodies[2]))
 
     async def test_distinct_ids_preserve_intentional_duplicate_writes(self):
@@ -368,7 +441,7 @@ class DecisionChecks(DecisionFixture):
             a.context.record(cmd, ExecutionResult(True, tool="mkdir"))
             a.context.records[-1].injected = 1
         a.compact()
-        self.assertNotIn("1", a._executed_ids)
+        self.assertNotIn("1", a.to_snapshot()["executed_ids"])
         store = SessionStore(str(self.root / "test.json"))
         store.save(a.to_snapshot(), history=False)
         a.load_snapshot(store.load())

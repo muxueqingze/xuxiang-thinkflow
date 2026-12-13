@@ -3,16 +3,14 @@
 import re
 
 from .deepseek_dsml import QUOTED_INVOKE, QuotedInvoke, calls_opening, code_indented, partial_quoted_invoke
-from .parser import MIXED_TOOL_PREFIX, command_tag_prefixes
+from .parser import MIXED_TOOL_PREFIX, command_tag_pattern, command_tag_prefixes, find_tag_end
 
 
 class _MarkdownCommandStream:
     def __init__(self, allow_legacy_tags: bool, *, visible: bool, plugin_tools: tuple[str, ...], dsml_examples: bool):
         self._visible = visible
         self._tag_prefixes = command_tag_prefixes(allow_legacy_tags, plugin_tools)
-        self._start_re = re.compile(
-            r"<(?P<name>" + "|".join(re.escape(prefix[1:]) for prefix in self._tag_prefixes) + r")(?=\s|/?>)"
-        )
+        self._start_re = command_tag_pattern(self._tag_prefixes)
         self.reset(dsml_examples=dsml_examples)
 
     def feed(self, text: str) -> str:
@@ -193,22 +191,8 @@ class _MarkdownCommandStream:
                 break
             if self._visible:
                 visible.append(text[:match.start()])
-            quote, escaped, end = "", False, None
-            for index in range(match.end(), len(text)):
-                char = text[index]
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif quote:
-                    if char == quote:
-                        quote = ""
-                elif char in ('"', "'"):
-                    quote = char
-                elif char == ">":
-                    end = index
-                    break
-            if end is None:
+            end = find_tag_end(text, match.end()) if ">" in original else -1
+            if end < 0:
                 self._pending_tag = text[match.start():]
                 break
             if not text[match.start():end].rstrip().endswith("/"):
@@ -253,7 +237,7 @@ def visible_response(text: str, *, allow_legacy_tags: bool, plugin_tools: tuple[
     return stream_filter.feed(text) + stream_filter.flush()
 
 
-def strip_command_blocks(text: str, *, allow_legacy_tags: bool, plugin_tools: tuple[str, ...] = (),
+def strip_command_blocks(text: str, *, allow_legacy_tags: bool = False, plugin_tools: tuple[str, ...] = (),
                          dsml_examples=False) -> str:
     visible = visible_response(text, allow_legacy_tags=allow_legacy_tags, plugin_tools=plugin_tools,
                                dsml_examples=dsml_examples)

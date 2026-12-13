@@ -70,6 +70,26 @@ class CommandInboxTests(unittest.IsolatedAsyncioTestCase):
     async def finish(self):
         await asyncio.wait_for(self.service.task, 3)
 
+    async def test_queue_change_publishes_a_single_detached_snapshot(self):
+        service = self.service
+        for method, params in (("pause_queue", {}),
+                               ("submit_input", {"command_id": "one", "session_id": self.session, "prompt": "draft"}),
+                               ("update_input", {"command_id": "one", "action": "edit", "prompt": "edited"}),
+                               ("resume_queue", {})):
+            with self.subTest(method=method), patch.object(service, "sessions", wraps=service.sessions) as scans:
+                events = []
+                service.emit = events.append
+                reply = await service.dispatch(method, params)
+                state = reply["state"] if method == "submit_input" else reply
+                scans.assert_called_once_with()
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["state"], state)
+                self.assertEqual(events[0]["seq"], state["seq"])
+                events[0]["state"]["sessions"].clear()
+                self.assertTrue(state["sessions"])
+        await self.finish()
+        self.assertEqual(self.calls, ["edited"])
+
     async def test_lookup_waits_for_concurrent_attachment_admission(self):
         await self.service.dispatch("pause_queue")
         preparing, release = threading.Event(), threading.Event()
@@ -291,6 +311,34 @@ class CommandInboxTests(unittest.IsolatedAsyncioTestCase):
             await self.service.dispatch("resume_queue")
         self.assertEqual(self.calls, ["Write might have happened"])
 
+    async def test_waiting_controls_cannot_cross_a_session_switch(self):
+        from src.changes import ChangeStore
+
+        store = ChangeStore(self.root / "receipts", self.workspace)
+        self.service.agent.executor = SimpleNamespace(change_store=store)
+        target = self.workspace / "note.txt"
+        change = store.begin(target, "write", b"before", b"after")
+        target.write_bytes(b"after")
+        revision = store.complete(change)["expected_revision"]
+        # Each command is addressed to the session active at submission. A
+        # concurrent attachment read can keep the shared input lock busy.
+        async with self.service._input_lock:
+            waiting = [asyncio.create_task(self.service.dispatch(name, params)) for name, params in (
+                ("revert_workspace_change", {"change_id": change, "expected_revision": revision}),
+                ("pause_queue", {}),
+                ("update_input", {"action": "remove", "command_id": "pending"}),
+            )]
+            await asyncio.sleep(0)
+            self.assertFalse(any(task.done() for task in waiting))
+            await self.service.dispatch("new_session")
+        results = await asyncio.gather(*waiting, return_exceptions=True)
+        self.assertEqual(target.read_bytes(), b"after")
+        self.assertFalse(self.service.queue_paused)
+        self.assertFalse(self.service.journal_path.exists())
+        for result in results:
+            self.assertIsInstance(result, ValueError)
+            self.assertIn("会话已切换", str(result))
+
     async def test_revert_reserves_execution_until_file_mutation_finishes(self):
         entered, release = threading.Event(), threading.Event()
         ordering = []
@@ -302,6 +350,9 @@ class CommandInboxTests(unittest.IsolatedAsyncioTestCase):
                 release.wait(3)
                 ordering.append("revert-finish")
                 return {"id": "restored"}
+
+            def change_ids(self):
+                return set()
 
             def list_changes(self):
                 return [{"id": "restored"}]
@@ -323,6 +374,41 @@ class CommandInboxTests(unittest.IsolatedAsyncioTestCase):
         await self.finish()
         self.assertEqual(ordering, ["revert-start", "revert-finish"])
         self.assertEqual(self.calls, ["After revert"])
+
+    async def test_cancelling_a_revert_keeps_the_reservation_until_commit(self):
+        from src.changes import ChangeStore
+        store = ChangeStore(self.root / "receipts", self.workspace)
+        self.service.agent.executor = SimpleNamespace(change_store=store)
+        path = self.workspace / "note.txt"
+        change = store.begin(path, "write", b"before", b"after")
+        path.write_bytes(b"after")
+        revision = store.complete(change)["expected_revision"]
+        entered, release = threading.Event(), threading.Event()
+        complete = store.complete
+
+        def delayed(identifier):
+            entered.set()
+            release.wait(3)
+            return complete(identifier)
+
+        with patch.object(store, "complete", delayed):
+            revert = asyncio.create_task(self.service.dispatch("revert_workspace_change", {
+                "change_id": change, "expected_revision": revision}))
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            try:
+                for _ in range(2):
+                    revert.cancel()
+                    await asyncio.sleep(0)
+                self.assertFalse(revert.done())
+                with self.assertRaisesRegex(ValueError, "恢复正在进行"):
+                    await self.service.dispatch("new_session")
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await revert
+        self.assertFalse(self.service._unresolved_intents())
+        self.assertEqual(path.read_bytes(), b"before")
+        self.assertEqual([item["status"] for item in store.list_changes()], ["success", "success"])
 
     async def test_failed_ui_revert_receipt_pauses_execution_and_survives_restart(self):
         from src.executor import Executor

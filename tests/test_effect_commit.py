@@ -37,9 +37,9 @@ class EffectCommitTests(unittest.IsolatedAsyncioTestCase):
 
         provider = ProviderConfig(base_url='https://example.test', model='fixture', enable_native_tools=False)
         client = httpx.AsyncClient(base_url=provider.base_url, transport=httpx.MockTransport(receive))
-        with patch.object(AgentLoop, '_new_http_client', return_value=client):
-            agent = AgentLoop(AgentConfig(cwd=str(self.root), provider=provider, max_retries=0),
-                              event_sink=lambda event: None)
+        agent = AgentLoop(AgentConfig(cwd=str(self.root), provider=provider, max_retries=0),
+                          event_sink=lambda event: None)
+        agent.client = client
         self.addAsyncCleanup(agent.close)
         return agent, requests
 
@@ -73,12 +73,27 @@ class EffectCommitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.target.read_bytes(), b'persist')
         self.assertIn('read_required', (await self.executor.execute(command)).error)
 
-    async def test_private_intent_sync_failure_precedes_workspace_replacement(self):
-        self.executor.set_change_store(ChangeStore(self.root / 'receipts', self.root))
-        with patch('src.changes._sync_directory', side_effect=OSError('intent sync failed')):
-            result = await self.executor.execute(Command('1', 'write', path=self.target.name, content='persist'))
-        self.assertEqual(result.status_str, 'failed')
-        self.assertFalse(self.target.exists())
+    async def test_post_replace_peer_write_never_confirms_our_bytes(self):
+        from src.changes import atomic_write_bytes
+
+        def race(path, *args, **kwargs):
+            atomic_write_bytes(path, *args, **kwargs)
+            Path(path).write_bytes(b"from peer")
+
+        for recorded in (False, True):
+            with self.subTest(recorded=recorded):
+                store = ChangeStore(self.root / "receipts", self.root) if recorded else None
+                self.executor.set_change_store(store)
+                target = self.root / ("recorded.txt" if recorded else "direct.txt")
+                command = Command("1", "append", path=target.name, content="user text")
+                with patch("src.executor.atomic_write_bytes", race):
+                    result = await self.executor.execute(command)
+                self.assertEqual(result.status_str, "unknown")
+                self.assertIn("revision_conflict", result.error)
+                self.assertEqual(target.read_bytes(), b"from peer")
+                self.assertIn("read_required", (await self.executor.execute(command)).error)
+                if store:
+                    self.assertEqual(store.list_changes()[0]["status"], "unknown")
 
     async def test_copy_uses_actual_source_revision_and_replaces_old_destination_grant(self):
         await self.executor.read(self.source.name)
@@ -153,3 +168,23 @@ class EffectCommitTests(unittest.IsolatedAsyncioTestCase):
         self.executor.deliver_read_feedback({'old'})
         write = Command('3', 'write', path=self.source.name, content='blind')
         self.assertIn('read_required', (await self.executor.execute(write)).error)
+
+    async def test_private_intent_directory_sync_failure_does_not_publish_an_unknown_change(self):
+        store = ChangeStore(self.root / 'receipts', self.root)
+        self.executor.set_change_store(store)
+        with patch('src.changes._sync_directory', side_effect=OSError('intent sync failed')):
+            result = await self.executor.execute(Command('1', 'write', path=self.target.name, content='persist'))
+        self.assertEqual(result.status_str, 'failed')
+        self.assertFalse(self.target.exists())
+        self.assertEqual(ChangeStore(store.root, self.root).list_changes(), [])
+
+    async def test_failed_completion_sync_preserves_the_unconfirmed_intent(self):
+        store = ChangeStore(self.root / 'receipts', self.root)
+        self.executor.set_change_store(store)
+        with patch('src.changes._sync_directory', side_effect=[None, None, OSError('completion sync failed'), None]):
+            result = await self.executor.execute(Command('1', 'write', path=self.target.name, content='persist'))
+        self.assertEqual(result.status_str, 'unknown')
+        self.assertEqual(self.target.read_bytes(), b'persist')
+        intent, = ChangeStore(store.root, self.root).list_changes()
+        self.assertEqual((intent['id'], intent['status']), (result.change_id, 'unknown'))
+        self.assertFalse(intent['can_revert'])

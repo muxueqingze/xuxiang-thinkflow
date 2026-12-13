@@ -10,7 +10,7 @@ import time
 
 from bench.harness_benchmark_20260929.adapters import configuration
 from bench.harness_benchmark_20260929.meter import Meter
-from . import archive, handoff, holdout, maintenance, receipts, reel, season, shipment, transfer
+from . import archive, catalog, handoff, holdout, maintenance, receipts, reel, season, shipment, transfer
 
 ROOT = Path(__file__).resolve().parents[2]
 PROVIDERS = {
@@ -19,7 +19,7 @@ PROVIDERS = {
 }
 PROJECTS = {"handoff": handoff, "holdout": holdout, "transfer": transfer, "season": season, "archive": archive,
             "maintenance": maintenance, "shipment": shipment, "receipts": receipts,
-            "reel": reel, "reel-public": reel,
+            "reel": reel, "reel-public": reel, "catalog": catalog, "catalog-scoped": catalog,
             "contract": holdout, "delivery": holdout, "validate": holdout}
 SCOPE = "\n仅使用工作区文件工具，不运行命令、脚本或联网。最终答复不加说明或代码围栏。"
 
@@ -72,6 +72,7 @@ def workflow(folder: Path, case: str, providers: list[str], keys: dict[str, str]
             env["BENCH_CHANGED_FILES"] = ",".join(holdout.changed_files(number)) if case in ("delivery", "validate") else ""
             env["BENCH_VALIDATE_JSON"] = str(int(case == "validate"))
             env["BENCH_REEL_PUBLIC"] = str(int(case == "reel-public"))
+            env["BENCH_WRITE_TARGET"] = fixture.write_target(number) if case == "catalog-scoped" else ""
             if seed and number == 1:
                 saved = _worker(work, env, 0, json.dumps(seed, ensure_ascii=False))
                 identity = saved["session_id"]

@@ -144,6 +144,17 @@ class ProcessContracts(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.output_sizes[stream], len(original))
                     self.assertEqual(self.executor.outputs.path_for(result.output_refs[stream]).read_text(), original)
 
+    async def test_plugin_environment_preserves_system_paths_without_shell_overrides(self):
+        self.executor.security.env_passthrough = ["*"]
+        tool = CustomToolConfig("lookup", "fixture", {}, command=["fixture"])
+        with patch.dict(os.environ, {"SystemRoot": "fixture-os", "HOST_ONLY": "private"}), \
+                patch.object(self.executor, "run_command", return_value=ExecutionResult(True, "lookup")) as run:
+            await self.interfaces.run_custom_tool(tool, {})
+        env = run.await_args.kwargs["env"]
+        self.assertEqual(env["SystemRoot"], "fixture-os")
+        self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+        self.assertNotIn("HOST_ONLY", env)
+
     async def test_custom_short_output_and_configured_environment_are_preserved(self):
         source = "import json,os,sys; p=json.load(sys.stdin);sys.stdout.buffer.write(('  '+p['text']+'  \\n').encode());sys.stderr.buffer.write(os.getcwd().encode())"
         tool = CustomToolConfig("custom", "fixture", {}, command=[sys.executable, "-c", source])

@@ -16,12 +16,37 @@ class RendererLiteralTests(unittest.TestCase):
         self.enterContext(patch.object(renderer, 'console', Console(
             file=self.output, force_terminal=False, width=500, theme=renderer.THEME)))
 
+    def test_headless_sdk_and_one_shot_cli_skip_unused_terminal_backends(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+        probe = """
+import sys
+from src.events import RuntimeView, RuntimeEvents
+events = []
+view = RuntimeView(RuntimeEvents(events.append))
+view.flush_text()
+view.render_info("ready")
+view.render_text_chunk("text")
+view.render_error("error")
+assert [e["type"] for e in events] == ["status_notice", "text_delta", "error"]
+assert "src.renderer" not in sys.modules
+import src.cli
+assert "prompt_toolkit" not in sys.modules
+"""
+        subprocess.run([sys.executable, '-B', '-c', probe], cwd=Path(__file__).resolve().parents[1], check=True)
+
     def test_tool_result_preserves_markup_in_name_and_output(self):
         renderer.render_tool_result('custom[/foo]', '[/foo]\n[bold]literal[/bold] :warning:')
         text = self.output.getvalue()
         self.assertIn('custom[/foo]', text)
         self.assertIn('  [/foo]', text)
         self.assertIn('[bold]literal[/bold] :warning:', text)
+
+    def test_failed_native_header_is_not_rendered_as_ok(self):
+        renderer.render_tool_result("read", '[THINKFLOW RECEIPT status="failed" tool="read"]\nno file')
+        self.assertIn("失败", self.output.getvalue())
+        self.assertNotIn("OK", self.output.getvalue())
 
     def test_tool_call_preserves_argument_keys_and_values(self):
         renderer.render_tool_call('custom[/foo]', {'[/key]': '[bold]value[/foo]'})
@@ -35,6 +60,16 @@ class RendererLiteralTests(unittest.TestCase):
         self.assertEqual(len(text), 140)
         self.assertTrue(text.endswith('...'))
         self.assertIn('key0[/foo]=[bold]', text)
+
+    def test_terminal_agents_do_not_change_each_others_tag_policy(self):
+        import asyncio
+        from src.agent_loop import AgentConfig, AgentLoop
+        from src.provider import ProviderConfig
+        source = '<write id="1" path="example">example</write>'
+        agent = AgentLoop(AgentConfig(provider=ProviderConfig(), allow_legacy_tool_tags=True))
+        self.addCleanup(asyncio.run, agent.close())
+        self.assertEqual(agent.view.strip_command_blocks(source), "")
+        self.assertEqual(renderer.strip_command_blocks(source), source)
 
     def test_command_notices_preserve_tool_id_path_and_error(self):
         for success in (True, False):

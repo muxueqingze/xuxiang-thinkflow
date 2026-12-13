@@ -55,6 +55,14 @@ async def run():
             agent.load_snapshot(store.load())
         if os.environ.get("BENCH_VALIDATE_JSON") == "1":
             agent.file_checks.register_write_validator(json_candidate)
+        if filename := os.environ.get("BENCH_WRITE_TARGET"):
+            target = Path(work) / filename
+
+            def accept_path(path: Path, _data: bytes):
+                if path != target:
+                    return f"本阶段仅修改 {filename}。其他文件请保留原样，已完成的操作无需重做。"
+
+            agent.file_checks.register_write_validator(accept_path)
         before = len(agent.conversation.requests)
         assert before == seeded + stage - 1
         compacted = False

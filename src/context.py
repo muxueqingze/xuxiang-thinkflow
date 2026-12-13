@@ -6,17 +6,30 @@ ThinkFlow Context Manager — 上下文管理
 """
 
 import hashlib
-from html import escape
 import json
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .parser import Command
-from .recall import recall_index
+from .context_budget import clip_excerpt
+from .parser import SEARCH_TOOLS, Command, escape_attribute
+from .recall import RECALL_PAGE_CHARS, primary_output, recall_index
 from .receipt_index import ReceiptIndex, ReceiptLink
 from .executor import ExecutionResult
+
+
+LEDGER_HEADER = "[THINKFLOW COMMAND LEDGER — 上一轮可审计工具记录]"
+CURSOR_LABEL = "当前 ThinkFlow 起始戳记："
+_RESULT_FIELDS = ("stdout", "stderr", "error", "result_content")
+_PAYLOAD_FIELDS = (*_RESULT_FIELDS, "content", "old_text", "new_text", "cmd")
+_ARCHIVED = "[THINKFLOW ARCHIVED PAYLOAD — inspect the current file or original output]"
+_UNAVAILABLE = "[THINKFLOW CLIPPED — no original stored]"
+_RECEIPT_FIELDS = {
+    "read": ("glob", "offset", "limit"),
+    "python": ("ref",),
+    "recall": ("ref", "offset", "limit", "query"),
+}
 
 
 @dataclass
@@ -62,111 +75,81 @@ class CommandRecord:
     glob: str | None = None
     request_ref: str = ""  # The instruction in force when this operation settled.
 
-    @staticmethod
-    def _clip_text(text: str, max_chars: int = 4000) -> str:
-        if max_chars <= 0 or len(text) <= max_chars:
-            return text
-        if max_chars <= 120:
-            return text[:max_chars]
-        head = max_chars // 2
-        tail = max_chars - head - 80
-        return (
-            text[:head]
-            + f"\n...[THINKFLOW CLIPPED {len(text) - max_chars} CHARS]...\n"
-            + text[-tail:]
-        )
+    @property
+    def replay_truncated(self) -> bool:
+        """A clipped input (e.g. Python code) does not abbreviate the result."""
+        if self.truncated or not self.payload_clipped:
+            return self.truncated
+        return any(len(value) != self.output_sizes.get(name) or value in (_ARCHIVED, _UNAVAILABLE)
+                   for name in _RESULT_FIELDS if (value := getattr(self, name)))
+
+    def edit_body(self, max_chars: int = 0) -> str:
+        old = clip_excerpt(self.old_text or "", max_chars)
+        new = clip_excerpt(self.new_text or "", max_chars)
+        return f'<old>{old}</old><new>{new}</new>'
+
+    def _attributes(self) -> str:
+        attrs = {"id": self.id}
+        if self.evidence_ref:
+            attrs["evidence_ref"] = self.evidence_ref
+        if self.path:
+            attrs["cwd" if self.tool in ("bash", "python") else "path"] = self.path
+        if self.match == "file":
+            attrs["match"] = self.match
+        if self.dest:
+            attrs["dest"] = self.dest
+        for name in _RECEIPT_FIELDS.get(self.tool, ()):
+            value = getattr(self, name)
+            if value is not None:
+                attrs[name] = value
+        if self.cmd and self.tool != "python":
+            attrs["cmd"] = self.cmd
+
+        attrs.update(status=self.status, flow=self.flow, risk=self.risk)
+        if self.content_hash:
+            attrs["hash"] = self.content_hash
+        if self.tool in ("write", "append", "copy"):
+            attrs["bytes"] = self.bytes_written
+        if self.tool in ("bash", "python"):
+            attrs["exit_code"] = self.exit_code
+        return " ".join(f'{key}="{escape_attribute(value)}"' for key, value in attrs.items())
+
+    def _injection_lines(self, limit: int, include_payload: bool) -> list[str]:
+        attrs = self._attributes()
+        tag = f'<{self.tool} {attrs}'
+        if not include_payload or self.tool in ("mkdir", "touch", "copy"):
+            return [tag + " />"]
+        if self.tool in ("write", "append", "edit"):
+            if self.tool != "edit":
+                body = clip_excerpt(self.content or "", limit)
+            elif self.content is not None and self.old_text is None and self.new_text is None:
+                body = "edits=" + clip_excerpt(self.content, limit)
+            else:
+                body = self.edit_body(limit)
+            return [tag + ">", body, f"</{self.tool}>"]
+        if self.tool in ("bash", "read", "python", "recall"):
+            lines = [tag + ">", self.cmd or "", "</python>"] if self.tool == "python" else [tag + " />"]
+            for name, value in (("stdout", self.stdout), ("stderr", self.stderr)):
+                if value:
+                    lines.append(f'  {name}: {clip_excerpt(value, limit)}')
+            return lines
+        # Native tools can be checkpointed before their provider result message.
+        return [f'<tool name="{escape_attribute(self.tool)}" {attrs} />',
+                *(clip_excerpt(value, limit) for value in (self.result_content, self.stdout, self.stderr) if value)]
 
     def to_injection_string(self, max_content_chars: int = 4000, *, include_payload: bool = True,
-                            read_spans: list | None = None, write_spans: list | None = None) -> str:
+                            read_spans: list | None = None, write_spans: list | None = None, span_offset: int = 0) -> str:
         """Build text injected into the model context."""
-        lines = []
-
-        attrs = [f'id="{self.id}"']
-        if self.evidence_ref:
-            attrs.append(f'evidence_ref="{self.evidence_ref}"')
-
-        if self.path:
-            field_name = "cwd" if self.tool in ("bash", "python") else "path"
-            attrs.append(f'{field_name}="{self.path}"')
-        if self.match == "file":
-            attrs.append('match="file"')
-        if self.dest:
-            attrs.append(f'dest="{self.dest}"')
-        if self.tool == 'read':
-            if self.glob is not None:
-                attrs.append(f'glob="{escape(self.glob)}"')
-            for name in ('offset', 'limit'):
-                value = getattr(self, name)
-                if value is not None:
-                    attrs.append(f'{name}="{value}"')
-        if self.tool == 'python' and self.ref is not None:
-            attrs.append(f'ref="{escape(self.ref)}"')
-        if self.tool == 'recall':
-            attrs.extend([f'ref="{self.ref}"', f'offset="{self.offset}"', f'limit="{self.limit}"'])
-            if self.query is not None:
-                query = self.query.replace('&', '&amp;').replace('"', '&quot;').replace('<', '&lt;').replace('>', '&gt;')
-                attrs.append(f'query="{query}"')
-        if self.cmd and self.tool != "python":
-            safe_cmd = self.cmd.replace('"', "'")
-            attrs.append(f'cmd="{safe_cmd}"')
-
-        attrs.append(f'status="{self.status}"')
-        attrs.append(f'flow="{self.flow}"')
-        attrs.append(f'risk="{self.risk}"')
-        if self.content_hash:
-            attrs.append(f'hash="{self.content_hash}"')
-
-        if self.tool in ("write", "append", "copy"):
-            attrs.append(f'bytes="{self.bytes_written}"')
-        if self.tool in ("bash", "python"):
-            attrs.append(f'exit_code="{self.exit_code}"')
-
-        attr_str = " ".join(attrs)
-
-        if not include_payload:
-            lines.append(f'<{self.tool} {attr_str} />')
-        elif self.tool in ("write", "append"):
-            lines.append(f'<{self.tool} {attr_str}>')
-            lines.append(self._clip_text(self.content or "", max_content_chars))
-            lines.append(f'</{self.tool}>')
-        elif self.tool == "edit":
-            lines.append(f'<edit {attr_str}>')
-            if self.content is not None and self.old_text is None and self.new_text is None:
-                lines.append('edits=' + self._clip_text(self.content, max_content_chars))
-            else:
-                old_text = self._clip_text(self.old_text or "", max_content_chars)
-                new_text = self._clip_text(self.new_text or "", max_content_chars)
-                lines.append(f'<old>{old_text}</old>')
-                lines.append(f'<new>{new_text}</new>')
-            lines.append('</edit>')
-        elif self.tool in ("bash", "read", "python", "recall"):
-            if self.tool == "python":
-                lines.extend([f'<python {attr_str}>', self.cmd or "", '</python>'])
-            else:
-                lines.append(f'<{self.tool} {attr_str} />')
-            if self.stdout:
-                lines.append(f'  stdout: {self._clip_text(self.stdout, max_content_chars)}')
-            if self.stderr:
-                lines.append(f'  stderr: {self._clip_text(self.stderr, max_content_chars)}')
-        elif self.tool in ("mkdir", "touch", "copy"):
-            lines.append(f'<{self.tool} {attr_str} />')
-        else:
-            # Native tools can be checkpointed before their provider result message
-            # is appended. Preserve the observation when resuming that checkpoint.
-            lines.append(f'<tool name="{self.tool}" {attr_str} />')
-            if self.result_content:
-                lines.append(self._clip_text(self.result_content, max_content_chars))
-            if self.stdout:
-                lines.append(self._clip_text(self.stdout, max_content_chars))
-            if self.stderr:
-                lines.append(self._clip_text(self.stderr, max_content_chars))
+        lines = self._injection_lines(max_content_chars, include_payload)
 
         if (write_spans is not None and include_payload and self.status == 'success'
                 and self.tool in ('write', 'append', 'edit') and not self.payload_clipped):
             # Only the closing angle, body and end tag can be replaced by " />".
             # Keep their exact locations, never a second copy of the payload.
-            write_spans.append({'start': len(lines[0]) - 1, 'end': len('\n'.join(lines)),
-                                'tool': self.tool, 'id': self.id, 'path': self.path})
+            write_spans.append({'start': span_offset + len(lines[0]) - 1,
+                                'end': span_offset + sum(map(len, lines)) + len(lines) - 1,
+                                'tool': self.tool, 'id': self.id, 'path': self.path,
+                                'need_result': self.need_result, 'match': self.match})
 
         if self.read_note:
             lines.append(self.read_note)
@@ -175,12 +158,12 @@ class CommandRecord:
 
         if self.error and self.error not in (self.stdout, self.stderr):
             lines.append(f'  ERROR: {self.error}')
-        if self.truncated and self.tool in ("read", "grep", "glob", "list_files"):
+        if self.truncated and self.tool in ("read", *SEARCH_TOOLS):
             lines.append("[THINKFLOW TRUNCATED] 只保存了本次返回的片段。其余内容须继续读取或缩小查询范围。")
         elif self.truncated or self.payload_clipped:
             lines.append('[THINKFLOW TRUNCATED] 此处为部分正文。')
         for name, ref in self.output_refs.items():
-            if self.truncated or self.payload_clipped or self.output_sizes[name] > 8000:
+            if self.truncated or self.payload_clipped or self.output_sizes[name] > RECALL_PAGE_CHARS:
                 lines.append(f'  original {name}: {ref} ({self.output_sizes[name]} characters; use recall)')
 
         if (read_spans is not None and (self.tool == 'read' or (self.tool == 'grep' and self.read_note))
@@ -188,7 +171,7 @@ class CommandRecord:
                 and include_payload and not self.payload_clipped
                 and (max_content_chars <= 0 or len(self.stdout) <= max_content_chars)):
             prefix = '\n  stdout: ' if self.tool == 'read' else '\n'
-            start = len(lines[0]) + (len(prefix) if self.stdout else 0)
+            start = span_offset + len(lines[0]) + (len(prefix) if self.stdout else 0)
             read_spans.append({'id': self.id, 'start': start, 'end': start + len(self.stdout)})
         return "\n".join(lines)
 
@@ -198,6 +181,23 @@ class CommandRecord:
             data = {**data, 'offset': None, 'limit': None}
         return cls(**{**data, "output_refs": dict(data.get("output_refs", {})),
                       "output_sizes": dict(data.get("output_sizes", {}))})
+
+    def target_text(self, redact=str) -> str:
+        paths = (json.dumps(redact(p), ensure_ascii=False) for p in (self.path, self.dest) if p)
+        text = " → ".join(paths)
+        if self.tool == "read" and self.glob:
+            text += " glob=" + json.dumps(redact(self.glob), ensure_ascii=False)
+        return text
+
+    def index_line(self, query=None) -> str:
+        paths = [p for p in (self.path, self.dest, self.glob) if p]
+        fields = [self.evidence_ref, self.tool, self.status]
+        outputs = self.output_refs.values()
+        if query and not any(query in field for field in (*fields, self.id, *paths, *outputs)):
+            return ""
+        targets = self.target_text()
+        identifier = json.dumps("#" + self.id, ensure_ascii=False)
+        return " ".join([*fields, identifier, targets, *outputs]).rstrip()
 
     def to_dict(self) -> dict:
         # These are the only mutable fields. File payloads are immutable strings.
@@ -225,15 +225,28 @@ class ContextManager:
         self.legacy_stamp = 0
         self._last_failure: Optional[CommandRecord] = None
         self._last_need_result: Optional[CommandRecord] = None
-        self._pending_auto_result: Optional[CommandRecord] = None
 
     @property
     def start_stamp(self) -> int:
         """当前起始戳记（告诉模型从这开始递增）。"""
         return self.next_stamp
 
+    def _archive_text(self, item: CommandRecord | ExecutionResult, name: str, text: str) -> str | None:
+        """A missing output archive cannot undo an action or authorize a replay."""
+        try:
+            return self.outputs.put_text(text)
+        except OSError as error:
+            # As with streamed output, remember the measured size without a ref.
+            # Compaction must not publish a shortened preview as the original.
+            item.output_sizes[name] = len(text)
+            note = self.redact_output(f"{name} 归档失败（{error.strerror or error}），请勿重复执行。")
+            item.read_note = (item.read_note + "\n" + note).lstrip()
+            if isinstance(item, ExecutionResult):
+                item.archive_error = note
+            return None
+
     def record(self, command: Command, result: ExecutionResult, flow: str = "delayed", risk: str = "low",
-               *, native_fingerprint: str = ""):
+               *, native_fingerprint: str = "", content_hash: str = ""):
         """记录一条已执行的命令。"""
         for name in ("stdout", "stderr", "content", "error"):
             setattr(result, name, self.redact_output(getattr(result, name)))
@@ -248,7 +261,8 @@ class ContextManager:
                 parts.append(('result_content', result.content))
             for name, text in parts:
                 if text and name not in refs and not result.archive_error:
-                    refs[name] = self.outputs.put_text(text)
+                    if saved := self._archive_text(result, name, text):
+                        refs[name] = saved
             result.output_refs = {}
             for name, raw_ref in refs.items():
                 ref = f"{evidence_ref}:{name}"
@@ -256,15 +270,15 @@ class ContextManager:
                 result.output_refs[name] = ref
                 result.output_sizes[name] = self.outputs.entries[raw_ref]["chars"]
             self.has_archived_output |= bool(refs) and (result.truncated or any(
-                size > 8000 for size in result.output_sizes.values()))
+                size > RECALL_PAGE_CHARS for size in result.output_sizes.values()))
         rec = CommandRecord(
             id=command.id,
             tool=command.tool,
             evidence_ref=evidence_ref,
             request_ref=self.current_request,
-            path=result.path if command.tool == "check" and result.path else command.cwd or command.path,
+            path=command.cwd or command.path,
             dest=command.dest,
-            cmd=command.cmd,
+            cmd=self.redact_output(command.cmd) if command.cmd else command.cmd,
             content=(_edit_payload(command.edits) if command.tool == "edit" else command.content),
             old_text=command.old_text,
             new_text=command.new_text,
@@ -272,7 +286,7 @@ class ContextManager:
             need_result=command.need_result,
             flow=flow,
             risk=risk,
-            content_hash=_command_hash(command),
+            content_hash=content_hash or _command_hash(command),
             native_fingerprint=native_fingerprint,
             glob=command.glob,
             output_summary=_result_summary(command, result),
@@ -290,7 +304,7 @@ class ContextManager:
             output_chars=result.output_sizes.get("stdout", len(preview)),
             ref=command.ref,
             offset=0 if command.tool == 'recall' and command.offset is None else command.offset,
-            limit=8000 if command.tool == 'recall' and command.limit is None else command.limit,
+            limit=RECALL_PAGE_CHARS if command.tool == 'recall' and command.limit is None else command.limit,
             query=command.query,
             read_note=result.read_note,
             output_refs=dict(result.output_refs),
@@ -311,31 +325,29 @@ class ContextManager:
         except ValueError:
             pass
 
-        # 记录失败和 need_result
+        # A skipped command cannot replace the failure that stopped its batch.
+        if rec.status == "skipped":
+            return
         if not result.success:
             self._last_failure = rec
         if command.need_result:
             self._last_need_result = rec
-        elif result.success and flow == "blocking":
-            self._pending_auto_result = rec
 
-    def recall(self, ref: str, offset=0, limit=8000, query=None) -> str:
+    def recall(self, ref: str, offset=0, limit=RECALL_PAGE_CHARS, query=None) -> str:
         if re.fullmatch(r'request:[1-9][0-9]*:receipts', ref):
             records = self.receipt_history(ref.removesuffix(':receipts'))
 
-            def lines():
-                for record in records:
-                    if record.tool == "recall" and record.ref == ref:
-                        continue  # Paging this index must not grow the index itself.
-                    paths = [p for p in (record.path, record.dest) if p]
-                    fields = [record.evidence_ref, record.tool, record.status, *paths, *record.output_refs.values()]
-                    if query and not any(query in field for field in (*fields, record.id)):
-                        continue
-                    targets = " → ".join(json.dumps(p, ensure_ascii=False) for p in paths)
-                    identifier = json.dumps("#" + record.id, ensure_ascii=False)
-                    yield " ".join([*fields[:3], identifier, targets, *record.output_refs.values()]).rstrip()
-
-            return "[Retained, attributed receipts only]\n" + recall_index(ref, lines(), offset, limit, query)
+            # Paging an index must not grow the index itself.
+            lines = (line for r in records if not (r.tool == "recall" and r.ref == ref)
+                     if (line := r.index_line(query)))
+            return "[Retained, attributed receipts only]\n" + recall_index(ref, lines, offset, limit, query)
+        if re.fullmatch(r"receipt:[1-9][0-9]*", ref):
+            output = primary_output(self.output_index, ref + ":")
+            if not output:
+                record = self.resolve_receipt(ref)
+                lines = filter(None, (record.index_line(query),))
+                return recall_index(ref, lines, offset, limit, query)
+            ref = output
         if ref not in self.output_index:
             raise ValueError(f"Unknown output reference: {ref}")
         return self.outputs.recall(self.output_index[ref], offset, limit, display_ref=ref, query=query)
@@ -431,7 +443,8 @@ class ContextManager:
 
     @property
     def pending_auto_result(self) -> Optional[CommandRecord]:
-        return self._pending_auto_result
+        pending = self.pending_auto_results
+        return pending[-1] if pending else None
 
     @property
     def pending_auto_results(self) -> list[CommandRecord]:
@@ -447,7 +460,6 @@ class ContextManager:
         """清除一次性标记（每轮 API 调用后调用）。"""
         self._last_failure = None
         self._last_need_result = None
-        self._pending_auto_result = None
         self._auto_replays.clear()
 
     def mark_injected(self, record_id: str):
@@ -467,25 +479,18 @@ class ContextManager:
         if not pending:
             return None
 
-        lines = []
-        lines.append("[THINKFLOW COMMAND LEDGER — 上一轮可审计工具记录]")
+        lines = [LEDGER_HEADER]
         position = len(lines[0]) + 1
 
         for rec in pending:
             # Direct callers can supply their final text. The agent retains full
             # bodies and projects duplicates only after choosing the history.
-            payloads = ([rec.content] if rec.tool == "edit" and rec.content is not None
-                        else [rec.old_text, rec.new_text] if rec.tool == "edit"
-                        else [rec.content] if rec.tool in ("write", "append") else [])
-            duplicate = (rec.status == "success" and bool(payloads)
-                         and any(payloads) and all(not p or p in retained_text for p in payloads))
-            reads, writes = [], []
+            duplicate = False
+            if retained_text and rec.status == "success" and rec.tool in ("edit", "write", "append"):
+                payloads = (rec.content,) if rec.content is not None else (rec.old_text, rec.new_text)
+                duplicate = any(payloads) and all(not p or p in retained_text for p in payloads)
             fragment = rec.to_injection_string(max_content_chars=0, include_payload=not duplicate,
-                                               read_spans=reads, write_spans=writes)
-            for target, spans in ((read_spans, reads), (write_spans, writes)):
-                if target is not None:
-                    target.extend({**span, 'start': span['start'] + position, 'end': span['end'] + position}
-                                  for span in spans)
+                                               read_spans=read_spans, write_spans=write_spans, span_offset=position)
             lines.append(fragment)
             lines.append("")  # 空行分隔
             position += len(fragment) + 2
@@ -507,48 +512,35 @@ class ContextManager:
             f"请根据错误信息调整你的后续操作。"
         )
 
-    def build_need_result_message(self, *, read_spans: list | None = None) -> Optional[str]:
-        """构建 need_result 打断消息。"""
-        if not self._last_need_result:
-            return None
-        rec = self._last_need_result
-        lines = [
-            f"[THINKFLOW RESULT — 你请求了命令执行结果，思考被打断]",
-            f"以下命令的执行结果：\n",
-        ]
-        spans = []
-        fragment = rec.to_injection_string(max_content_chars=0, read_spans=spans)
-        position = len('\n'.join(lines)) + 1
-        if read_spans is not None:
-            read_spans.extend({**span, 'start': span['start'] + position, 'end': span['end'] + position}
-                              for span in spans)
-        lines.append(fragment)
-        return "\n".join(lines)
-
-    def build_auto_result_message(self, *, read_spans: list | None = None) -> Optional[str]:
-        """Return the complete information batch at the model feedback boundary."""
-        pending = self.pending_auto_results
+    def result_feedback(self, *, requested: bool, read_spans: list | None = None,
+                        write_spans: list | None = None):
+        """Render the exact receipt batch the caller will acknowledge after delivery."""
+        if requested:
+            pending = [self._last_need_result] if self._last_need_result else []
+            header = "[THINKFLOW RESULT — 你请求了命令执行结果，思考被打断]\n以下命令的执行结果：\n"
+        else:
+            pending = self.pending_auto_results
+            header = "[THINKFLOW RESULTS — 本批工具结果]\n根据以下结果继续。若要求修改文件，先完成实际操作，再给出答复。\n"
         if not pending:
-            return None
-        lines = [
-            "[THINKFLOW RESULTS — 本批工具结果]",
-            "根据以下结果继续。若要求修改文件，先完成实际操作，再给出答复。",
-            "",
-        ]
-        position = len('\n'.join(lines)) + 1
+            return None, pending
+        lines = [header]
+        position = len(header) + 1
         for record in pending:
-            spans = []
-            fragment = record.to_injection_string(max_content_chars=0, read_spans=spans)
-            if read_spans is not None:
-                read_spans.extend({**span, 'start': span['start'] + position, 'end': span['end'] + position}
-                                  for span in spans)
+            fragment = record.to_injection_string(max_content_chars=0, read_spans=read_spans,
+                                                  write_spans=write_spans, span_offset=position)
             lines.append(fragment)
             position += len(fragment) + 1
-        return "\n".join(lines)
+        return "\n".join(lines), pending
+
+    def build_need_result_message(self, *, read_spans: list | None = None) -> Optional[str]:
+        return self.result_feedback(requested=True, read_spans=read_spans)[0]
+
+    def build_auto_result_message(self, *, read_spans: list | None = None) -> Optional[str]:
+        return self.result_feedback(requested=False, read_spans=read_spans)[0]
 
     def build_system_prompt_suffix(self) -> str:
         """构建系统提示词的后缀（告知模型起始戳记）。"""
-        return f"\n\n当前 ThinkFlow 起始戳记：{self.next_stamp}"
+        return f"\n\n{CURSOR_LABEL}{self.next_stamp}"
 
     def reset(self):
         """重置（新会话）。"""
@@ -567,7 +559,6 @@ class ContextManager:
         self.legacy_stamp = 0
         self._last_failure = None
         self._last_need_result = None
-        self._pending_auto_result = None
 
     def compact_history(self, *, keep_records: int = 4096, payload_budget: int = 2_000_000, protected_ids=()):
         """Bound retained receipts after feedback; never discard pending results.
@@ -593,34 +584,35 @@ class ContextManager:
                 self.records = retained + self.records[cutoff:]
                 self._index_receipts()
         for record in reversed(self.records):
-            for name in ("stdout", "stderr", "error", "result_content", "content", "old_text", "new_text"):
+            for name in _PAYLOAD_FIELDS:
                 value = getattr(record, name) or ""
                 if not value:
                     continue
                 if not record.injected:
                     payload_budget = max(0, payload_budget - len(value))
                     continue
-                limit = min(8000, payload_budget)
+                limit = min(RECALL_PAGE_CHARS, payload_budget)
                 if len(value) > limit:
-                    # After an archive failure the process preview may be the
-                    # last bytes alone. It can never become the original later.
-                    preview_only = (record.truncated and name in ("stdout", "stderr")
-                                    and (record.result_content is not None or record.tool in ("bash", "python")))
-                    if (self.outputs is not None and record.tool != "recall" and not preview_only
-                            and name not in record.output_refs):
-                        ref = f"{record.evidence_ref}:{name}"
+                    # A measured stream with no reference failed to archive. Do
+                    # not retry it as ordinary text or promote a legacy tail.
+                    legacy_tail = (record.truncated and name in ("stdout", "stderr", "error")
+                                   and (record.result_content is not None or record.tool in ("bash", "python")))
+                    if (self.outputs is not None and record.tool != "recall" and not legacy_tail
+                            and name not in record.output_sizes):
                         original = self.redact_output(value)
-                        self.output_index[ref] = self.outputs.put_text(original)
-                        record.output_refs[name] = ref
-                        record.output_sizes[name] = len(original)
+                        if saved := self._archive_text(record, name, original):
+                            ref = f"{record.evidence_ref}:{name}"
+                            self.output_index[ref] = saved
+                            record.output_refs[name] = ref
+                            record.output_sizes[name] = len(original)
                     self.has_archived_output |= name in record.output_refs
                     record.payload_clipped = True
                     if limit > 120:
-                        value = CommandRecord._clip_text(value, limit)
+                        value = clip_excerpt(value, limit)
                     elif name in record.output_refs:
-                        value = "[THINKFLOW ARCHIVED PAYLOAD — inspect the current file or original output]"
+                        value = _ARCHIVED
                     else:
-                        value = "[THINKFLOW CLIPPED — no original stored]"
+                        value = _UNAVAILABLE
                     setattr(record, name, value)
                 payload_budget = max(0, payload_budget - min(len(value), limit))
 
@@ -639,7 +631,6 @@ class ContextManager:
             **({"legacy_stamp": self.legacy_stamp} if self.legacy_stamp else {}),
             "last_failure_id": self._last_failure.id if self._last_failure else None,
             "last_need_result_id": self._last_need_result.id if self._last_need_result else None,
-            "pending_auto_result_id": self._pending_auto_result.id if self._pending_auto_result else None,
         }
 
     @classmethod
@@ -683,10 +674,9 @@ class ContextManager:
                 record.evidence_ref = f"receipt:{counter}"
                 counter += 1
         ctx.next_receipt_ref = counter
-        by_id = {r.id: r for r in ctx.records}
+        by_id = {r.id: r for r in ctx.records if r.status != "skipped"}
         ctx._last_failure = by_id.get(data.get("last_failure_id"))
         ctx._last_need_result = by_id.get(data.get("last_need_result_id"))
-        ctx._pending_auto_result = by_id.get(data.get("pending_auto_result_id"))
         return ctx
 
 
@@ -709,7 +699,7 @@ def _command_hash(command: Command) -> str:
         parts.extend(["cwd", command.cwd])
     if command.tool == 'recall':
         parts.extend([command.ref or '', str(command.offset if command.offset is not None else 0),
-                      str(command.limit if command.limit is not None else 8000)])
+                      str(command.limit if command.limit is not None else RECALL_PAGE_CHARS)])
         if command.query is not None:
             parts.append(command.query)
     elif command.tool == 'read':

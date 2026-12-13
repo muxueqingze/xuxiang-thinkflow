@@ -41,10 +41,21 @@ const policies = {
   'read-only': '可以读取和检索工作区，阻止文件写入与命令执行。联网与其他工具仍遵循各自规则。',
   open: '放宽命令及敏感读取限制，可读取工作区之外的路径；带变更记录的文件写入仍限当前工作区。'
 };
-const number = value => new Intl.NumberFormat('zh-CN').format(Number(value) || 0);
+const numeric = new Intl.NumberFormat('zh-CN');
+const sessionDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
+const number = value => numeric.format(Number(value) || 0);
 const running = () => ['running', 'approval'].includes(state.status);
 const currentSession = () => state.sessions?.find(item => item.id === state.session_id);
-const canRun = () => connected && state.cwd && state.config.base_url && state.config.model && !state.recovery_required && !state.settings_warning && !currentSession()?.archived;
+function blockedReason() {
+  if (!connected) return '本地后端连接断开';
+  if (state.recovery_required) return '请先核对上次中断的操作';
+  if (!state.cwd) return '请先选择工作区';
+  if (state.settings_warning) return '请先在设置中处理配置错误';
+  if (!state.config.base_url || !state.config.model) return '请先在设置中连接模型端点';
+  if (currentSession()?.archived) return '会话已归档，请先恢复';
+  return '';
+}
+const canRun = () => !blockedReason();
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -85,6 +96,10 @@ function applyState(next, { navigation = false } = {}) {
   }
   const nextKey = contextKey(next);
   if (draftKey !== nextKey) { saveDraft(); draftKey = nextKey; $('prompt').value = readLocal('draft:' + draftKey, ''); resizePrompt(); loadInputContext(); resetWorkspacePanel({workspaceChanged: state.cwd !== next.cwd}); messageContext = ''; }
+  if (nextKey !== contextKey(state)) activeTools.clear();
+  for (const [key, tool] of activeTools) {
+    if (next.ledger?.some(row => String(row.id) === String(tool.id) && row.tool === tool.tool)) activeTools.delete(key);
+  }
   const previousWorkspace = state.cwd;
   state = next; connected = true; queue = state.input_queue || []; queuePaused = state.queue_paused === true;
   if (previousWorkspace !== state.cwd) resetTerminalWorkspace(state.cwd || '');
@@ -125,8 +140,8 @@ function updateControls() {
   $('pause-queue').disabled = busy || !connected;
   updateWorkspaceControls();
   $('new-terminal').disabled = !connected || !state.cwd || terminalCreating;
-  const hint = active ? 'Enter 发送 · Shift + Enter 换行 · Alt + Enter 排队任务' : state.recovery_required ? '请先核对上次中断的操作' : !state.cwd ? '请先选择工作区' : !state.config.base_url || !state.config.model ? '请先在设置中连接模型端点' : currentSession()?.archived ? '会话已归档，请先恢复' : 'Enter 发送 · Shift + Enter 换行';
-  $('composer-hint').textContent = hint;
+  $('composer-hint').textContent = blockedReason() || (active
+    ? 'Enter 发送 · Shift + Enter 换行 · Alt + Enter 排队任务' : 'Enter 发送 · Shift + Enter 换行');
   renderComposerControls();
 }
 function render() {
@@ -137,13 +152,6 @@ function render() {
   $('session-caption').textContent = state.session_id ? `会话 · ${state.session_id.slice(0, 8)}` : '新的会话';
   $('session-title').textContent = session?.title && session.title !== '新会话' ? session.title : '新会话';
   $('session-title').title = $('session-title').textContent;
-  const statusLabels = { idle: state.recovery_required ? '等待核对上次中断' : queuePaused && queue.length ? '待发队列已暂停' : '准备就绪', running: activeTools.size ? '持续生成 · 工具正在执行' : '正在生成', approval: '等待您授权本次操作', error: '运行失败 · 后续任务已暂停', cancelled: '已停止 · 后续任务已保留' };
-  if (activityPhase === 'waiting_feedback') statusLabels.running = '等待工具结果，随后继续生成';
-  statusLabels.awaiting_input = '等待您回复';
-  if (activityPhase === 'thinking') statusLabels.running = '正在思考';
-  if (statusNotice && running()) statusLabels.running = statusNotice;
-  $('run-status').textContent = connected ? statusLabels[state.status] || '准备就绪' : '后端已断开';
-  $('status-label').className = `status-label ${state.status || ''}`;
   $('model-label').textContent = config.model || '尚未配置模型';
   $('model-label').title = config.model || '';
   const directory = state.cwd?.split(/[\\/]/).filter(Boolean).pop();
@@ -160,8 +168,6 @@ function render() {
   document.querySelector('.welcome > p').textContent = configured ? '描述要完成的改动，或引用文件开始。' : '选择工作区，连接您使用的模型。';
   $('policy-label').textContent = policyNames[config.security_profile] || '平衡';
   $('archived-notice').hidden = !session?.archived;
-  document.querySelector('.runtime-bar').hidden = !session?.archived;
-  $('status-label').hidden = true;
   $('pin-current').textContent = session?.pinned ? '取消置顶' : '置顶会话';
   $('archive-current').textContent = session?.archived ? '恢复会话' : '归档会话';
   renderSessions(); renderMessages(); renderLedger(); renderApproval(); renderQueue(); renderAttachments(); renderInputReceipt(); renderTaskPlan();
@@ -197,8 +203,8 @@ function renderSessions() {
     button.setAttribute('aria-current', item.id === state.session_id ? 'true' : 'false');
     button.title = item.title || '新会话';
     button.append(element('strong', '', `${item.pinned ? '· ' : ''}${item.title || '新会话'}`));
-    const date = new Date(typeof item.updated_at === 'number' ? item.updated_at * 1000 : item.updated_at);
-    button.append(element('small', '', item.archived ? '已归档' : Number.isNaN(date.getTime()) ? '本地会话' : new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(date)));
+    const date = new Date(item.updated_at * 1000);
+    button.append(element('small', '', item.archived ? '已归档' : Number.isNaN(date.getTime()) ? '本地会话' : sessionDate.format(date)));
     button.addEventListener('click', () => selectSession(item.id));
     const menu = element('button', 'session-menu-button', '···');
     menu.setAttribute('aria-label', `编辑会话：${item.title || '新会话'}`);
@@ -267,23 +273,18 @@ function renderMessages() {
   if (followBottom) scroller.scrollTop = messages.length ? scroller.scrollHeight : 0;
   $('back-to-bottom').hidden = followBottom || messages.length === 0;
 }
-function renderLedger() {
-  const list = $('ledger-list');
-  const openEntries = new Set([...list.querySelectorAll('details[open]')].map(node => node.dataset.entry));
-  list.replaceChildren();
-  const ledger = [...(state.ledger || [])];
-  for (const item of activeTools.values()) if (!ledger.some(record => String(record.id) === String(item.id) && record.tool === item.tool)) ledger.push(item);
+const ledgerStatuses = { success: '成功', failed: '失败', conflict: '冲突', unknown: '待核对', pending: '排队', running: '执行中', approval: '等待授权', cancelled: '已停止', denied: '已拒绝', error: '错误', skipped: '已跳过' };
+function renderActivity(ledger = [...(state.ledger || []), ...activeTools.values()]) {
   const count = Math.max(ledger.length, state.usage?.commands || 0);
   const caption = count > ledger.length ? `最近 ${number(ledger.length)} / ${number(count)}` : number(count);
   $('ledger-count').textContent = number(count);
   $('ledger-count').title = caption;
   const latest = ledger.at(-1);
   const active = running(), current = [...activeTools.values()].at(-1);
-  const statuses = { success: '成功', failed: '失败', conflict: '冲突', unknown: '待核对', pending: '排队', running: '执行中', approval: '等待授权', cancelled: '已停止', denied: '已拒绝', error: '错误', skipped: '已跳过' };
   function summary() {
     const counts = new Map();
     for (const item of ledger) {
-      const label = statuses[item.status] || '待核对';
+      const label = ledgerStatuses[item.status] || '待核对';
       counts.set(label, (counts.get(label) || 0) + 1);
     }
     return [...counts].map(([label, count]) => `${label} ${count}`).join(' · ');
@@ -293,17 +294,36 @@ function renderLedger() {
   $('execution-summary').replaceChildren(element('span',`activity-dot${active ? ' active' : ''}`), activityText,element('span','activity-detail',ledger.length ? `${caption} 项操作 ›` : '查看活动 ›'));
   $('execution-summary').title = latest?.output_summary || latest?.path || '打开执行账本';
   $('execution-summary').hidden = Boolean(state.pending_approval) || (!ledger.length && !active);
+}
+
+function renderLedger() {
+  const list = $('ledger-list');
+  const ledger = [...(state.ledger || []), ...activeTools.values()];
+  renderActivity(ledger);
   if (!ledger.length) {
-    const empty = element('div', 'ledger-empty'); empty.append(element('span', 'empty-ledger-mark', '≡'), element('h3', '', '尚无工具执行'), element('p', '', '文件读写、命令和联网操作将在这里逐条记录。')); list.append(empty); return;
+    if (list.firstElementChild?.classList.contains('ledger-empty')) return;
+    const empty = element('div', 'ledger-empty');
+    empty.append(element('span', 'empty-ledger-mark', '≡'), element('h3', '', '尚无工具执行'), element('p', '', '文件读写、命令和联网操作将在这里逐条记录。'));
+    list.replaceChildren(empty);
+    return;
   }
   const flows = { delayed: '持续执行', blocking: '等待结果', confirm: '需授权' };
   const risks = { low: '低风险', medium: '中风险', high: '高风险' };
-  ledger.forEach((item, index) => {
-    const entry = element('details', 'ledger-entry'); entry.dataset.entry = item.evidence_ref || `${item.id}-${index}`; entry.dataset.receiptId = String(item.id || ''); entry.open = openEntries.has(entry.dataset.entry);
-    const summary = element('summary'); const top = element('div', 'ledger-top');
+  // Reuse settled receipts as the 500-row window advances. A new snapshot
+  // can still change a row's status, clipping or text under the same reference.
+  const previous = new Map(Array.from(list.children, node => [node.dataset.entry, node]));
+  const rows = ledger.map((item, index) => {
+    const key = item.evidence_ref || `${item.id}-${index}`;
+    const old = previous.get(key);
     const visibleStatus = state.pending_approval?.tool === item.tool && item.status === 'running' ? 'approval' : item.status;
+    const value = JSON.stringify([item, visibleStatus]);
+    if (old?.rendered === value) { previous.delete(key); return old; }
+    const entry = element('details', 'ledger-entry');
+    entry.dataset.entry = key; entry.dataset.receiptId = String(item.id || '');
+    entry.rendered = value; entry.open = old?.open ?? false;
+    const summary = element('summary'); const top = element('div', 'ledger-top');
     const statusClass = ['failed', 'error', 'denied', 'conflict', 'unknown'].includes(visibleStatus) ? 'failed' : ['pending', 'running', 'approval'].includes(visibleStatus) ? 'pending' : '';
-    top.append(element('span', 'ledger-tool', item.tool || '工具'), element('span', `ledger-status ${statusClass}`, statuses[visibleStatus] || visibleStatus || '待确认'), element('span', 'ledger-id', `#${item.id || index + 1}`));
+    top.append(element('span', 'ledger-tool', item.tool || '工具'), element('span', `ledger-status ${statusClass}`, ledgerStatuses[visibleStatus] || visibleStatus || '待确认'), element('span', 'ledger-id', `#${item.id || index + 1}`));
     summary.append(top, element('div', 'ledger-path', item.path || item.output_summary || '展开查看执行详情'));
     if (item.dest) summary.append(element('div', 'ledger-path', `→ ${item.dest}`));
     const meta = element('div', 'ledger-meta');
@@ -319,7 +339,11 @@ function renderLedger() {
       button.addEventListener('click', () => openReceipt(item.evidence_ref));
       entry.append(button);
     }
-    list.append(entry);
+    return entry;
+  });
+  for (const node of previous.values()) node.remove();
+  rows.forEach((entry, i) => {
+    if (list.children[i] !== entry) list.insertBefore(entry, list.children[i] || null);
   });
 }
 function renderApproval() {
@@ -346,8 +370,12 @@ function renderApproval() {
   }
 }
 function scheduleRefresh() {
-  clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(async () => { try { applyState(await api.request('get_state')); } catch (error) { showError(error.message); } }, 100);
+  // A continuous stream after a sequence gap must not postpone recovery.
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(async () => {
+    refreshTimer = null;
+    try { applyState(await api.request('get_state')); } catch (error) { showError(error.message); }
+  }, 100);
 }
 function openSettings(page = 'connection') {
   if (running() || busy || !connected) return;
@@ -486,17 +514,17 @@ api.onEvent(event => {
     if (!message || message.role !== 'assistant') { message = { id: event.message_id || `stream-${projectionStream}-${projectionSeq}`, role: 'assistant', content: '' }; state.messages.push(message); }
     message.content += event.text || '';
     if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; renderMessages(); }, 64);
-  } else if (event.type === 'reasoning_activity') { activityPhase = 'thinking'; statusNotice = ''; renderLedger(); }
-  else if (event.type === 'stream_started') { activityPhase = 'generating'; statusNotice = ''; renderLedger(); }
-  else if (event.type === 'stream_finished') { activityPhase = 'waiting_feedback'; renderLedger(); }
-  else if (event.type === 'status_notice') { statusNotice = event.message || ''; renderLedger(); }
+  } else if (event.type === 'reasoning_activity') { activityPhase = 'thinking'; statusNotice = ''; renderActivity(); }
+  else if (event.type === 'stream_started') { activityPhase = 'generating'; statusNotice = ''; renderActivity(); }
+  else if (event.type === 'stream_finished') { activityPhase = 'waiting_feedback'; renderActivity(); }
+  else if (event.type === 'status_notice') { statusNotice = event.message || ''; renderActivity(); }
   else if (event.type === 'workspace_changed') {
     const names = event.changes.map(item => item.path).slice(0, 2).join('、');
     toast('已提醒模型重新核对 ' + names + (event.changes.length > 2 ? ' 等 ' + event.changes.length + ' 个文件' : ''));
   }
   else if (event.type === 'error') { showError(event.message || event.error || '本次运行发生错误，请查看执行详情。'); scheduleRefresh(); }
   else if (event.type === 'approval_required') { state.pending_approval = event; state.status = 'approval'; renderApproval(); updateControls(); scheduleRefresh(); }
-  else if (event.type === 'tool_started') { activeTools.set(`${event.channel}:${event.id}`, { ...event, status: 'running' }); renderLedger(); scheduleRefresh(); }
+  else if (event.type === 'tool_started') { activeTools.set(`${event.channel}:${event.id}`, { ...event, status: 'running' }); renderLedger(); }
   else if (event.type === 'tool_completed') { activeTools.delete(`${event.channel}:${event.id}`); renderLedger(); scheduleRefresh(); markWorkspaceDirty(); }
   else if (event.type === 'run_finished') { scheduleRefresh(); markWorkspaceDirty(); }
   else if (event.type.startsWith('input_') || event.type.startsWith('queue_')) scheduleRefresh();

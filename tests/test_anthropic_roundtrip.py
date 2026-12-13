@@ -56,9 +56,7 @@ class EventStream(httpx.AsyncByteStream):
 class AnthropicRoundtripTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         asyncio.get_running_loop().slow_callback_duration = 2.0
-        root = Path(__file__).resolve().parents[1] / 'temp' / 'native-roundtrip-20261111'
-        root.mkdir(parents=True, exist_ok=True)
-        self.directory = tempfile.TemporaryDirectory(dir=root)
+        self.directory = tempfile.TemporaryDirectory(prefix='native-roundtrip-')
         self.agents = []
         (Path(self.directory.name) / 'source.txt').write_text('actual file contents', encoding='utf-8')
 
@@ -72,7 +70,6 @@ class AnthropicRoundtripTests(unittest.IsolatedAsyncioTestCase):
             base_url='http://127.0.0.1:1', model='fixture', format='anthropic', max_tokens=2048),
             compaction=CompactionConfig(enabled=False)), event_sink=events)
         self.agents.append(agent)
-        await agent.client.aclose()
         agent.client = httpx.AsyncClient(base_url='http://127.0.0.1:1', transport=httpx.MockTransport(receive))
         return agent
 
@@ -88,9 +85,8 @@ class AnthropicRoundtripTests(unittest.IsolatedAsyncioTestCase):
             requests.append(request)
             return httpx.Response(200, stream=EventStream(initial if len(requests) == 1 else subsequent))
 
-        def mock_client(agent):
-            return httpx.AsyncClient(base_url=agent.config.provider.base_url, headers=agent._build_headers(),
-                                     transport=httpx.MockTransport(receive))
+        def mock_client(**options):
+            return httpx.AsyncClient(**options, transport=httpx.MockTransport(receive))
 
         alpha = ProviderProfileConfig(name='alpha', format='anthropic', model='fixture-a', max_tokens=2048,
             base_url='https://fixture-user:fixture-password@alpha.invalid/prefix', api_key='fixture-api-key',
@@ -98,9 +94,10 @@ class AnthropicRoundtripTests(unittest.IsolatedAsyncioTestCase):
         provider = ProviderConfig(profile_name=alpha.name, format=alpha.format, base_url=alpha.base_url,
             api_path=alpha.api_path, api_key=alpha.api_key, model=alpha.model, max_tokens=alpha.max_tokens,
             provider_profiles=[alpha])
-        with patch.object(AgentLoop, '_new_http_client', mock_client), patch('src.cli.renderer.render_info'):
+        with patch('src.cli.renderer.render_info'):
             agent = AgentLoop(AgentConfig(cwd=self.directory.name, provider=provider,
-                                         compaction=CompactionConfig(enabled=False)), event_sink=lambda _: None)
+                                         compaction=CompactionConfig(enabled=False)),
+                              event_sink=lambda _: None, client_factory=mock_client)
             self.agents.append(agent)
             await agent.run('First prompt.')
             stored = next(m for m in agent.messages if m['role'] == 'assistant')

@@ -96,9 +96,25 @@ class ProcessReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success)
         self.assertEqual(result.stdout.strip(), 'ready')
         self.assertIn('stdout', result.archive_error)
-        self.assertTrue(result.truncated)
+        self.assertFalse(result.truncated)
         self.assertEqual(result.output_refs, {})
+        self.assertEqual(result.output_sizes["stdout"], len(result.stdout))
+        self.assertNotIn("仅保留预览", self.agent._format_tool_result(result))
+        record = self.agent.context.records[-1]
+        self.assertNotIn("THINKFLOW TRUNCATED", record.to_injection_string())
+        record.injected = 1
+        self.agent.context.compact_history(payload_budget=0)
+        self.assertEqual(record.output_refs, {})
         self.assertEqual(blocked.read_bytes(), b'ordinary file')
+
+    async def test_failed_process_recalls_the_whole_stderr_through_its_error_reference(self):
+        result = await self.agent._execute_command(Command("1", "python",
+            cmd="import sys; sys.stderr.write('FIRST' + 'z' * 600 + 'LAST'); sys.exit(7)"))
+        self.assertEqual(result.stderr, result.error)
+        self.assertTrue(result.truncated)
+        self.assertEqual(result.output_sizes["error"], 609)
+        self.assertIn("FIRST", self.agent.context.recall("receipt:1:error"))
+        self.assertEqual(len(self.agent.outputs.entries), 1)
 
     async def test_archive_commit_failure_preserves_the_real_nonzero_exit(self):
         code = "import sys\nsys.stderr.write('bad input')\nsys.exit(7)"
@@ -107,6 +123,7 @@ class ProcessReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.success)
         self.assertEqual((result.exit_code, result.error), (7, 'bad input'))
         self.assertIn('sync failed', result.archive_error)
+        self.assertFalse(result.truncated)
         self.assertEqual(result.output_refs, {})
         self.assertEqual(list(self.archive.glob('*.part')), [])
 

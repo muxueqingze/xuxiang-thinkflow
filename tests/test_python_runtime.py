@@ -4,6 +4,8 @@ from contextlib import ExitStack
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -20,6 +22,28 @@ from src.session import SessionStore
 
 
 class PythonSelection(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(shutil.which('node'), 'npm launcher requires Node.js')
+    def test_postinstall_uses_unactivated_interpreter_site_policy(self):
+        from venv import EnvBuilder
+
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'npm-postinstall.js'
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            venv = work / 'unactivated'
+            EnvBuilder(with_pip=False).create(venv)
+            python = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+            # Observe pip arguments in the selected interpreter, without installing a package.
+            (work / 'pip.py').write_text(
+                'import json, sys\nprint(json.dumps([sys.prefix, sys.argv[1:]]))\n', encoding='utf8')
+            env = {**os.environ, 'THINKFLOW_PYTHON': str(python), 'THINKFLOW_SKIP_PY_DEPS': '0',
+                   'THINKFLOW_PIP_USER': '1', 'PIP_NO_INDEX': '1'}
+            env.pop('VIRTUAL_ENV', None)
+            env.pop('PYTHONSAFEPATH', None)
+            result = subprocess.check_output(['node', script], cwd=work, env=env, timeout=20)
+            prefix, args = json.loads(result.splitlines()[-1])
+            self.assertEqual(Path(prefix).resolve(), venv.resolve())
+            self.assertEqual(args, ['install', '-r', str(script.parents[1] / 'requirements.txt')])
+
     async def test_source_frozen_and_explicit_interpreters(self):
         executor = Executor()
         self.addCleanup(executor.close)
@@ -138,6 +162,26 @@ class BundledPython(unittest.IsolatedAsyncioTestCase):
             clean_env.pop(name, None)
         clean_env['PATH'] = os.pathsep.join([os.path.join(os.environ['SystemRoot'], 'System32'), os.environ['SystemRoot']])
         stack.enter_context(patch.dict(os.environ, clean_env, clear=True))
+
+    async def test_packaged_plugin_imports_sibling_module_and_receives_json(self):
+        from src.interfaces import ExternalInterfaces, InterfaceConfig
+        from src.plugins import load_plugins
+
+        folder = self.workspace / "插件"
+        folder.mkdir()
+        (folder / "sibling.py").write_text('label = "本地"\n', encoding="utf-8")
+        (folder / "main.py").write_text(
+            'import json, sys, sibling\nprint(sibling.label, sys.argv[1], json.load(sys.stdin)["note"])\n',
+            encoding="utf-8")
+        manifest = {"api_version": 1, "name": "fixture", "tools": [{
+            "name": "note", "command": ["python", "./main.py", "参数"], "description": "fixture",
+            "parameters": {"type": "object"}}]}
+        (folder / "thinkflow-plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        plugin, = load_plugins([str(folder)], str(self.workspace))
+        interfaces = ExternalInterfaces(InterfaceConfig(), str(self.workspace), executor=self.executor)
+        result = await interfaces.run_custom_tool(plugin.tools[0], {"note": "中文"})
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.stdout.strip(), "本地 参数 中文")
 
     async def test_stdlib_utf8_stdin_and_workspace_import(self):
         (self.workspace / 'local_module.py').write_text('value = "工作区"\n', encoding='utf8')

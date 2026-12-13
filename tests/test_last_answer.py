@@ -4,6 +4,34 @@ from test_stream_completion_regression import Stream, choice
 
 
 class AnswerTests(DecisionFixture):
+    async def test_empty_provider_response_after_progress_does_not_repeat_the_write(self):
+        # GLM returned a stop frame with reasoning only after writing the next file.
+        second = '<tf-write id="3" path="next.txt">next</tf-write>'
+        blank = {"reasoning_content": "checking"}
+        a = await self.setup_agent([WRITE], blank, [second], blank, ["done"], max_auto_continues=None)
+        await a.run("Write both files and confirm.")
+        self.assertEqual((a.stopped_reason, a.last_answer), ("completed", "done"))
+        self.assertEqual([r.id for r in a.context.records], ["2", "3"])
+        self.assertEqual(self.out.read_bytes(), b"passed")
+        self.assertEqual((self.root / "next.txt").read_bytes(), b"next")
+        self.assertEqual([e["kind"] for e in self.events if e["type"] == "provider_protocol_error"],
+                         ["empty_assistant_response"] * 2)
+
+    async def test_empty_recovery_stops_on_second_blank_or_earlier_budget(self):
+        for limit, count in ((0, 1), (1, 2), (None, 3)):
+            with self.subTest(limit=limit):
+                action = WRITE.replace("ok.txt", f"limit-{limit}.txt")
+                a = await self.setup_agent([action], {}, {}, max_auto_continues=limit)
+                await a.run("Write once and confirm.")
+                self.assertEqual(a.stopped_reason, "incomplete_response")
+                self.assertEqual(len(self.bodies), count)
+                self.assertEqual(len(a.context.records), 1)
+                self.assertIsNone(a.last_answer)
+                end = next(event for event in self.events if event["type"] == "run_finished")
+                self.assertEqual(end["auto_continues"], count - 1)
+                if limit is not None:
+                    self.assertIn("max_auto_continues", a.last_error)
+
     async def test_independent_requirements_recheck_disk_after_correcting_reply(self):
         a = await self.setup_agent(["DONE"], [WRITE + "extra"], ["DONE"])
         seen = []

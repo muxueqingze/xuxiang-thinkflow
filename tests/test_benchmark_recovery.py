@@ -103,6 +103,33 @@ class BenchmarkRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.agent.usage.turns[0].abort_reason, 'length')
         self.assertFalse(any(e.get('failed') for e in self.events if e['type'] == 'turn_finished'))
 
+    async def test_oversized_unfinished_thinking_keeps_preceding_read_for_retry(self):
+        from src.context_budget import estimate_request_tokens
+
+        (self.root / "job.txt").write_text("checkpoint-67")
+        self.agent.config.provider.model = "glm-5.4"
+        self.agent.config.compaction.max_chars = 0
+        self.agent.config.compaction.max_input_tokens = 12_000
+        self.agent.config.compaction.keep_recent_tokens = 3000
+
+        def handle(body, count):
+            if count == 1:
+                return call("read", '{"path":"job.txt"}')
+            if count == 2:
+                return stream({"delta": {"reasoning_content": "x" * 80_000}, "finish_reason": "length"})
+            return done()
+
+        self.attach(handle)
+        await self.agent.run("Continue work from the current receipt")
+        self.assertEqual(len(self.requests), 3)
+        retry = self.requests[-1]
+        self.assertLessEqual(estimate_request_tokens(retry), 12_000)
+        retained = [m for m in retry["messages"] if m["role"] == "tool"]
+        self.assertEqual(retained, [m for m in self.requests[1]["messages"] if m["role"] == "tool"])
+        self.assertIn("checkpoint-67", retained[0]["content"])
+        self.assertIn("THINKFLOW CONTINUE", retry["messages"][-1]["content"])
+        self.assertEqual(self.agent.stopped_reason, "completed")
+
     async def test_exhausted_continuation_is_not_reported_completed(self):
         self.agent.config.max_auto_continues = 1
         self.attach(lambda body, count: stream(

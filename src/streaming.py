@@ -6,6 +6,7 @@ ThinkFlow Streaming — SSE 流处理
 
 import json
 import re
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import AsyncIterator
@@ -13,6 +14,10 @@ from typing import AsyncIterator
 import httpx
 
 from .usage_tracker import TurnUsage
+
+
+REJECTED_STOPS = ("content_filter", "refusal", "pause_turn")
+TRUNCATED_STOPS = ("length", "max_tokens", "model_context_window_exceeded")
 
 
 class EventType(Enum):
@@ -47,38 +52,48 @@ class CheckOrder:
     """Hold a channel switch only while the other channel could be starting a check."""
 
     def __init__(self, reasoning, text):
-        self.parsers = ((EventType.THINKING_DELTA, reasoning), (EventType.TEXT_DELTA, text))
+        self.parsers = {EventType.THINKING_DELTA: reasoning, EventType.TEXT_DELTA: text}
+        self.waiting = None
         self.held = []
 
     def feed(self, event):
-        if event.type == EventType.ERROR:
+        if (event.type == EventType.ERROR or
+                event.type == EventType.MESSAGE_STOP and event.finish_reason in REJECTED_STOPS + TRUNCATED_STOPS):
             self.held.clear()
             yield event
             return
-        for channel, parser in self.parsers:
-            if not parser.possible_check():
-                continue
-            if event.type == EventType.MESSAGE_STOP:
-                if parser.only_check_possible():
-                    yield StreamEvent(EventType.INTERRUPTED_CHECK)
-                    return
-                break
-            if event.type != channel:
-                self.held.append(event)
-                return
-            if self.held:
-                suffix = event.thinking_text or event.text
-                if parser.opens_check(suffix):
-                    yield StreamEvent(EventType.INTERRUPTED_CHECK)
-                    return
-                if parser.possible_check(suffix):
-                    yield event
-                    return
-            break
-        if self.held:
-            yield from self.held
-            self.held.clear()
-        yield event
+        work = deque([event])
+        while work:
+            current = work.popleft()
+            if self.waiting is not None:
+                parser = self.parsers[self.waiting]
+                if current.type == EventType.MESSAGE_STOP:
+                    if self.held and parser.only_check_possible():
+                        yield StreamEvent(EventType.INTERRUPTED_CHECK)
+                        return
+                elif current.type != self.waiting:
+                    self.held.append(current)
+                    continue
+                elif self.held:
+                    suffix = current.thinking_text or current.text
+                    if parser.opens_check(suffix):
+                        yield StreamEvent(EventType.INTERRUPTED_CHECK)
+                        return
+                    if parser.possible_check(suffix):
+                        yield current
+                        continue
+                self.waiting = None
+                if self.held:
+                    # A released fragment may itself open a check in the other
+                    # channel. Replay in order through this same decision point.
+                    work.appendleft(current)
+                    work.extendleft(reversed(self.held))
+                    self.held.clear()
+                    continue
+            yield current
+            parser = self.parsers.get(current.type)
+            if parser is not None and parser.possible_check():
+                self.waiting = current.type
 
 
 def _anthropic_event(data: dict) -> StreamEvent | None:
@@ -264,7 +279,7 @@ async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | 
                 continue
 
             pending_finish = choice.get("finish_reason") or ""
-            if pending_finish == "content_filter":
+            if pending_finish in REJECTED_STOPS:
                 continue
             delta = choice.get("delta") or {}
             reasoning = _fragment(delta.get("reasoning_content"), tails, (0, "reasoning_content"))

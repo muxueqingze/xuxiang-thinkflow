@@ -26,7 +26,7 @@ class OutputCapture:
 
     @property
     def truncated(self):
-        return self.chars > self.max_chars or bool(self.archive_error)
+        return self.chars > self.max_chars or not self.complete
 
     def _archive_failed(self, error: OSError):
         detail = error.strerror or str(error)

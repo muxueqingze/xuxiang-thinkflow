@@ -75,6 +75,11 @@ test('missing or unavailable directories are skipped with warning without rewrit
   const unavailable = await restoreWorkspace({ request: async () => { throw new Error('local failure'); } }, store);
   assert.equal(unavailable.state, null);
   assert.match(unavailable.warning, /无法恢复/);
+  assert.doesNotMatch(unavailable.warning, /local failure/);
+  const diagnostic = await restoreWorkspace({ request: async () => { throw new Error('private detail'); } },
+    store, () => '会话记录损坏');
+  assert.match(diagnostic.warning, /workspace.*无法恢复.*会话记录损坏/);
+  assert.doesNotMatch(diagnostic.warning, /private detail/);
 });
 
 test('corrupt navigation stays untouched until a successful user selection, then is backed up before repair', t => {

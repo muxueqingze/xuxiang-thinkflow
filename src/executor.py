@@ -19,8 +19,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional
 
-from .parser import Command
-from .security import SecurityPolicy
+from .parser import FILE_WRITES, Command
+from .security import SecurityPolicy, inside_root
 from .output_capture import OutputCapture
 from .output_store import OutputStore
 from .process_owner import spawn_owned, stop_owned
@@ -34,6 +34,19 @@ from .changes import (
 
 # Bound work at a new user input, independently of the size of the workspace.
 RECENT_FILE_LIMIT = 8
+
+
+def python_command(*args: str) -> list[str]:
+    """Use the same interpreter and UTF-8 argument order for plugins and tf-python."""
+    executable = os.environ.get("THINKFLOW_PYTHON")
+    if not executable and getattr(sys, "frozen", False):
+        runtime = os.path.join(os.path.dirname(sys.executable), "python")
+        executable = os.path.join(runtime, "python.exe")
+        # The bundled interpreter needs a shim for stdin and script import paths.
+        if args and (args == ("-",) or not args[0].startswith("-")):
+            shim = os.path.join(runtime, "thinkflow_stdin.py")
+            args = (shim,) if args == ("-",) else (shim, *args)
+    return [executable or sys.executable, "-X", "utf8", *args]
 
 
 @dataclass
@@ -88,9 +101,13 @@ def _apply_edits(content: str, command: Command, observed: ReadObservation | Non
                 or not all(isinstance(value, str) for value in pair.values())):
             raise ValueError(f"第 {index} 处需要字符串 old_text 和 new_text。")
         old = pair["old_text"]
+        if not old:
+            raise ValueError(f"第 {index} 处 old_text 不能为空。请给出替换位置的原文。")
         start = content.find(old)
-        if not old or start < 0 or content.find(old, start + 1) >= 0:
-            raise ValueError(f"第 {index} 处 oldText 必须唯一且非空（包括重叠匹配）")
+        if start < 0:
+            raise ValueError(f"第 {index} 处未找到 old_text。请对照原文核对空白、换行与转义。")
+        if content.find(old, start + 1) >= 0:
+            raise ValueError(f"第 {index} 处 old_text 匹配不唯一。请加入相邻原文，重叠匹配也计入。")
         end = start + len(old)
         if observed is not None and not observed.covers(start, end):
             raise FileRevisionConflict(f"read_required: edit {index} extends beyond the observed range; read that range first")
@@ -104,6 +121,19 @@ def _apply_edits(content: str, command: Command, observed: ReadObservation | Non
         cursor = end
     parts.append(content[cursor:])
     return "".join(parts).encode("utf-8"), spans
+
+
+async def await_settled(work, *, stop: threading.Event | None = None):
+    """Keep ownership through repeated cancellation. Return the result and cancellation flag."""
+    cancelled = False
+    while not work.done():
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError:
+            cancelled = True
+            if stop is not None:
+                stop.set()
+    return work.result(), cancelled
 
 
 class ExecutionCancelled(asyncio.CancelledError):
@@ -305,35 +335,20 @@ class Executor:
 
     async def execute(self, command: Command, *, bash_cwd: str | None = None) -> ExecutionResult:
         """执行命令，返回结果。"""
-        dispatch = {
-            "read": self._read_command,
-            "write": self._write,
-            "append": self._append,
-            "mkdir": self._mkdir,
-            "touch": self._touch,
-            "copy": self._copy,
-            "bash": lambda cmd: self._bash(cmd, cwd=bash_cwd),
-            "python": self._python_command,
-            "edit": self._edit,
-        }
-
-        handler = dispatch.get(command.tool)
-        if not handler:
-            return ExecutionResult(
-                success=False,
-                tool=command.tool,
-                error=f"未知工具类型: {command.tool}",
-            )
-
         try:
-            return await handler(command)
-        except Exception as e:
-            return ExecutionResult(
-                success=False,
-                tool=command.tool,
-                path=command.path or "",
-                error=f"执行异常: {e}",
-            )
+            if command.tool in FILE_WRITES:
+                return await self._file_command(command)
+            if command.tool == "read":
+                if command.path is None:
+                    return ExecutionResult(False, "read", error="缺少 path")
+                return await self.read(command.path, command.offset, command.limit, glob=command.glob)
+            if command.tool == "bash":
+                return await self._bash(command, cwd=bash_cwd)
+            if command.tool == "python":
+                return await self.python(command.cmd, ref=command.ref, cwd=command.cwd)
+            return ExecutionResult(False, command.tool, error=f"未知工具类型: {command.tool}")
+        except Exception as exc:
+            return ExecutionResult(False, command.tool, path=command.path or "", error=f"执行异常: {exc}")
 
     def _normalize_path(self, path: str) -> str:
         """展开用户路径，并把相对路径固定到 agent cwd 下。"""
@@ -344,15 +359,10 @@ class Executor:
 
     def _resolve_path(self, path: str, operation: str) -> str:
         resolved = self._normalize_path(path)
-        self.security.check_path(resolved, self.allowed_paths, operation)
+        self.security.check_path(resolved, self.allowed_paths, operation, cwd=self.cwd)
         if self.change_store is not None:
             canonical = os.path.normcase(os.path.realpath(resolved))
-            private_root = os.path.normcase(os.path.realpath(self.change_store.root))
-            try:
-                private = os.path.commonpath([canonical, private_root]) == private_root
-            except ValueError:
-                private = False
-            if private:
+            if inside_root(canonical, self.change_store.root):
                 raise PermissionError("change_store_path: private receipts are not model inputs or tool targets")
         return resolved
 
@@ -360,20 +370,17 @@ class Executor:
     async def _file_io(function, *args, stop: threading.Event | None = None):
         """Settle file I/O before unwinding, signalling cooperative searches first."""
         work = asyncio.get_running_loop().run_in_executor(None, copy_context().run, function, *args)
-        try:
-            return await asyncio.shield(work)
-        except asyncio.CancelledError:
-            if stop is not None:
-                stop.set()
-            while not work.done():
-                try:
-                    await asyncio.shield(work)
-                except asyncio.CancelledError:
-                    continue
-            result = work.result()
+        result, cancelled = await await_settled(work, stop=stop)
+        if cancelled:
             if stop is None and isinstance(result, ExecutionResult):
-                raise ExecutionCancelled(result) from None
-            raise
+                raise ExecutionCancelled(result)
+            raise asyncio.CancelledError
+        return result
+
+    def resolve_write_target(self, target: str) -> str:
+        path = self._resolve_path(target, "write")
+        reject_symbolic_path(path)
+        return path
 
     def write_key(self, target: str) -> str:
         """Match SDK rules using the same workspace and case rules as writes."""
@@ -542,11 +549,6 @@ class Executor:
             data = stream.read(limit + 1)
         return data[:limit], len(data) <= limit
 
-    async def _read_command(self, command: Command) -> ExecutionResult:
-        if command.path is None:
-            return ExecutionResult(success=False, tool="read", error="缺少 path")
-        return await self.read(command.path, command.offset, command.limit, glob=command.glob)
-
     async def _unique_read_target(self, path: str, pattern: str) -> tuple[str, str]:
         if not isinstance(path, str) or not path.strip():
             raise ValueError("使用 glob 时，path 必须指定搜索根目录。")
@@ -690,6 +692,7 @@ class Executor:
         defer_until_feedback: str | None = None,
     ) -> ExecutionResult:
         """A single complete, unredacted result can establish a local edit range."""
+        file_glob = file_glob or "*"
         hits = 0
         candidate = None
 
@@ -741,29 +744,23 @@ class Executor:
             result.read_note = "[Exact edit: visible text only]"
         return result
 
-    @staticmethod
-    def _read_file(path: str) -> str:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read()
-
     def _check_revision(self, path: str, before: bytes | None, *, exact_edit: bool = False) -> ReadObservation | None:
-        current = content_revision(before)
-        key = self._revision_key(path)
-        known = self._read_revisions.get(key)
         if not self.require_read_revision:
             return
-        if known is not None and known != current:
-            error = StaleFullRead if before is not None and exact_edit else FileRevisionConflict
-            raise error("revision_conflict: file changed since the model's full read; read again")
+        key = self._revision_key(path)
+        known = self._read_revisions.get(key)
         if known is not None:
+            if known != content_revision(before):
+                error = StaleFullRead if before is not None and exact_edit else FileRevisionConflict
+                raise error("revision_conflict: file changed since the model's full read; read again")
             return
         observed = self._read_observations.get(key)
         if observed is not None:
-            if observed.revision != current:
+            if observed.revision != content_revision(before):
                 raise FileRevisionConflict("revision_conflict: file changed since the model's range read; read again")
             if exact_edit and observed.ranges:
                 return observed
-        if before is not None and known is None:
+        if before is not None:
             requirement = "the target range" if exact_edit else "the complete file"
             raise FileRevisionConflict(f"read_required: read {requirement} without redaction before modification")
 
@@ -780,21 +777,6 @@ class Executor:
         self._read_observations[target_key] = ReadObservation(revision, ranges)
         if ranges:
             self._remember_file(target_key)
-
-    async def _write(self, command: Command) -> ExecutionResult:
-        return await self._file_command(command)
-
-    async def _append(self, command: Command) -> ExecutionResult:
-        return await self._file_command(command)
-
-    async def _touch(self, command: Command) -> ExecutionResult:
-        return await self._file_command(command)
-
-    async def _copy(self, command: Command) -> ExecutionResult:
-        return await self._file_command(command)
-
-    async def _mkdir(self, command: Command) -> ExecutionResult:
-        return await self._file_command(command)
 
     async def _file_command(self, command: Command) -> ExecutionResult:
         if command.path is None:
@@ -813,8 +795,7 @@ class Executor:
             if command.match not in (None, "file"):
                 return ExecutionResult(False, tool="edit", error='edit 的 match 仅支持 "file"')
         target = command.dest if command.tool == "copy" else command.path
-        path = self._resolve_path(target, "write")
-        reject_symbolic_path(path)
+        path = self.resolve_write_target(target)
         async with self._path_locks[self._revision_key(path)]:
             return await self._file_io(self._mutate_file, command, path)
 
@@ -825,9 +806,7 @@ class Executor:
             receipt = ""
             applied = False
             try:
-                path = self._resolve_path(path, "write")
-                reject_symbolic_path(path)
-                path = disk_spelling(path)
+                path = disk_spelling(self.resolve_write_target(path))
                 if command.tool == "mkdir":
                     if os.path.isdir(path):
                         return ExecutionResult(True, tool="mkdir", path=path)
@@ -878,8 +857,7 @@ class Executor:
                         kind="directory" if command.tool == "mkdir" else "file",
                     )
                 # No workspace mkdir or write is allowed before intent commits.
-                self._resolve_path(path, "write")
-                reject_symbolic_path(path)
+                self.resolve_write_target(path)
                 if command.tool == "mkdir":
                     if receipt:
                         self.file_checks.verify()
@@ -912,12 +890,14 @@ class Executor:
                             applied = True
                             raise
                     applied = True
-                    if content_revision(read_optional_bytes(path)) != content_revision(after):
+                # The store verifies the bytes against the durable intent before
+                # completing it. Direct calls instead compare their candidate here.
+                confirmed = self.change_store.complete(receipt) if receipt else None
+                revision = ""
+                if after is not None:
+                    if not confirmed and read_optional_bytes(path) != after:
                         raise FileRevisionConflict("revision_conflict: file changed during write")
-                if receipt:
-                    self.change_store.complete(receipt)
-                if command.tool != "mkdir":
-                    revision = content_revision(after)
+                    revision = confirmed["expected_revision"] if confirmed else content_revision(after)
                     key = self._revision_key(path)
                     if observed is not None:
                         self._discard_pending_reads(key)
@@ -930,10 +910,9 @@ class Executor:
                         self._inherit_copy_baseline(source, key, revision)
                     else:
                         self._grant_full_read(key, revision)
-                size = len(command.content.encode("utf-8")) if command.tool == "append" else len(after or b"")
+                size = len(after or b"") - (len(before or b"") if command.tool == "append" else 0)
                 return ExecutionResult(True, tool=command.tool, path=path, bytes_written=size,
-                                       revision=content_revision(after) if command.tool != "mkdir" else "",
-                                       change_id=receipt)
+                                       revision=revision, change_id=receipt)
             except Exception as error:
                 # CLI/SDK can have a committed change without a private receipt.
                 # A durable intent without final confirmation also stays unknown.
@@ -947,16 +926,10 @@ class Executor:
                                        error=str(error), status=status, change_id=receipt,
                                        stale_edit=isinstance(error, StaleFullRead))
 
-    @staticmethod
-    def _write_file(path: str, data: bytes):
-        atomic_write_bytes(path, data)
-
     async def _bash(self, command: Command, *, cwd: str | None = None) -> ExecutionResult:
         cmd = command.cmd
-        if cmd is None:
-            return ExecutionResult(
-                success=False, tool="bash", error="缺少 cmd",
-            )
+        if not cmd or cmd.isspace():
+            return ExecutionResult(False, "bash", error="缺少 cmd")
         try:
             self.security.check_bash(cmd)
         except PermissionError as e:
@@ -969,26 +942,16 @@ class Executor:
 
         return await self._run_process(cmd, shell=True, tool="bash", cwd=command.cwd if cwd is None else cwd)
 
-    async def _python_command(self, command: Command) -> ExecutionResult:
-        return await self.python(command.cmd, ref=command.ref, cwd=command.cwd)
-
     async def python(self, code: str, *, ref: str | None = None, cwd: str | None = None) -> ExecutionResult:
         """Run a Python code block directly, without shell quoting or a script file."""
+        if not code or code.isspace():
+            return ExecutionResult(False, "python", error="缺少 Python 源码")
         try:
             self.security.check_bash(code)
         except PermissionError as error:
             return ExecutionResult(success=False, tool="python", error=str(error), exit_code=126)
-        executable = os.environ.get("THINKFLOW_PYTHON")
-        if executable:
-            command = [executable, "-X", "utf8", "-"]
-        elif getattr(sys, "frozen", False):
-            runtime = os.path.join(os.path.dirname(sys.executable), "python")
-            command = [os.path.join(runtime, "python.exe"), "-X", "utf8",
-                       os.path.join(runtime, "thinkflow_stdin.py")]
-        else:
-            command = [sys.executable, "-X", "utf8", "-"]
         if ref is None:
-            return await self._run_process(command, shell=False, tool="python", stdin=code, cwd=cwd)
+            return await self._run_process(python_command("-"), shell=False, tool="python", stdin=code, cwd=cwd)
         if self.request_text is None:
             return ExecutionResult(False, tool="python", error="A request reference needs a conversation.")
         try:
@@ -1007,7 +970,7 @@ class Executor:
             "exec(compile(source, __file__, 'exec'))"
         )
         framed = f"{len(code.encode('utf-8'))}\n{code}{data}"
-        return await self._run_process([*command[:3], "-c", bootstrap], shell=False, tool="python",
+        return await self._run_process(python_command("-c", bootstrap), shell=False, tool="python",
                                        stdin=framed, cwd=cwd)
 
     async def run_command(self, command: list[str], *, tool: str, stdin: str,
@@ -1078,12 +1041,9 @@ class Executor:
             # Cancellation during normal exit or timeout cleanup must not
             # discard the settled exit code, captured output or its references.
             cleanup = asyncio.create_task(finish_process())
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    cancelled = True
-            cleanup_incomplete = cleanup.result() is None
+            settled, cancelled_during_cleanup = await await_settled(cleanup)
+            cancelled |= cancelled_during_cleanup
+            cleanup_incomplete = settled is None
 
         status = ""
         error = "命令超时" if timed_out else captures["stderr"].text if proc.returncode != 0 else ""
@@ -1095,24 +1055,30 @@ class Executor:
             error = "Execution cancelled; captured output is available for inspection."
         result = self._captured_result(captures, tool=tool, exit_code=proc.returncode, error=error,
                                        timed_out=timed_out, status=status)
-        failures = [f"{name}：{capture.archive_error}" for name, capture in captures.items() if capture.archive_error]
+        failures = [f"{name}：{capture.archive_error}，{'仅保留预览' if capture.truncated else '输出完整'}"
+                    for name, capture in captures.items() if capture.archive_error]
         if failures:
             detail = self.redact_output("；".join(failures))
             result.archive_error = result.read_note = (
-                f"输出归档失败（{detail}）。以上通道仅保留预览，请勿因归档失败重复执行命令。")
+                f"输出归档失败（{detail}）。请勿因归档失败重复执行命令。")
         if cancelled:
             raise ExecutionCancelled(result) from None
         return result
 
     @staticmethod
     def _captured_result(captures, *, tool, exit_code, error="", timed_out=False, status=""):
+        outputs = dict(captures)
+        if error and error == captures["stderr"].text:
+            # The process error is stderr. Both addresses refer to the same
+            # complete stream, never to a second archive of its bounded tail.
+            outputs["error"] = captures["stderr"]
         return ExecutionResult(
             success=exit_code == 0 and not timed_out and not status,
             tool=tool, stdout=captures["stdout"].text, stderr=captures["stderr"].text,
             exit_code=exit_code, error=error, timed_out=timed_out, status=status,
-            truncated=any(capture.truncated or not capture.complete for capture in captures.values()),
-            output_refs={name: capture.ref for name, capture in captures.items() if capture.ref},
-            output_sizes={name: capture.chars for name, capture in captures.items() if capture.ref},
+            truncated=any(capture.truncated for capture in captures.values()),
+            output_refs={name: c.ref for name, c in outputs.items() if c.ref},
+            output_sizes={name: c.chars for name, c in outputs.items() if c.ref or c.archive_error},
         )
 
     @staticmethod
@@ -1144,6 +1110,3 @@ class Executor:
     async def _stop_process_tree(proc):
         """Only terminate the process tree created by this executor."""
         await stop_owned(proc)
-
-    async def _edit(self, command: Command) -> ExecutionResult:
-        return await self._file_command(command)

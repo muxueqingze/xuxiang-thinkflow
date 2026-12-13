@@ -54,6 +54,70 @@ class ContextBudgetTests(unittest.TestCase):
         self.assertFalse(stats.changed)
         self.assertEqual(unchanged, tail)
 
+    def test_simultaneous_limits_reserve_the_actual_summary_once(self):
+        # A different provider can omit the old reasoning while the local
+        # character budget still counts the complete persisted history.
+        history = [{"role": "assistant", "content": str(i), "reasoning_content": "x" * 1000}
+                   for i in range(24)]
+        sizes = [estimate_message_tokens({"role": "assistant", "content": m["content"]})
+                 for m in history]
+        request_size = (sum(sizes) + 1200, sizes)
+
+        def retained(cap):
+            config = CompactionConfig(max_chars=20000, max_input_tokens=1000, max_summary_chars=cap)
+            messages, stats = compact_messages(history, config, request_size=request_size)
+            self.assertTrue(stats.changed)
+            self.assertLessEqual(stats.summary_chars, 1000)
+            return [m['content'] for m in messages[1:]]
+
+        self.assertEqual(retained(16000), retained(1000))
+
+    def test_even_a_small_budget_never_splices_the_entire_body_back_on(self):
+        from src.context import ContextManager
+        from src.delivery import VerificationResult
+        from src.executor import ExecutionResult
+        from src.parser import Command
+
+        body = '前' * 5000 + '后' * 5000
+        report = VerificationResult(Path('project'), [('build', ExecutionResult(False, 'bash', stderr=body))])
+        for cap in (1, 60, 120, 121, 159, 160, 161, 999):
+            with self.subTest(cap=cap):
+                feedback = report.to_feedback(cap)
+                self.assertLessEqual(len(feedback), cap)
+                if cap <= 120:
+                    continue
+                self.assertTrue(feedback.endswith('后'))
+                ctx = ContextManager()
+                ctx.record(Command('1', 'read', path='story'), ExecutionResult(True, 'read', content=body))
+                record = ctx.records[0]
+                record.injected = 1
+                ctx.compact_history(payload_budget=cap)
+                self.assertLessEqual(len(record.stdout), cap)
+                kept = record.stdout.count('前') + record.stdout.count('后')
+                self.assertIn(f'CLIPPED {len(body) - kept} CHARS', record.stdout)
+                self.assertTrue(record.stdout.startswith('前') and record.stdout.endswith('后'))
+                first = record.stdout
+                ctx.compact_history(payload_budget=cap)
+                self.assertEqual(record.stdout, first)
+
+    def test_size_pressure_only_discards_oversized_unpaired_thinking(self):
+        config = CompactionConfig(max_chars=2000)
+        user = {"role": "user", "content": "resume"}
+        for fields in ({"reasoning_content": "x" * 3000, "content": ""},
+                       {"content": [{"type": "thinking", "thinking": "x" * 3000}]}):
+            tail = {"role": "assistant", **fields}
+            compacted, stats = compact_messages([user, tail], config)
+            self.assertTrue(stats.changed)
+            self.assertEqual(compacted, [user])
+            self.assertEqual(stats.after_chars, len('{"content":"resume","role":"user"}'))
+        for last in ({"content": "answer", "reasoning_content": "x" * 3000},
+                     {"reasoning_content": "short", "content": ""},
+                     {"content": [{"type": "thinking", "thinking": "x" * 3000},
+                                  {"type": "text", "text": "answer"}]},
+                     {"reasoning_content": "x" * 3000, "_thinkflow_actions": ["receipt:9"]}):
+            latest = {"role": "assistant", **last}
+            self.assertEqual(compact_messages([user, latest], config)[0][-1], latest)
+
     def test_oversize_final_result_keeps_its_entire_native_tool_batch(self):
         openai = [
             {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'first'}, {'id': 'second'}]},
@@ -213,6 +277,20 @@ class RequestBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(events[0]['before_tokens_estimate'], events[0]['after_tokens_estimate'])
         self.assertEqual(self.agent.last_input_tokens_estimate, estimate_request_tokens(self.requests[0]))
 
+    async def test_frame_changed_by_budget_observer_is_visible_only_after_the_sent_prefix(self):
+        def update_plan(event):
+            if event['type'] == 'context_budget':
+                self.agent.task_plan['context'] = {'summary': 'Late revision'}
+
+        self.agent.events.observers.append(update_plan)
+        self.agent.messages = [{'role': 'assistant', 'content': 'older detail ' * 4000}]
+        await self.agent.run('Deliver the report.')
+        sent = self.requests[0]['messages']
+        self.assertNotIn('Late revision', json.dumps(sent))
+        next_view = self.agent.build_request_body(self.agent.build_system_prompt())['messages']
+        self.assertEqual(next_view[:len(sent)], sent)
+        self.assertIn('Late revision', json.dumps(next_view[len(sent):]))
+
     async def test_projected_read_and_old_usage_do_not_trigger_an_unneeded_compaction(self):
         original = 'retained source\n' * 1800
         await self.agent._handle_traditional_tools([
@@ -238,6 +316,35 @@ class RequestBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.agent.compaction_count, 0)
         self.assertFalse(any(event['type'] == 'context_budget' for event in self.events))
+
+
+class CombinedPressureTests(unittest.TestCase):
+    def test_drop_and_regular_compaction_share_one_decision(self):
+        from src.compaction import estimate_message_chars
+
+        prior = [{'role': 'assistant', 'content': str(i) + 'y' * 900} for i in range(10)]
+        messages = prior + [{'role': 'assistant', 'content': '', 'reasoning_content': 'x' * 24000}]
+        costs = [estimate_message_tokens(m) for m in messages]
+        config = CompactionConfig(max_chars=0, max_messages=0, max_input_tokens=2000,
+                                  keep_recent_messages=2, max_summary_chars=320)
+        trimmed, stats = compact_messages(messages, config, request_size=(sum(costs) + 550, costs))
+        self.assertEqual(trimmed[-2:], prior[-2:])
+        self.assertLessEqual(sum(map(estimate_message_tokens, trimmed)) + 550, 2000)
+        self.assertEqual(stats.before_chars, estimate_message_chars(messages))
+        self.assertEqual(stats.after_chars, estimate_message_chars(trimmed))
+        self.assertEqual((stats.before_messages, stats.after_messages, stats.compacted_messages), (11, 3, 9))
+        config.max_chars = 16000
+        forced, _ = compact_messages(messages, config, force=True)
+        self.assertEqual(forced, trimmed)
+
+    def test_short_diagnostic_budget_keeps_a_visible_tail(self):
+        from src.context_budget import clip_excerpt
+
+        for label, size in (('THINKFLOW DELIVERY FEEDBACK', 60), ('', 30)):
+            text = clip_excerpt('start' + 'x' * 9000 + '!', size, label=label)
+            self.assertLessEqual(len(text), size)
+            self.assertTrue(text.startswith('s') and text.endswith('!'))
+            self.assertIn('clipped', text.lower())
 
 
 if __name__ == '__main__':

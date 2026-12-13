@@ -62,9 +62,9 @@ class ExtensionContinuity(unittest.IsolatedAsyncioTestCase):
                       compaction={"keep_recent_messages": 2}, security={"approval_mode": "request_all"},
                       context={"enabled": False}, interfaces={"plugins": ["weigh"], "skills": {"enabled": False}})
         client = httpx.AsyncClient(base_url=config["base_url"], transport=httpx.MockTransport(respond))
-        with patch.object(AgentLoop, "_new_http_client", return_value=client):
-            agent = create_agent(config, "", str(self.root), event_sink=self.events.append,
-                                 approval_handler=approval or AsyncMock(return_value=True))
+        agent = create_agent(config, "", str(self.root), event_sink=self.events.append,
+                             approval_handler=approval or AsyncMock(return_value=True))
+        agent.client = client
         self.addAsyncCleanup(agent.close)
         return agent
 

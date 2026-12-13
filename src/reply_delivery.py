@@ -1,39 +1,143 @@
 """Hold only prose following unsettled streamed commands, never the provider stream."""
 from __future__ import annotations
 
+import re
+from io import StringIO
+
+from .context import CURSOR_LABEL, LEDGER_HEADER
+from .text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter, visible_response
+
+
+_OBSERVATION = re.compile(
+    re.escape(LEDGER_HEADER) + "|" + re.escape(CURSOR_LABEL) + r"[0-9]+\r?\nrequest:[0-9]+:"
+)
+
 
 class ReplyDelivery:
-    def __init__(self, render):
+    def __init__(self, render, **syntax):
         self.render = render
+        self._source = StringIO()
+        self._syntax = syntax
+        self.filter = SafeTextStreamFilter(**syntax)
         self.cut = None
+        self.rejected = False
         self._pending = []
+        self._opening = ""
+        self._started = False
+        self.echo = ""
 
-    def hold(self, offset: int):
+    def visible(self, source: str) -> str:
+        return visible_response(source, **self._syntax)
+
+    @property
+    def end(self):
+        return self._source.tell()
+
+    @property
+    def text(self):
+        return self._source.getvalue()
+
+    def append(self, delta: str, *, literal=False) -> str:
+        if literal:
+            self.flush()
+            self.filter.source_end += len(delta)
+            self.write(delta, literal=True)
+        else:
+            delta = self._before_observation(delta)
+        self._source.write(delta)
+        return delta
+
+    def feed(self, end=None, *, delta=""):
+        # Most deltas can go straight through. Only materialize the source at
+        # a tool boundary or when rendering catches up after a hold.
+        start = self.filter.source_end
+        end = self.end if end is None else end
+        if end > start:
+            self.write(self.filter.feed(delta if end - start == len(delta) else self.text[start:end]))
+
+    def truncate(self, end):
+        self._source.seek(end)
+        self._source.truncate()
+
+    def flush(self):
+        self.write(self.filter.flush())
+
+    def finish(self, *, interrupted):
+        # Keep short ambiguous prefixes (for example "[" in a split link).
+        # A cut-off harness header cannot start the next delivered answer.
+        if interrupted and self._opening.lstrip().startswith((CURSOR_LABEL, "[THINKFLOW COMMAND LEDGER")):
+            if self.text.endswith(self._opening):
+                self.truncate(self.end - len(self._opening))
+            self._opening = ""
+        self.write("", literal=True)
+
+    def _before_observation(self, delta):
+        """A model can copy a status and emit more commands in the very same delta."""
+        for match in _OBSERVATION.finditer(self._opening + delta):
+            start = match.start() - len(self._opening)
+            end = match.end() - len(self._opening)
+            shown = self.visible(self.text + delta[:end])
+            if match[0] == LEDGER_HEADER:
+                if shown.lstrip() != LEDGER_HEADER:
+                    continue
+                self.echo = "ledger_echo"
+            else:
+                # Only unquoted prose, never a file payload or Markdown example.
+                gate = MarkdownFenceCommandGate(**self._syntax)
+                if not (gate.feed(shown) + gate.flush()).endswith(match[0]):
+                    continue
+                self.echo = "runtime_echo"
+            return delta[:max(0, start)]
+        return delta
+
+    def hold(self, offset: int, *, rejected=False):
         if self.cut is None:
+            if self._opening and self._opening.strip():
+                self.write("", literal=True)
             self.cut = offset
+        self.rejected |= rejected
 
-    def write(self, text: str):
+    def write(self, text: str, *, literal=False):
+        if self.echo or self.rejected:
+            return
+        text = self._opening + text
+        self._opening = ""
+        if not literal:
+            # Withhold only a possible split header. Ordinary prose streams now.
+            if not self._started and LEDGER_HEADER.startswith(text.lstrip()):
+                self._opening = text
+                return
+            pos = text.rfind(CURSOR_LABEL[0])
+            if pos >= 0:
+                suffix = re.sub("[0-9]+", "0", text[pos:].replace("\r", ""))
+                if (CURSOR_LABEL + "0\nrequest:0:").startswith(suffix):
+                    if not self._started and not text[:pos].strip():
+                        pos = 0
+                    self._opening, text = text[pos:], text[:pos]
         if not text:
             return
+        self._started = True
         if self.cut is None:
             self.render(text)
         else:
             self._pending.append(text)
 
     def confirm(self):
+        if self.rejected:
+            return
         self.cut = None
         if self._pending:
             text = "".join(self._pending)
             self._pending.clear()
             self.render(text)
 
-    def discard(self, text: str, blocks: list[dict] | None) -> str:
+    def discard(self, blocks: list[dict] | None):
         if self.cut is None:
-            return text
+            return
         self._pending.clear()
         if blocks:
             blocks[:] = self.prefix_blocks(blocks)
-        return text[:self.cut]
+        self.truncate(self.cut)
 
     def prefix_blocks(self, blocks):
         """Keep signatures verbatim in checkpoints while native tools are unsettled."""

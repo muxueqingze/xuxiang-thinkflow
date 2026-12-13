@@ -10,6 +10,56 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.executor import Executor
 from src.parser import Command
+from src.security import SecurityPolicy
+
+
+class WriteRootTests(unittest.IsolatedAsyncioTestCase):
+    async def test_readable_inputs_and_narrower_write_destinations(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        work = root / "project"
+        work.mkdir()
+        (work / "input").write_bytes(b"old")
+        policy = SecurityPolicy.from_config({"security": {"write_roots": [
+            "tmp/../输出", str(work / "ok.txt"), "../elsewhere"]}}, str(work))
+        executor = Executor(str(work), security=policy)
+        self.addCleanup(executor.close)
+        self.assertTrue((await executor.read("input")).success)
+        for command in (
+            Command("1", "copy", path="input", dest="输出/nested/a.txt"),
+            Command("2", "write", path="./ok.txt", content="ok"),
+        ):
+            result = await executor.execute(command)
+            self.assertTrue(result.success, result.error)
+        self.assertEqual((work / "输出/nested/a.txt").read_bytes(), b"old")
+        for command in (
+            Command("3", "write", path="ok.txt.bak", content="blocked"),
+            Command("4", "touch", path="input"),
+            Command("5", "append", path="输出/../input", content="bad"),
+            Command("6", "mkdir", path="输出2"),
+            Command("7", "copy", path="ok.txt", dest="input"),
+            Command("8", "edit", path="input", old_text="old", new_text="bad", match="file"),
+            Command("9", "write", path="../elsewhere", content="bad"),
+        ):
+            with self.subTest(command=command):
+                result = await executor.execute(command)
+                self.assertFalse(result.success, result)
+                self.assertIn("允许范围", result.error)
+        self.assertEqual((work / "input").read_bytes(), b"old")
+        self.assertFalse((root / "elsewhere").exists())
+
+    async def test_empty_list_prevents_writes_and_profile_changes_keep_the_limit(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            policy = SecurityPolicy.from_config({"security": {"write_roots": []}}, cwd)
+            executor = Executor(cwd, security=policy.with_profile("open", cwd))
+            self.addCleanup(executor.close)
+            result = await executor.execute(Command("1", "touch", path="out"))
+            self.assertIn("write_roots", result.error)
+            self.assertFalse(Path(cwd, "out").exists())
+
+    def test_invalid_write_roots_fail_at_configuration_time(self):
+        for value in ("dir", ["  "], [1], {}, True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "security.write_roots"):
+                SecurityPolicy.from_config({"security": {"write_roots": value}}, ".")
 
 
 class LinkedPathTests(unittest.IsolatedAsyncioTestCase):

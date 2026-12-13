@@ -65,6 +65,22 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.cwd / "a.txt").read_bytes(), b"old\n")
         self.assertEqual(self.store.list_changes(), [])
 
+    async def test_edit_reports_why_a_fragment_did_not_match_without_exposing_surroundings(self):
+        target = self.seed(data=b'heading\r\nsecret neighbor\r\nababab\r\n')
+        await self.command("read")
+        for old, issue in (("", "不能为空"), ("heading\n", "未找到"), ("abab", "不唯一")):
+            with self.subTest(old=old):
+                result = await self.command("edit", edits=[
+                    {"old_text": "heading", "new_text": "updated"},
+                    {"old_text": old, "new_text": "fix"},
+                ])
+                self.assertFalse(result.success)
+                self.assertIn("第 2 处", result.error)
+                self.assertIn(issue, result.error)
+                self.assertNotIn("secret neighbor", result.error)
+                self.assertEqual(target.read_bytes(), b'heading\r\nsecret neighbor\r\nababab\r\n')
+        self.assertEqual(self.store.list_changes(), [])
+
     async def test_same_size_and_mtime_external_edit_is_conflict(self):
         path = self.seed(data=b"AAAA")
         old_stat = path.stat()
@@ -420,6 +436,25 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
         receipt.write_text(json.dumps(entry))
         with self.assertRaises(PermissionError):
             self.store.diff(result.change_id)
+
+    async def test_unreadable_change_does_not_hide_healthy_file_history(self):
+        target = self.seed()
+        await self.executor.read(target.name)
+        updated = await self.command("write", content="current")
+        (self.store.root / "unrelated.json").write_text("{}", encoding="utf-8")
+        for i, text in enumerate(("{", "[]", '{"path":"elsewhere"}'), 1):
+            (self.store.root / f"{i:032x}.json").write_text(text, encoding="utf-8")
+        changes = self.store.list_changes()
+        self.assertEqual(len(changes), 4)
+        self.assertEqual(changes[-1]["id"], updated.change_id)
+        for item in changes[:-1]:
+            self.assertFalse(item["can_diff"] or item["can_revert"])
+            self.assertEqual(item["unavailable_reason"], "invalid_change_receipt")
+            with self.assertRaises(ValueError):
+                self.store.diff(item["id"])
+        self.assertIn("+current", self.store.diff(updated.change_id)["diff"])
+        self.store.revert(updated.change_id, updated.revision)
+        self.assertEqual(target.read_bytes(), b"old\n")
 
     async def test_symbolic_alias_and_parent_path_are_refused(self):
         target = self.seed()

@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,39 @@ class ConfigurationTests(unittest.TestCase):
             'native_tools': ['read', 'python']}
         write_config(self.home / 'config.json', value)
         return value
+
+    def test_unknown_execution_policies_fail_when_loaded(self):
+        from src.security import SecurityPolicy
+        for key, value in (("bash_policy", "always"), ("approval_mode", "request-all")):
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, key):
+                SecurityPolicy.from_config({"security": {key: value}}, str(self.project))
+
+    def test_quoted_values_remain_redacted_across_punctuation_and_escapes(self):
+        from src.security import SecurityPolicy
+        policy = SecurityPolicy()
+        source = (r'{"api_key": "alpha \"beta\" gamma", "safe": true}' + "\n"
+                  "DB_PASSWORD='test, words here' # demo\npassword=fixture")
+        self.assertEqual(policy.redact_text(source),
+                         '{"api_key": "[REDACTED]", "safe": true}\n'
+                         "DB_PASSWORD='[REDACTED]' # demo\npassword=[REDACTED]")
+
+    def test_starter_config_does_not_pin_permissions_when_switching_profiles(self):
+        from src.cli import write_config_template
+        from src.runtime import build_agent_config
+        path = self.project / "starter.json"
+        with patch.dict(os.environ, {"THINKFLOW_API_KEY": "fixture-private-value"}):
+            write_config_template(str(path))
+        raw = path.read_text(encoding="utf-8")
+        self.assertNotIn("fixture-private-value", raw)
+        template = json.loads(raw)
+        self.assertNotIn("allowed_roots", template["security"])
+        for profile in ("read-only", "locked", "balanced", "open"):
+            template["security"]["profile"] = profile
+            actual = build_agent_config(template, "", str(self.project))
+            defaults = build_agent_config({"security": {"profile": profile}}, "", str(self.project))
+            self.assertEqual(actual.security, defaults.security)
+            self.assertEqual(actual.compaction, defaults.compaction)
+            self.assertEqual(actual.interfaces, defaults.interfaces)
 
     def test_project_inherits_provider_and_replaces_only_requested_settings(self):
         self.global_settings()
@@ -114,6 +148,17 @@ class ConfigurationTests(unittest.TestCase):
             command('set', 'max_read_chars', 'invalid')
         self.assertEqual((self.home / 'config.json').read_bytes(), before)
 
+    @unittest.skipUnless(shutil.which('node'), 'desktop requires Node.js')
+    def test_desktop_and_runtime_accept_the_same_settings_before_handshake(self):
+        from src.configuration import RUNTIME_CONFIG_FIELDS
+        from src.desktop_service import DEFAULT_CONFIG
+
+        result = subprocess.check_output(['node', '-p', "JSON.stringify(require('./desktop/settings.cjs'))"],
+                                         cwd=Path(__file__).resolve().parents[1], timeout=20)
+        desktop = json.loads(result)
+        self.assertEqual(set(desktop['RUNTIME_CONFIG_FIELDS']), set(RUNTIME_CONFIG_FIELDS))
+        self.assertEqual(desktop['DEFAULTS'], {k:v for k,v in DEFAULT_CONFIG.items() if k != 'api_key'})
+
     def test_public_runtime_has_no_cli_dependency_and_preview_matches_config(self):
         from src.runtime import build_agent_config, effective_config
         sparse = {'security': {'profile': 'read-only'}, 'compaction': {'max_chars': 5000},
@@ -135,6 +180,22 @@ class ConfigurationTests(unittest.TestCase):
             cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
             env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}, timeout=20)
         self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_import_preserves_host_console_and_cli_chooses_utf8_on_entry(self):
+        program = """import os, sys
+from src import renderer
+os.environ.pop("PYTHONIOENCODING", None)
+console = renderer.console
+from src.cli import main
+assert sys.stdout.encoding == "ascii" and sys.stdout.errors == "strict"
+assert renderer.console is console and "PYTHONIOENCODING" not in os.environ
+sys.argv = ["thinkflow", "--version"]
+main()
+"""
+        result = subprocess.run([sys.executable, '-B', '-c', program], cwd=Path(__file__).resolve().parents[1],
+                                capture_output=True, timeout=20, env={**os.environ, 'PYTHONIOENCODING': 'ascii:strict'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('续想 ThinkFlow', result.stdout.decode('utf-8'))
 
     def test_public_cli_config_runs_without_model_or_credentials(self):
         env = {**os.environ, 'THINKFLOW_HOME': str(self.home), 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONUTF8': '1'}

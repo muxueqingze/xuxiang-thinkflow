@@ -21,6 +21,54 @@ from test_stream_completion_regression import Stream, choice
 
 
 class ProviderConsistencyTests(unittest.IsolatedAsyncioTestCase):
+    def test_activation_rejects_display_labels_as_wire_modes(self):
+        from src.provider import ProviderProfileConfig
+        from src.runtime import build_agent_config
+
+        for value in ('default', 'off', True, None):
+            with self.subTest(mode=value), self.assertRaisesRegex(ValueError, 'thinking_mode'):
+                build_agent_config({'model':'deepseek-chat', 'thinking_mode':value}, '')
+        active = ProviderConfig(model='active')
+        profile = ProviderProfileConfig(name='wrong')
+        profile.thinking_mode = 'default'
+        with self.assertRaisesRegex(ValueError, 'thinking_mode'):
+            active.select_profile(profile, 'other')
+        self.assertEqual((active.profile_name, active.model), ('', 'active'))
+
+    async def test_no_http_client_until_first_request_and_refresh_uses_latest_session(self):
+        from src.runtime import create_agent
+
+        clients = []
+
+        def open_client(**kwargs):
+            client = httpx.AsyncClient(**kwargs, transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, text="data: [DONE]\\n\\n")))
+            clients.append(client)
+            return client
+
+        with tempfile.TemporaryDirectory() as root:
+            config = {"base_url": "https://opencode.ai/v1", "model": "one", "context": {"enabled": False}}
+            agent = create_agent(config, "fixture", root, client_factory=open_client, event_sink=lambda _: None)
+            agent.load_snapshot({**agent.to_snapshot(), "session_id": "session-a"})
+            agent.reset_session()
+            await agent.close()
+            self.assertFalse(clients)
+            agent = create_agent(config, "fixture", root, client_factory=open_client, event_sink=lambda _: None)
+            self.addAsyncCleanup(agent.close)
+            agent.load_snapshot({**agent.to_snapshot(), "session_id": "session-b"})
+            self.assertFalse(clients)
+            first = agent.client
+            self.assertIs(first, agent.client)
+            self.assertEqual(first.headers["x-opencode-session"], "session-b")
+            agent.config.provider.base_url = "https://other.invalid/v1"
+            agent.refresh_provider_client()
+            await asyncio.sleep(0)
+            self.assertTrue(first.is_closed)
+            self.assertEqual(len(clients), 1)
+            self.assertEqual(agent.client.base_url.host, "other.invalid")
+            self.assertNotIn("x-opencode-session", agent.client.headers)
+            self.assertEqual(len(clients), 2)
+
     async def test_actual_request_paths_match_for_agent_adapter_and_desktop_probe(self):
         paths = []
         client = httpx.AsyncClient
@@ -54,6 +102,21 @@ class ProviderConsistencyTests(unittest.IsolatedAsyncioTestCase):
                         await provider.close()
                         await agent.close()
                     self.assertEqual(paths, [expected] * 3)
+
+    async def test_deepseek_adapter_restores_missing_reasoning_without_rewriting_history(self):
+        config = ProviderConfig(base_url="https://fixture.invalid", model="deepseek-flash",
+                                enable_native_tools=False, stream_options_include_usage=True)
+        history = [{"role": "assistant", "content": "old"},
+                   {"role": "assistant", "content": "new", "reasoning_content": "kept"}]
+        adapter = OpenAIProvider(config)
+        self.addAsyncCleanup(adapter.close)
+        with patch.object(adapter.client, "send", return_value=httpx.Response(200)) as send:
+            await adapter.stream_create(history, "session")
+        body = json.loads(send.call_args.args[0].content)
+        self.assertEqual([m.get("reasoning_content") for m in body["messages"][1:]], ["", "kept"])
+        self.assertNotIn("reasoning_content", history[0])
+        self.assertEqual(body["tool_choice"], "none")
+        self.assertEqual(body["stream_options"], {"include_usage": True})
 
     async def test_openai_interleaved_arguments_and_usage_after_finish(self):
         stream = Stream(
@@ -139,8 +202,8 @@ class ProviderConsistencyTests(unittest.IsolatedAsyncioTestCase):
                 client = httpx.AsyncClient(base_url='https://fixture.invalid', trust_env=False,
                                            transport=httpx.MockTransport(receive))
                 config = ProviderConfig(format='anthropic', model='fixture', max_tokens=2048)
-                with patch.object(AgentLoop, '_new_http_client', return_value=client):
-                    agent = AgentLoop(AgentConfig(cwd=directory, provider=config, max_retries=0), event_sink=observe)
+                agent = AgentLoop(AgentConfig(cwd=directory, provider=config, max_retries=0), event_sink=observe)
+                agent.client = client
                 try:
                     await agent.run('Append once and read it back.')
                     self.assertEqual([(r.tool, r.status) for r in agent.context.records],

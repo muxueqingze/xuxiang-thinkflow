@@ -27,7 +27,6 @@ from src.cli import (
     build_thinking_selection_items,
     create_agent,
     handle_slash_command,
-    load_discovered_config,
     current_permission_mode,
     cycle_permission_mode,
     resolve_system_prompt,
@@ -36,6 +35,7 @@ from src.cli import (
     write_config_template,
 )
 from src.compaction import COMPACTION_HEADER, CompactionConfig, compact_messages
+from src.configuration import load_configuration
 from src.context import CommandRecord, ContextManager
 from src.delivery import VerificationResult
 from src.executor import ExecutionResult, Executor
@@ -442,8 +442,7 @@ def test_agent_snapshot_roundtrip():
         agent = AgentLoop(config)
         try:
             agent.messages.append({"role": "user", "content": "hello"})
-            agent._executed_ids.add("1")
-            agent._executed_ids_order.append("1")
+            agent._remember_command("1", "receipt-hash")
             agent._turn_count = 3
             snapshot = agent.to_snapshot()
         finally:
@@ -453,7 +452,8 @@ def test_agent_snapshot_roundtrip():
         try:
             restored.load_snapshot(snapshot)
             assert restored.messages == [{"role": "user", "content": "hello"}]
-            assert restored._executed_ids == {"1"}
+            assert restored.to_snapshot()["executed_ids"] == ["1"]
+            assert restored.to_snapshot()["command_fingerprints"] == {"1": "receipt-hash"}
             assert restored._turn_count == 3
         finally:
             await restored.close()
@@ -1064,7 +1064,8 @@ def test_named_provider_profile_keeps_env_or_cli_overrides_when_profile_field_is
 def test_auto_discovery_skips_unrelated_or_malformed_config_json():
     with tempfile.TemporaryDirectory() as tmp:
         bad = os.path.join(tmp, "config.json")
-        good = os.path.join(tmp, "thinkflow.json")
+        good = os.path.join(tmp, ".thinkflow", "config.json")
+        os.makedirs(os.path.dirname(good))
         with open(bad, "w", encoding="utf-8") as f:
             f.write('{"app": "demo", "features": ["broken"}')
         with open(good, "w", encoding="utf-8") as f:
@@ -1075,8 +1076,13 @@ def test_auto_discovery_skips_unrelated_or_malformed_config_json():
                 "model": "model",
             }, f)
 
-        config = load_discovered_config([(bad, False), (good, False)])
-        assert config["model"] == "model"
+        for valid_json in (False, True):
+            if valid_json:
+                with open(bad, "w", encoding="utf-8") as f:
+                    json.dump({"app": "demo"}, f)
+            config = load_configuration(tmp, home=os.path.join(tmp, "empty-home"))
+            assert config.raw()["model"] == "model"
+            assert len(config.layers) == 1
 
 
 def test_auto_model_prefers_glm_then_kimi_then_deepseek():
@@ -1804,7 +1810,8 @@ def test_agent_auto_continues_after_runnable_script_write_without_execution():
                     'data: {"choices":[{"delta":{"content":"<tf-write id=\\"1\\" path=\\"gen_report.py\\">print(' + "'done'" + ')</tf-write>"},"finish_reason":"stop"}]}',
                 ]),
                 FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"<tf-bash id=\\"2\\" cmd=\\"python gen_report.py\\" />"},"finish_reason":"stop"}]}',
+                    "data: " + json.dumps({"choices": [{"delta": {"content":
+                        f'<tf-bash id="2" cmd="&quot;{sys.executable}&quot; -B gen_report.py" />'}, "finish_reason": "stop"}]}),
                 ]),
                 FakeResponse([
                     'data: {"choices":[{"delta":{"content":"verified"},"finish_reason":"stop"}]}',
@@ -1834,6 +1841,7 @@ def test_agent_auto_continues_after_runnable_script_write_without_execution():
                     for message in seen_bodies[1]["messages"]
                     if message.get("role") == "user"
                 )
+                assert agent.context.records[-1].exit_code == 0
                 out_path = os.path.join(tmp, "gen_report.py")
                 assert os.path.exists(out_path)
             finally:
@@ -2522,7 +2530,8 @@ def test_parser_seen_ids_use_rolling_window():
         commands = parser.feed(f'<tf-touch id="{i}" path="a.txt" />')
         assert len(commands) == 1
     assert len(parser._seen_ids) == MAX_SEEN_IDS
-    assert len(parser._seen_ids_order) == MAX_SEEN_IDS
+    assert next(iter(parser._seen_ids)) == '2'
+    assert next(reversed(parser._seen_ids)) == str(MAX_SEEN_IDS + 1)
 
     # id=1 已滑出窗口，重发不再报重复；窗口内的最新 id 重复仍会报错。
     assert parser.feed('<tf-touch id="1" path="a.txt" />')
@@ -2532,33 +2541,27 @@ def test_parser_seen_ids_use_rolling_window():
 
 
 def test_executed_ids_snapshot_keeps_most_recent():
-    """快照按 deque 顺序导出/恢复：截尾保最近，混合数字与非数字 id 不丢错端。"""
+    """Preserve chronological order across normal eviction and oversized legacy snapshots."""
     from src.agent_loop import MAX_EXECUTED_IDS
 
     agent = AgentLoop(AgentConfig(cwd="."))
-    total = MAX_EXECUTED_IDS + 10
-    sequence = []
-    for i in range(1, total + 1):
-        cmd_id = f"tool_{i}_bash" if i % 3 == 0 else str(i)
-        sequence.append(cmd_id)
-        agent._executed_ids_order.append(cmd_id)
-        agent._executed_ids.add(cmd_id)
-
+    sequence = [f"tool_{i}_bash" if i % 3 == 0 else str(i) for i in range(1, MAX_EXECUTED_IDS + 11)]
+    for cmd_id in sequence:
+        agent._remember_command(cmd_id, "hash-" + cmd_id)
     snapshot = agent.to_snapshot()
-    restored_ids = snapshot["executed_ids"]
-    assert len(restored_ids) == total
-    assert restored_ids == sequence, "导出必须保持执行顺序"
-
+    recent = sequence[-MAX_EXECUTED_IDS:]
+    assert snapshot["executed_ids"] == recent
+    assert snapshot["command_fingerprints"] == {key: "hash-" + key for key in recent}
     fresh = AgentLoop(AgentConfig(cwd="."))
-    fresh.load_snapshot(snapshot)
-    assert len(fresh._executed_ids_order) == MAX_EXECUTED_IDS
-    assert list(fresh._executed_ids_order) == sequence[-MAX_EXECUTED_IDS:], "恢复必须截尾保留最近"
-    assert fresh._executed_ids == set(sequence[-MAX_EXECUTED_IDS:])
+    fresh.load_snapshot(dict(snapshot, executed_ids=sequence))
+    assert fresh.to_snapshot()["executed_ids"] == recent
+    assert fresh.to_snapshot()["command_fingerprints"] == snapshot["command_fingerprints"]
     # 非数字 id 不再让恢复崩溃（曾因 isdigit/int 不一致抛 ValueError）。
     weird = dict(snapshot)
     weird["executed_ids"] = ["²", "1", "tool_2_bash"]
     fresh.load_snapshot(weird)
-    assert set(fresh._executed_ids) == {"²", "1", "tool_2_bash"}
+    assert fresh.to_snapshot()["executed_ids"] == weird["executed_ids"]
+    assert fresh.to_snapshot()["command_fingerprints"] == {}
 
 
 def run_all():

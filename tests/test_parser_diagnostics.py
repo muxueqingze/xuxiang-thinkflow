@@ -72,6 +72,9 @@ class ParserDiagnosticTests(unittest.TestCase):
             ('<tf-touch id="1" />', 'missing_path'),
             ('<tf-copy id="1" path="x" />', 'missing_dest'),
             ('<tf-bash id="1" />', 'missing_cmd'),
+            ('<tf-bash id="1" cmd="  " />', 'missing_cmd'),
+            ('<tf-python id="1" code="print(42)" />', 'missing_cmd'),
+            ('<tf-python id="1"> \t\n</tf-python>', 'missing_cmd'),
             ('<tf-edit id="1" path="x"><old>' + PRIVATE + '</old></tf-edit>', 'missing_edit_sections'),
             ('<tf-edit id="1" path="x" />', 'missing_edit_body'),
         ]

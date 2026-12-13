@@ -19,40 +19,25 @@ from pathlib import Path
 
 from rich.text import Text
 
-from .agent_loop import AgentLoop, AgentConfig
-from .compaction import CompactionConfig
-from .interfaces import InterfaceConfig
-from .interactive_controller import InteractiveController, add_input_bindings, slash_parts
+from .agent_loop import AgentLoop
+from .interactive_controller import InteractiveController, add_input_bindings, clip_line, save_unbound_session, slash_parts
 from .model_registry import (
-    choose_model,
     discover_openai_models,
-    merge_active_provider,
     provider_catalog,
     resolve_auto_model,
 )
-from .provider import (DEEPSEEK_EFFORTS, OPENAI_EFFORTS, ProviderConfig, ProviderProfileConfig,
+from .provider import (THINKING_PRESETS, ProviderConfig, ProviderProfileConfig, thinking_choices,
                        thinking_kind, thinking_label, thinking_setting, validate_thinking_budget)
 from .prompts import BUILTIN_SYSTEM_PROMPT
-from .security import SecurityPolicy, normalize_security_profile
+from .security import BASH_POLICIES, SecurityPolicy, normalize_security_profile, select_security_profile
 from .session import InvalidSessionError, SessionStore, StaleSessionError, transcript_text
 from .desktop_journal import pending_intents
-from .runtime_context import build_context_prompt, thinkflow_home
-from .skills import SkillConfig
-from .tui import run_tui
-from .runtime import resolve_system_prompt, build_provider_profiles, create_agent
-from .configuration import (load_configuration, apply_env_defaults, looks_like_thinkflow_config,
+from .runtime_context import thinkflow_home
+from .runtime import resolve_system_prompt, build_provider_profiles, create_agent, effective_config
+from .configuration import (load_configuration, apply_env_defaults,
                             read_config as load_config, merge_settings, parse_setting_value,
-                            set_setting, validate_runtime_settings)
+                            set_setting, string_list, validate_runtime_settings)
 from . import renderer
-
-os.environ.setdefault("PYTHONIOENCODING", "utf-8")
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-renderer.console = renderer.Console(theme=renderer.THEME)
-
-
 
 
 # ===== Slash Commands =====
@@ -64,6 +49,10 @@ class SlashCommandSpec:
     category: str = "general"
     selectable: bool = False
 
+
+PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
+SANDBOX_OPTIONS = (*PERMISSION_MODES, "locked", "balanced", "open")
+SANDBOX_USAGE = "|".join(SANDBOX_OPTIONS)
 
 SLASH_COMMAND_SPECS = (
     SlashCommandSpec("/help", "显示帮助", "system"),
@@ -89,7 +78,7 @@ SLASH_COMMAND_SPECS = (
     SlashCommandSpec("/interfaces", "显示开放接口状态", "inspect"),
     SlashCommandSpec("/skills", "列出可用 skills，可加关键词过滤", "inspect"),
     SlashCommandSpec("/security", "显示安全/沙箱配置", "security"),
-    SlashCommandSpec("/sandbox", "查看或切换沙箱：/sandbox locked|balanced|open", "security"),
+    SlashCommandSpec("/sandbox", f"查看或切换沙箱 /sandbox {SANDBOX_USAGE}", "security"),
     SlashCommandSpec("/pwd", "显示当前工作目录", "status"),
     SlashCommandSpec("/compact", "立即压缩旧上下文", "runtime"),
     SlashCommandSpec("/verbose", "切换 thinking 流显示", "runtime"),
@@ -99,15 +88,6 @@ SLASH_COMMAND_SPECS = (
 )
 
 SLASH_COMMANDS = {spec.name: spec.description for spec in SLASH_COMMAND_SPECS}
-
-
-THINKING_PRESETS = [
-    ("off", 0, "关闭手动思考预算"),
-    ("light", 1024, "轻量思考"),
-    ("medium", 4096, "中等思考"),
-    ("deep", 8192, "深度思考"),
-    ("max", 16384, "高预算思考"),
-]
 
 
 @dataclass
@@ -127,40 +107,20 @@ class ModelSelection:
 def provider_channel_label(provider: ProviderConfig) -> str:
     if provider.profile_name:
         return provider.profile_name
-    if provider.model_source:
-        return provider.model_source
-    return provider.format or "provider"
-
-
-
-
-
-
+    if len(provider.provider_profiles) == 1:
+        profile = provider.provider_profiles[0]
+        if profile.name == "default" and profile.base_url == provider.base_url:
+            return profile.name
+    return provider.model_source or provider.format or "provider"
 
 
 def apply_provider_profile(agent: AgentLoop, profile: ProviderProfileConfig, model: str):
-    provider = agent.config.provider
-    provider.profile_name = profile.name
-    provider.format = profile.format
-    provider.base_url = profile.base_url
-    provider.api_path = profile.api_path
-    provider.api_key = profile.api_key
-    provider.model = model
-    provider.thinking_budget = profile.thinking_budget
-    provider.thinking_mode = profile.thinking_mode
-    provider.reasoning_effort = profile.reasoning_effort
-    provider.max_tokens = profile.max_tokens
-    provider.stream_options_include_usage = profile.stream_options_include_usage
-    provider.prompt_cache_key = profile.prompt_cache_key
-    provider.anthropic_prompt_cache = profile.anthropic_prompt_cache
-    provider.enable_native_tools = profile.enable_native_tools
-    provider.native_tools = list(profile.native_tools)
-    provider.disabled_native_tools = list(profile.disabled_native_tools)
-    provider.available_models = list(profile.models)
-    provider.model_source = profile.model_source
-    provider.model_discovery_enabled = profile.model_discovery_enabled
-    provider.model_discovery_path = profile.model_discovery_path
+    agent.config.provider.select_profile(profile, model)
     agent.refresh_provider_client()
+
+
+def _model_profiles(provider: ProviderConfig) -> list[ProviderProfileConfig]:
+    return provider.provider_profiles or [provider.as_profile(provider_channel_label(provider))]
 
 
 def find_provider_profile(provider: ProviderConfig, name: str) -> ProviderProfileConfig | None:
@@ -171,39 +131,21 @@ def find_provider_profile(provider: ProviderConfig, name: str) -> ProviderProfil
     return None
 
 
+def _listed_models(profile, active_model):
+    models = list(dict.fromkeys(profile.models))
+    selected = active_model or profile.model
+    if selected and selected not in models:
+        models.insert(0, selected)
+    return models
+
+
 def build_model_selection_items(agent: AgentLoop) -> list[SelectionItem]:
     provider = agent.config.provider
-    profiles = provider.provider_profiles or [
-        ProviderProfileConfig(
-            name=provider_channel_label(provider),
-            format=provider.format,
-            base_url=provider.base_url,
-            api_path=provider.api_path,
-            api_key=provider.api_key,
-            model=provider.model,
-            thinking_budget=provider.thinking_budget,
-            thinking_mode=provider.thinking_mode,
-            reasoning_effort=provider.reasoning_effort,
-            max_tokens=provider.max_tokens,
-            stream_options_include_usage=provider.stream_options_include_usage,
-            prompt_cache_key=provider.prompt_cache_key,
-            anthropic_prompt_cache=provider.anthropic_prompt_cache,
-            enable_native_tools=provider.enable_native_tools,
-            native_tools=list(provider.native_tools),
-            disabled_native_tools=list(provider.disabled_native_tools),
-            models=list(provider.available_models),
-            model_source=provider.model_source,
-            model_discovery_enabled=provider.model_discovery_enabled,
-            model_discovery_path=provider.model_discovery_path,
-        )
-    ]
     items = []
-    for profile in profiles:
-        models = list(dict.fromkeys(profile.models or []))
-        if profile.model and profile.model not in models:
-            models.insert(0, profile.model)
-        for model in models:
-            current = "current" if profile.name == provider.profile_name and model == provider.model else ""
+    for profile in _model_profiles(provider):
+        active_model = provider.model if profile.name == provider_channel_label(provider) else None
+        for model in _listed_models(profile, active_model):
+            current = "current" if model == active_model else ""
             source = profile.model_source or ("discoverable" if profile.model_discovery_enabled else "configured")
             items.append(
                 SelectionItem(
@@ -218,15 +160,14 @@ def build_model_selection_items(agent: AgentLoop) -> list[SelectionItem]:
 
 def build_thinking_selection_items(provider: ProviderConfig) -> list[SelectionItem]:
     current = thinking_setting(provider)
-    kind = thinking_kind(provider)
-    if kind == "anthropic":
-        items = [SelectionItem(value, f"{name}  {value:,} tokens", "current" if current == value else "", desc)
-                 for name, value, desc in THINKING_PRESETS
-                 if value == 0 or provider.max_tokens is not None and value < provider.max_tokens]
-        if current and not any(item.value == current for item in items):
-            items.append(SelectionItem(current, f"{current:,} tokens", "current", "已配置预算"))
+    levels = thinking_choices(provider)
+    if thinking_kind(provider) == "anthropic":
+        labels = {value: (name + "  ", desc) for name, value, desc in THINKING_PRESETS}
+        items = []
+        for value in levels:
+            prefix, desc = labels.get(value, ("", "已配置预算"))
+            items.append(SelectionItem(value, f"{prefix}{value:,} tokens", "current" if current == value else "", desc))
         return items
-    levels = ("off", *DEEPSEEK_EFFORTS) if kind == "deepseek" else ("default", *OPENAI_EFFORTS)
     return [SelectionItem(level, level, "current" if current == level else "", {
         "off": "关闭思考",
         "default": "使用模型默认设置",
@@ -247,7 +188,7 @@ def build_resume_selection_items(store: SessionStore, sessions: list[Path]) -> l
                 )
             )
             continue
-        start = _clip_text(_strip_terminal_controls(meta.get("start", "")), 58) or "[empty]"
+        start = clip_line(_strip_terminal_controls(meta.get("start", "")), 58) or "[empty]"
         items.append(
             SelectionItem(
                 value=session_path,
@@ -303,40 +244,38 @@ def resume_interactive(agent: AgentLoop, selected: Path, store: SessionStore):
 
 
 def switch_model(agent: AgentLoop, selection):
+    provider = agent.config.provider
+    active = provider_channel_label(provider)
     if isinstance(selection, ModelSelection):
-        profile = find_provider_profile(agent.config.provider, selection.provider_name)
-        if profile is None:
+        model = selection.model
+        profile = find_provider_profile(provider, selection.provider_name)
+        if profile is None and selection.provider_name != active:
             renderer.render_error(f"未知 provider: {selection.provider_name}")
             return
-        apply_provider_profile(agent, profile, selection.model)
-        renderer.render_info(f"model switched to {profile.name}/{selection.model} · 思考 {thinking_label(agent.config.provider)}")
-        return
-
-    text = str(selection or "").strip()
-    if not text:
+    else:
+        model = str(selection or "").strip()
+        profile = None
+        # Profile and model IDs can both contain separators. Prefer the longest profile.
+        for separator in reversed(list(re.finditer(r"[/:]", model))):
+            profile = find_provider_profile(provider, model[:separator.start()].strip())
+            if profile is not None:
+                model = model[separator.end():].strip()
+                break
+    if not model:
         renderer.render_error("模型名不能为空")
         return
-    model = text
-    # Profile and model IDs can both contain separators. Match the longest named profile.
-    for separator in reversed(list(re.finditer(r"[/:]", text))):
-        profile = find_provider_profile(agent.config.provider, text[:separator.start()].strip())
-        if profile is not None:
-            model = text[separator.end():].strip()
-            if not model:
-                renderer.render_error("模型名不能为空")
-                return
-            apply_provider_profile(agent, profile, model)
-            renderer.render_info(f"model switched to {profile.name}/{model} · 思考 {thinking_label(agent.config.provider)}")
-            return
-    provider = agent.config.provider
-    if provider.model != model:
-        profile = find_provider_profile(provider, provider.profile_name or "default")
-        if profile is not None:
-            provider.thinking_budget = profile.thinking_budget
-            provider.thinking_mode = profile.thinking_mode
-            provider.reasoning_effort = profile.reasoning_effort
+    if profile is not None and (profile.name != active or any(
+            getattr(profile, key) != getattr(provider, key) for key in ("format", "base_url", "api_path", "api_key"))):
+        apply_provider_profile(agent, profile, model)
+    elif provider.model != model:
+        # A model change on the live channel keeps invocation overrides and the client.
+        current = find_provider_profile(provider, active)
+        if current is not None:
+            provider.thinking_budget = current.thinking_budget
+            provider.thinking_mode = current.thinking_mode
+            provider.reasoning_effort = current.reasoning_effort
         provider.model = model
-    renderer.render_info(f"model switched to {model} · 思考 {thinking_label(provider)}")
+    renderer.render_info(f"model switched to {provider_channel_label(provider)}/{model} · 思考 {thinking_label(provider)}")
 
 
 def thinking_preset_value(name: str) -> int | None:
@@ -365,8 +304,7 @@ def set_thinking(agent: AgentLoop, value: str | int):
             return
         provider.thinking_budget = budget
     else:
-        mode_off = "off" if kind == "deepseek" else "default"
-        efforts = DEEPSEEK_EFFORTS if kind == "deepseek" else OPENAI_EFFORTS
+        mode_off, *efforts = thinking_choices(provider)
         level = str(value).strip().lower()
         if level == mode_off:
             provider.thinking_mode = "disabled"
@@ -381,9 +319,11 @@ def set_thinking(agent: AgentLoop, value: str | int):
 
 def handle_slash_command(cmd: str, agent: AgentLoop, store: SessionStore = None, autosave: bool = True) -> bool:
     """处理 slash command。返回 True = 继续循环，False = 退出。"""
-    parts = cmd.strip().split(maxsplit=1)
-    command = parts[0].lower()
-    arg = parts[1] if len(parts) > 1 else ""
+    return _dispatch_slash(*slash_parts(cmd), agent, store, autosave)
+
+
+def _dispatch_slash(command: str, arg: str, agent: AgentLoop, store: SessionStore | None, autosave: bool):
+    arg = arg.strip()
 
     if command in ("/exit", "/quit", "/q"):
         return False
@@ -462,10 +402,8 @@ def handle_slash_command(cmd: str, agent: AgentLoop, store: SessionStore = None,
                 renderer.console.print("  available")
                 for item in build_model_selection_items(agent):
                     selection = item.value
-                    model = selection.model if isinstance(selection, ModelSelection) else str(selection)
-                    profile_name = selection.provider_name if isinstance(selection, ModelSelection) else provider_channel_label(provider)
                     mark = "*" if item.meta == "current" else " "
-                    renderer.console.print(f"    {mark} {model}  - {profile_name}")
+                    renderer.console.print(f"    {mark} {selection.model}  - {selection.provider_name}")
             renderer.console.print()
 
     elif command == "/models":
@@ -504,24 +442,14 @@ def handle_slash_command(cmd: str, agent: AgentLoop, store: SessionStore = None,
         renderer.console.print(agent.skill_manager.render_list(query=arg))
         renderer.console.print()
 
-    elif command == "/security":
-        security = agent.config.security
-        renderer.console.print("\n[bold]Security[/bold]")
-        renderer.console.print(f"  roots      {security.allowed_roots}")
-        renderer.console.print(f"  sensitive  {security.allow_sensitive_paths}")
-        renderer.console.print(f"  bash       {security.bash_policy}")
-        renderer.console.print(f"  approval   {security.approval_mode}")
-        renderer.console.print(f"  env        {security.env_passthrough}")
-        renderer.console.print()
-
-    elif command == "/sandbox":
-        if not arg:
+    elif command in ("/security", "/sandbox"):
+        if command == "/security" or not arg:
             render_sandbox_status(agent)
-        elif normalize_security_profile(arg) in ("read-only", "locked", "balanced", "open"):
+        elif normalize_security_profile(arg) in SANDBOX_OPTIONS:
             set_sandbox_profile(agent, arg)
             render_sandbox_status(agent)
         else:
-            renderer.render_error("未知沙箱档位，请使用 locked / balanced / open")
+            renderer.render_error(f"未知沙箱档位，请使用 {SANDBOX_USAGE}")
 
     elif command == "/pwd":
         renderer.render_info(agent.executor.cwd)
@@ -588,7 +516,7 @@ def build_slash_completer(agent: AgentLoop | None = None, store: SessionStore | 
                     if separator and parent == command and argument.startswith(arg_prefix.lower()):
                         yield Completion(argument, start_position=-len(arg_prefix), display_meta=description)
                 if command.lower() == "/sandbox":
-                    for option in ("read-only", "workspace-write", "danger-full-access", "locked", "balanced", "open"):
+                    for option in SANDBOX_OPTIONS:
                         if option.startswith(arg_prefix.lower()):
                             yield Completion(
                                 option,
@@ -598,7 +526,8 @@ def build_slash_completer(agent: AgentLoop | None = None, store: SessionStore | 
                 elif command.lower() == "/thinking":
                     provider = agent.config.provider if agent is not None else ProviderConfig()
                     for item in build_thinking_selection_items(provider):
-                        name = item.label.split(maxsplit=1)[0]
+                        name = next((key for key, value, _ in THINKING_PRESETS if value == item.value),
+                                    str(item.value))
                         if name.startswith(arg_prefix.lower()):
                             yield Completion(
                                 name,
@@ -607,13 +536,12 @@ def build_slash_completer(agent: AgentLoop | None = None, store: SessionStore | 
                             )
                 elif command.lower() == "/model" and agent is not None:
                     for item in build_model_selection_items(agent):
-                        selection = item.value
-                        model = selection.model if isinstance(selection, ModelSelection) else str(selection)
-                        profile_name = selection.provider_name if isinstance(selection, ModelSelection) else provider_channel_label(agent.config.provider)
+                        model, profile_name = item.value.model, item.value.provider_name
                         completion_text = f"{profile_name}/{model}"
+                        current = provider_channel_label(agent.config.provider)
                         if model.lower().startswith(arg_prefix.lower()) or completion_text.lower().startswith(arg_prefix.lower()):
                             yield Completion(
-                                completion_text if "/" in arg_prefix else model,
+                                completion_text if "/" in arg_prefix or profile_name != current else model,
                                 start_position=-len(arg_prefix),
                                 display_meta=f"{profile_name} {item.meta}".strip(),
                             )
@@ -647,13 +575,6 @@ def build_slash_completer(agent: AgentLoop | None = None, store: SessionStore | 
 
 # ===== 主逻辑 =====
 
-def _clip_text(text: str, limit: int) -> str:
-    text = str(text or "").replace("\r", "").strip()
-    if len(text) <= limit:
-        return text
-    return text[: max(0, limit - 1)] + "…"
-
-
 def selector_open_style(selected: bool) -> str:
     if selected:
         return "<style bg='#123456' fg='#ffffff'>"
@@ -668,7 +589,7 @@ def render_session_choices(store: SessionStore, sessions: list[Path]):
             renderer.console.print(f"  [cyan]{idx:2d}[/cyan] [fail]无法读取会话[/fail]",
                                    Text(_strip_terminal_controls(meta['error'])))
             continue
-        start = _clip_text(_strip_terminal_controls(meta.get("start", "")), 90) or "[empty]"
+        start = clip_line(_strip_terminal_controls(meta.get("start", "")), 90) or "[empty]"
         renderer.console.print(
             f"  [cyan]{idx:2d}[/cyan] [tag]{meta.get('timestamp', '')}[/tag] "
             f"msgs={meta.get('messages', 0)} turns={meta.get('turn_count', 0)} "
@@ -778,22 +699,10 @@ def render_models(agent: AgentLoop, refresh: bool = False):
     """Render provider model list without exposing the API key."""
     provider = agent.config.provider
     renderer.console.print("\n[bold]Provider Models[/bold]")
-    profiles = provider.provider_profiles or build_provider_profiles({
-        "active_provider": provider.profile_name,
-        "provider": provider.format,
-        "base_url": provider.base_url,
-        "api_path": provider.api_path,
-        "api_key": provider.api_key,
-        "model": provider.model,
-        "models": provider.available_models,
-        "_resolved_model_source": provider.model_source,
-    })
-
-    for profile in profiles:
-        models = list(profile.models or [])
+    for profile in _model_profiles(provider):
         source = profile.model_source or "configured"
         error = ""
-        is_active = profile.name == provider.profile_name
+        is_active = profile.name == provider_channel_label(provider)
         if is_active and refresh and provider.format == "openai" and provider.api_key and provider.base_url:
             catalog = discover_openai_models(
                 base_url=provider.base_url,
@@ -801,14 +710,11 @@ def render_models(agent: AgentLoop, refresh: bool = False):
                 models_path=provider.model_discovery_path,
             )
             if catalog.models:
-                models = catalog.models
-                provider.available_models = models
-                provider.model_source = catalog.source
+                provider.update_catalog(profile, catalog.models, catalog.source)
                 source = catalog.source
-                profile.models = list(models)
-                profile.model_source = source
             error = catalog.error
 
+        models = _listed_models(profile, provider.model if is_active else None)
         active_mark = " *" if is_active else "  "
         renderer.console.print(f"{active_mark} provider   {profile.name}")
         renderer.console.print(f"    base_url   {profile.base_url}")
@@ -826,8 +732,7 @@ def render_models(agent: AgentLoop, refresh: bool = False):
 
 def set_sandbox_profile(agent: AgentLoop, profile: str):
     """Update sandbox policy for the current session."""
-    config = {"security": {"profile": normalize_security_profile(profile)}}
-    policy = SecurityPolicy.from_config(config, agent.executor.cwd)
+    policy = agent.config.security.with_profile(profile, agent.executor.cwd)
     agent.config.security = policy
     agent.executor.security = policy
     agent.executor.allowed_paths = policy.normalized_roots(agent.executor.cwd)
@@ -845,7 +750,7 @@ def current_permission_mode(agent: AgentLoop) -> str:
 
 
 def cycle_permission_mode(agent: AgentLoop) -> str:
-    modes = ["read-only", "workspace-write", "danger-full-access"]
+    modes = PERMISSION_MODES
     current = current_permission_mode(agent)
     next_mode = modes[(modes.index(current) + 1) % len(modes)] if current in modes else "workspace-write"
     set_sandbox_profile(agent, next_mode)
@@ -858,114 +763,28 @@ def render_sandbox_status(agent: AgentLoop):
     renderer.console.print("\n[bold]Permission[/bold]")
     renderer.console.print(f"  mode       {profile}")
     renderer.console.print(f"  roots      {security.allowed_roots}")
+    if security.write_roots is not None:
+        renderer.console.print(f"  write      {security.write_roots}", markup=False)
     renderer.console.print(f"  sensitive  {security.allow_sensitive_paths}")
     renderer.console.print(f"  bash       {security.bash_policy}")
     renderer.console.print(f"  approval   {security.approval_mode}")
     renderer.console.print(f"  read_only  {security.read_only}")
+    renderer.console.print(f"  env        {security.env_passthrough}")
     renderer.console.print("[dim]Use /sandbox read-only|workspace-write|danger-full-access or Shift+Tab to switch.[/dim]\n")
 
 
 def write_config_template(path: str):
     """Write a starter config without secrets."""
-    target = os.path.abspath(os.path.expanduser(path))
-    if os.path.exists(target):
-        raise FileExistsError(f"配置文件已存在: {target}")
-
-    template = {
-        "provider": "openai",
-        "base_url": "",
-        "api_path": "",
-        "api_key": "",
-        "model": "",
-        "active_provider": "",
-        "providers": {},
-        "system_prompt": "",
-        "use_builtin_system_prompt": True,
-        "disable_system_prompt": False,
-        "thinking_budget": 0,
-        "thinking_mode": "disabled",
-        "reasoning_effort": "high",
-        "max_tokens": None,
-        "stream_options_include_usage": False,
-        "enable_native_tools": False,
-        "native_tools": [],
-        "disabled_native_tools": [],
-        "max_retries": 2,
-        "retry_backoff_seconds": 1.0,
-        "max_auto_continues": 8,
-        "delivery_verify": False,
-        "auto_verify_runnable_artifacts": False,
-        "max_delivery_fix_attempts": 3,
-        "max_read_chars": 200000,
-        "verbose": False,
-        "compaction": {
-            "enabled": True,
-            "max_messages": 80,
-            "max_chars": 200000,
-            "keep_recent_messages": 30,
-            "max_summary_chars": 16000,
-            "max_item_chars": 900,
-            "max_input_tokens": 0,
-            "keep_recent_tokens": 0,
-        },
-        "tool_protocol": {
-            "allow_legacy_tags": False,
-        },
-        "interfaces": {
-            "web": {
-                "enabled": True,
-                "allowed_domains": ["*"],
-                "allow_private_hosts": False,
-                "timeout_seconds": 20,
-                "max_chars": 12000,
-                "search_max_results": 6,
-            },
-            "image_generation": {
-                "enabled": False,
-                "provider": "disabled",
-                "command": [],
-                "webhook_url": "",
-                "bearer_token_env": "",
-                "output_dir": ".thinkflow/images",
-                "timeout_seconds": 180,
-                "allow_outside_cwd": False,
-            },
-            "skills": {
-                "enabled": True,
-                "roots": [],
-                "max_list_chars": 8000,
-                "max_body_chars": 24000,
-            },
-            "custom_tools": [],
-        },
-        "security": {
-            "profile": "balanced",
-            "allowed_roots": ["."],
-            "allow_sensitive_paths": False,
-            "bash_policy": "safe",
-            "approval_mode": "auto",
-            "bash_timeout_seconds": 120,
-            "max_bash_output_chars": 80000,
-            "env_passthrough": [
-                "PATH",
-                "PATHEXT",
-                "SystemRoot",
-                "WINDIR",
-                "COMSPEC",
-                "HOME",
-                "USERPROFILE",
-                "TEMP",
-                "TMP",
-                "SHELL",
-                "TERM",
-            ],
-        },
-    }
-
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-    with open(target, "w", encoding="utf-8") as f:
-        json.dump(template, f, ensure_ascii=False, indent=2)
-        f.write("\n")
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Use the real runtime defaults, without inheriting user keys or pinning
+    # the current directory and permission grants into a portable config.
+    template = effective_config({"providers": {}})
+    template["security"] = {key: template["security"][key] for key in
+                            ("profile", "bash_timeout_seconds", "max_bash_output_chars")}
+    with target.open("x", encoding="utf-8") as stream:
+        json.dump(template, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
 
 
 def render_doctor(config: dict, cwd: str, store: SessionStore):
@@ -978,7 +797,7 @@ def render_doctor(config: dict, cwd: str, store: SessionStore):
     checks.append(("model", bool(config.get("model")), config.get("model") or "missing"))
     checks.append(("cwd", os.path.isdir(cwd), os.path.abspath(cwd)))
     checks.append(("session", True, str(store.path)))
-    checks.append(("bash_policy", True, (config.get("security", {}) or {}).get("bash_policy", "safe")))
+    checks.append(("bash_policy", True, SecurityPolicy.from_config(config, cwd).bash_policy))
 
     for name, ok, detail in checks:
         mark = "[ok]OK[/ok]" if ok else "[warn]WARN[/warn]"
@@ -986,56 +805,44 @@ def render_doctor(config: dict, cwd: str, store: SessionStore):
     renderer.console.print("\n[dim]doctor 不调用模型，也不打印 API key。[/dim]\n")
     return 0
 
+def _prompt_bindings(agent, controller=None):
+    from prompt_toolkit.key_binding import KeyBindings
+
+    keys = KeyBindings()
+
+    @keys.add("s-tab")
+    def _cycle_permission(event):
+        if controller and controller.handle_command("/sandbox", ""):
+            return
+        next_mode = cycle_permission_mode(agent)
+        event.app.invalidate()
+        renderer.render_info(f"permission mode: {next_mode}")
+
+    return keys
 
 
+def _prompt_session(agent, store, key_bindings, **options):
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.history import InMemoryHistory
+    from prompt_toolkit.styles import Style
 
-
-
-def load_discovered_config(config_candidates: list[tuple[str, bool]]) -> dict:
-    """Load the first usable config.
-
-    Explicit --config paths are strict. Auto-discovered config.json files are
-    skipped if they are not valid JSON or do not look like ThinkFlow config,
-    because workspaces often contain unrelated app config files.
-    """
-    for path, strict in config_candidates:
-        if not path or not os.path.exists(path):
-            continue
-        try:
-            candidate = load_config(path)
-        except Exception as exc:
-            if strict:
-                renderer.render_error(f"配置文件无法读取: {path}: {exc}")
-                sys.exit(1)
-            continue
-        if strict or looks_like_thinkflow_config(candidate):
-            return candidate
-    return {}
-
-
-
-
-
-
+    return PromptSession(
+        history=InMemoryHistory(),
+        completer=build_slash_completer(agent, store),
+        complete_while_typing=True,
+        style=Style.from_dict({"prompt": f"bold {renderer.PI_COLORS['blue']}",
+                               "bottom-toolbar": "bg:#0b2239 #9cdcfe", "prompt-status": "bg:#0b2239 #9cdcfe"}),
+        prompt_continuation="  ",
+        key_bindings=key_bindings,
+        **options,
+    )
 
 
 async def interactive_loop(agent: AgentLoop, store: SessionStore = None, autosave: bool = True):
-    """交互式对话。"""
-    from prompt_toolkit import PromptSession
-    from prompt_toolkit.history import InMemoryHistory
+    """Traditional blocking input for --legacy-ui."""
     from prompt_toolkit.formatted_text import HTML
-    from prompt_toolkit.styles import Style
-    from prompt_toolkit.key_binding import KeyBindings
 
     renderer.render_banner(agent.config.provider.model, legacy=True)
-
-    history = InMemoryHistory()
-    slash_completer = build_slash_completer(agent, store)
-
-    ui_style = Style.from_dict({
-        "prompt": f"bold {renderer.PI_COLORS['blue']}",
-        "bottom-toolbar": "bg:#0b2239 #9cdcfe",
-    })
 
     def bottom_toolbar():
         stats = agent.message_stats()
@@ -1043,11 +850,11 @@ async def interactive_loop(agent: AgentLoop, store: SessionStore = None, autosav
         ctx = f"{stats['chars']:,} chars / {stats['messages']} msgs"
         totals = agent.usage.totals()
         calls = str(totals["api_calls"]) + ("（旧轮未计量）" if totals["legacy_turns"] else "")
-        cache = agent.usage.total_cached_tokens
+        cache = totals['cached_tokens']
         perm = current_permission_mode(agent)
         return HTML(
             "<style bg='#0b2239' fg='#9cdcfe'> "
-            f"<b>ThinkFlow</b> · {provider.model} "
+            f"<b>ThinkFlow</b> · {html.escape(provider.model)} "
             f"<style fg='#8a8a8a'>│</style> ctx {ctx} "
             f"<style fg='#8a8a8a'>│</style> HTTP {calls} "
             f"<style fg='#8a8a8a'>│</style> cache {cache:,} "
@@ -1057,23 +864,7 @@ async def interactive_loop(agent: AgentLoop, store: SessionStore = None, autosav
             "</style>"
         )
 
-    key_bindings = KeyBindings()
-
-    @key_bindings.add("s-tab")
-    def _cycle_permission(event):
-        next_mode = cycle_permission_mode(agent)
-        event.app.invalidate()
-        renderer.render_info(f"permission mode: {next_mode}")
-
-    session = PromptSession(
-        history=history,
-        completer=slash_completer,
-        complete_while_typing=True,
-        bottom_toolbar=bottom_toolbar,
-        style=ui_style,
-        prompt_continuation="  ",
-        key_bindings=key_bindings,
-    )
+    session = _prompt_session(agent, store, _prompt_bindings(agent), bottom_toolbar=bottom_toolbar)
 
     while True:
         try:
@@ -1095,11 +886,10 @@ async def interactive_loop(agent: AgentLoop, store: SessionStore = None, autosav
 
             # 正常对话
             await agent.run(user_input)
-            if autosave and store and getattr(agent, "session_store", None) is not store:
-                store.save(agent.to_snapshot())
-
-
-
+            try:
+                save_unbound_session(agent, store, autosave)
+            except OSError as exc:
+                renderer.render_error(f"会话保存失败：{exc}")
         except (EOFError, KeyboardInterrupt):
             renderer.console.print("\n[dim]ThinkFlow 已退出。[/dim]")
             break
@@ -1107,18 +897,13 @@ async def interactive_loop(agent: AgentLoop, store: SessionStore = None, autosav
 
 async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, autosave: bool = True):
     """Interactive loop that keeps an editable prompt visible while work runs."""
-    from prompt_toolkit import PromptSession
-    from prompt_toolkit.history import InMemoryHistory
     from prompt_toolkit.formatted_text import HTML
-    from prompt_toolkit.styles import Style
-    from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.filters import Condition
     from prompt_toolkit.patch_stdout import patch_stdout
+    from prompt_toolkit.utils import get_cwidth
 
     renderer.render_banner(agent.config.provider.model)
 
-    history = InMemoryHistory()
-    slash_completer = build_slash_completer(agent, store)
     controller = InteractiveController(agent, store, autosave, lambda: session.app.invalidate())
 
     @dataclass
@@ -1150,11 +935,6 @@ async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, auto
 
     selector = InlineSelector()
 
-    ui_style = Style.from_dict({
-        "prompt": f"bold {renderer.PI_COLORS['blue']}",
-        "prompt-status": "bg:#0b2239 #9cdcfe",
-    })
-
     def prompt_message():
         size = session.app.output.get_size()
         width = size.columns
@@ -1167,35 +947,22 @@ async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, auto
             start = max(0, selector.index - half)
             end = min(len(items), start + window)
             start = max(0, end - window)
-            rows = [
-                "<style fg='#c5c5c5'><b>"
-                + html.escape(selector.title)
-                + "</b> "
-                + html.escape(selector.hint)
-                + "</style>"
-            ]
+            title = clip_line(f"{selector.title}  {selector.hint}", width - 1)
+            rows = [f"<style fg='#c5c5c5'><b>{html.escape(title)}</b></style>"]
             for item_index in range(start, end):
                 item = items[item_index]
                 selected = item_index == selector.index
                 marker = ">" if selected else " "
-                label = _clip_text(item.label, max(24, width - 18))
-                meta = _clip_text(item.meta, 28)
-                open_style = selector_open_style(selected)
-                meta_text = f"  {meta}" if meta else ""
-                rows.append(
-                    f"{open_style} {marker} {html.escape(label)}{html.escape(meta_text)} </style>"
-                )
+                meta = clip_line("当前" if item.meta == "current" else item.meta, min(28, width // 3))
+                suffix = f"  {meta}" if meta else ""
+                label = clip_line(item.label, width - 5 - get_cwidth(suffix))
+                rows.append(f"{selector_open_style(selected)} {marker} {html.escape(label + suffix)} </style>")
                 if selected and item.detail:
-                    detail = _clip_text(item.detail, max(20, width - 8))
+                    detail = clip_line(item.detail, width - 5)
                     rows.append(f"<style fg='#8a8a8a'>    {html.escape(detail)}</style>")
-            if len(items) == 1:
-                rows.append("<style fg='#8a8a8a'>    只有 1 条候选，Enter 确认，Esc 取消</style>")
-            elif len(items) > window:
-                rows.append(
-                    f"<style fg='#8a8a8a'>    {selector.index + 1}/{len(items)}  Up/Down/Left/Right  Enter  Esc</style>"
-                )
-            else:
-                rows.append("<style fg='#8a8a8a'>    Up/Down/Left/Right  Enter  Esc</style>")
+            move = " 方向键选择" if len(items) > 1 else ""
+            controls = clip_line(f"{selector.index+1}/{len(items)}  Enter 确认  Esc 取消{move}", width - 1)
+            rows.append(f"<style fg='#8a8a8a'>{controls}</style>")
             selector_html = "\n" + "\n".join(rows)
         return HTML(
             f"{html.escape(renderer.stream_preview(width))}\n"
@@ -1206,16 +973,7 @@ async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, auto
             "<style fg='#569cd6'><b>❯ </b></style>"
         )
 
-    key_bindings = KeyBindings()
-
-    @key_bindings.add("s-tab")
-    def _cycle_permission(event):
-        if controller.handle_command("/sandbox", ""):
-            return
-        next_mode = cycle_permission_mode(agent)
-        event.app.invalidate()
-        renderer.render_info(f"permission mode: {next_mode}")
-
+    key_bindings = _prompt_bindings(agent, controller)
     selector_active = Condition(lambda: selector.active)
     selector_inactive = Condition(lambda: not selector.active)
     add_input_bindings(key_bindings, selector_inactive)
@@ -1256,17 +1014,7 @@ async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, auto
         if not controller.cancel():
             event.app.exit(exception=KeyboardInterrupt())
 
-    session = PromptSession(
-        history=history,
-        completer=slash_completer,
-        complete_while_typing=True,
-        style=ui_style,
-        prompt_continuation="  ",
-        key_bindings=key_bindings,
-        refresh_interval=0.25,
-        multiline=True,
-        erase_when_done=True,
-    )
+    session = _prompt_session(agent, store, key_bindings, refresh_interval=0.25, multiline=True, erase_when_done=True)
 
     async def choose_inline(title: str, hint: str, items: list[SelectionItem], default_value=None):
         if not items:
@@ -1313,7 +1061,7 @@ async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, auto
             "选择模型",
             f"{provider_channel_label(provider)} 渠道模型，Enter 切换，Esc 取消。",
             items,
-            default_value=ModelSelection(provider.profile_name or provider_channel_label(provider), provider.model),
+            default_value=ModelSelection(provider_channel_label(provider), provider.model),
         )
         if selected:
             switch_model(agent, selected)
@@ -1333,17 +1081,7 @@ async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, auto
             set_thinking(agent, selected)
         return True
 
-    async def handle_interactive_slash(stripped: str) -> bool:
-        parts = stripped.split(maxsplit=1)
-        command = parts[0].lower()
-        has_arg = len(parts) > 1 and bool(parts[1].strip())
-        if command == "/resume" and not has_arg:
-            return await choose_resume_session()
-        if command == "/model" and not has_arg:
-            return await choose_model()
-        if command == "/thinking" and not has_arg:
-            return await choose_thinking()
-        return handle_slash_command(stripped, agent, store, autosave)
+    selectors = {"/resume": choose_resume_session, "/model": choose_model, "/thinking": choose_thinking}
 
     with patch_stdout(raw=True), renderer.prompt_stream_preview():
         try:
@@ -1355,7 +1093,9 @@ async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, auto
                     command, arg = slash_parts(user_input)
                     if controller.handle_command(command, arg):
                         continue
-                    if not await handle_interactive_slash(user_input.strip()):
+                    if command in selectors and not arg.strip():
+                        await selectors[command]()
+                    elif not _dispatch_slash(command, arg, agent, store, autosave):
                         break
                 else:
                     controller.submit(user_input)
@@ -1369,8 +1109,7 @@ async def single_run(agent: AgentLoop, prompt: str, store: SessionStore = None, 
     try:
         await agent.run(prompt)
     finally:
-        if autosave and store and getattr(agent, "session_store", None) is not store:
-            store.save(agent.to_snapshot())
+        save_unbound_session(agent, store, autosave)
     if agent.stopped_reason == "cancelled":
         return 130
     if agent.stopped_reason == "awaiting_input":
@@ -1380,7 +1119,6 @@ async def single_run(agent: AgentLoop, prompt: str, store: SessionStore = None, 
         print(agent.last_error or f"Run stopped: {agent.stopped_reason}", file=sys.stderr)
         return 1
     return 0
-
 
 
 def init_home_layout():
@@ -1398,8 +1136,79 @@ def init_home_layout():
     renderer.render_info(f"Global context: {agents}")
 
 
+def _resolve_cli_settings(args):
+    """Resolve the selected profile first. Explicit --set values have final precedence."""
+    overrides = {"api_key": args.api_key} if args.api_key else {}
+    if args.provider_profile is not None:
+        overrides["active_provider"] = args.provider_profile
+    for assignment in args.setting_overrides:
+        key, separator, value = assignment.partition("=")
+        if not separator:
+            raise ValueError("--set requires KEY=VALUE")
+        set_setting(overrides, key, parse_setting_value(value))
+
+    settings = load_configuration(args.cwd or os.getcwd(), config_path=args.config)
+    config, _ = settings.resolve(overrides)
+    security = config.get("security")
+    if security is not None and not isinstance(security, dict):
+        raise ValueError("security must be a configuration object or null")
+    profile = (overrides.get("security") or {}).get("profile") or ("open" if args.trust_workspace else args.sandbox)
+    if profile:
+        config["security"] = select_security_profile(config.get("security") or {}, profile)
+
+    # Only supplied switches replace a value. In particular, zero and False
+    # are meaningful budgets and choices.
+    flags = {}
+    for name in ("base_url", "api_path", "model", "provider", "use_builtin_system_prompt", "verbose"):
+        if value := getattr(args, name):
+            flags[name] = value
+    for name in ("thinking_budget", "max_tokens", "max_read_chars", "max_retries", "max_auto_continues",
+                 "delivery_verify", "auto_verify_runnable_artifacts"):
+        if (value := getattr(args, name)) is not None:
+            flags[name] = value
+    if args.native_tool:
+        flags.update(native_tools=args.native_tool, enable_native_tools=True)
+    for key, value in (
+        ("enable_native_tools", args.native_tools_enabled),
+        ("disabled_native_tools", args.disable_native_tool),
+        ("stream_options_include_usage", args.stream_usage or None),
+        ("disable_system_prompt", args.no_system_prompt or None),
+        ("security.bash_policy", args.bash_policy),
+        ("security.allow_sensitive_paths", args.allow_sensitive_paths or None),
+        ("compaction.enabled", False if args.no_auto_compact else None),
+        ("compaction.max_messages", args.compact_max_messages),
+        ("compaction.max_chars", args.compact_max_chars),
+        ("compaction.keep_recent_messages", args.compact_keep_recent),
+        ("compaction.max_summary_chars", args.compact_summary_chars),
+        ("tool_protocol.allow_legacy_tags", args.allow_legacy_tags or None),
+        ("interfaces.web.enabled", False if args.no_web else None),
+        ("interfaces.web.allowed_domains", args.web_allow_domain),
+        ("interfaces.web.allow_private_hosts", args.allow_private_web or None),
+        ("context.enabled", False if args.no_context else None),
+    ):
+        if value is not None:
+            set_setting(flags, key, value)
+    if args.allow_outside_cwd:
+        set_setting(flags, "security.allowed_roots", None)
+    if args.skill_root:
+        skills = (config.get("interfaces") or {}).get("skills") or {}
+        set_setting(flags, "interfaces.skills.roots", string_list(skills.get("roots")) + args.skill_root)
+    if args.context_file:
+        files = string_list((config.get("context") or {}).get("files"))
+        set_setting(flags, "context.files", files + args.context_file)
+    config = merge_settings(merge_settings(config, flags), overrides)
+    validate_runtime_settings(config)
+    return config
+
+
 def main():
     from . import __version__
+
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     if sys.argv[1:2] == ['config']:
         from .config_cli import main as config_main
         raise SystemExit(config_main(sys.argv[2:]))
@@ -1464,22 +1273,12 @@ def main():
                         help="API 临时错误最大重试次数")
     parser.add_argument("--max-auto-continues", type=int, default=None,
                         help="finish_reason=length 时最多自动续写几轮")
-    parser.add_argument("--delivery-verify", dest="delivery_verify", action="store_true", default=None,
-                        help="enable local post-write delivery checks when supported")
-    parser.add_argument("--no-delivery-verify", dest="delivery_verify", action="store_false",
-                        help="disable local post-write delivery checks")
-    parser.add_argument("--auto-verify-runnable-artifacts", dest="auto_verify_runnable_artifacts",
-                        action="store_true", default=None,
-                        help="spend an extra model turn to verify newly written runnable scripts")
-    parser.add_argument("--no-auto-verify-runnable-artifacts", dest="auto_verify_runnable_artifacts",
-                        action="store_false",
-                        help="do not spend an extra model turn just to verify newly written runnable scripts")
-    parser.add_argument("--bash-policy", default=None,
-                        choices=["off", "safe", "unrestricted"],
-                        help="bash 安全策略：off/safe/unrestricted")
-    parser.add_argument("--sandbox", default=None,
-                        choices=["read-only", "workspace-write", "danger-full-access", "locked", "balanced", "open"],
-                        help="permission mode: read-only/workspace-write/danger-full-access")
+    parser.add_argument("--delivery-verify", action=argparse.BooleanOptionalAction,
+                        help="执行项目交付检查")
+    parser.add_argument("--auto-verify-runnable-artifacts", action=argparse.BooleanOptionalAction,
+                        help="自动验证新建的可运行脚本")
+    parser.add_argument("--bash-policy", choices=BASH_POLICIES, help="bash 安全策略")
+    parser.add_argument("--sandbox", default=None, choices=SANDBOX_OPTIONS, help="切换沙箱权限")
     parser.add_argument("--trust-workspace", action="store_true",
                         help="信任当前工作区：允许 cwd 外路径、解除 bash 限制、透传全部环境变量")
     parser.add_argument("--allow-outside-cwd", action="store_true",
@@ -1511,7 +1310,7 @@ def main():
     parser.add_argument("--no-web", action="store_true",
                         help="关闭 web_search/fetch_url 接口")
     parser.add_argument("--web-allow-domain", action="append", default=None,
-                        help="追加 web allowlist 域名；可重复，'*' 表示不限公网域名")
+                        help="本次仅允许列出的网页域名，替换配置中的列表。可重复指定，* 表示不限公网域名")
     parser.add_argument("--allow-private-web", action="store_true",
                         help="允许 fetch_url 访问 localhost/内网地址")
     parser.add_argument("--skill-root", action="append", default=None,
@@ -1528,8 +1327,8 @@ def main():
     if args.init_config:
         try:
             write_config_template(args.init_config)
-        except FileExistsError as e:
-            renderer.render_error(str(e))
+        except FileExistsError:
+            renderer.render_error(f"配置文件已存在: {os.path.abspath(args.init_config)}")
             sys.exit(1)
         renderer.render_info(f"已写出配置模板: {os.path.abspath(args.init_config)}")
         return
@@ -1538,145 +1337,19 @@ def main():
         init_home_layout()
         return
 
-    invocation_overrides = {"api_key": args.api_key} if args.api_key else {}
     try:
-        for assignment in args.setting_overrides:
-            key, separator, value = assignment.partition('=')
-            if not separator:
-                raise ValueError('--set requires KEY=VALUE')
-            set_setting(invocation_overrides, key, parse_setting_value(value))
-        selected = invocation_overrides.get('active_provider', args.provider_profile)
-        selection = {'active_provider': selected} if selected is not None else {}
-        settings = load_configuration(args.cwd or os.getcwd(), config_path=args.config)
-        config, _ = settings.resolve(merge_settings(invocation_overrides, selection))
+        config = _resolve_cli_settings(args)
+        cwd = args.cwd or config.get("cwd") or os.getcwd()
+        store = SessionStore(args.session, cwd=cwd)
+        if args.doctor:
+            sys.exit(render_doctor(config, cwd, store))
     except (OSError, ValueError) as error:
-        renderer.render_error(f'配置文件无法读取: {error}')
+        renderer.render_error(f"配置错误: {error}")
         raise SystemExit(1) from None
-
-    if not config and not args.api_key and not args.print_system_prompt:
-        renderer.render_error("找不到配置文件，也未提供 --api-key / THINKFLOW_API_KEY")
-        sys.exit(1)
-
-    # 命令行覆盖
-    if args.base_url:
-        config["base_url"] = args.base_url
-    if args.api_path:
-        config["api_path"] = args.api_path
-    if args.model:
-        config["model"] = args.model
-    if args.provider:
-        config["provider"] = args.provider
-    if args.thinking_budget is not None:
-        config["thinking_budget"] = args.thinking_budget
-    if args.max_tokens is not None:
-        config["max_tokens"] = args.max_tokens
-    if args.stream_usage:
-        config["stream_options_include_usage"] = True
-    if args.native_tools_enabled is not None:
-        config["enable_native_tools"] = args.native_tools_enabled
-    if args.native_tool:
-        config["native_tools"] = args.native_tool
-        if args.native_tools_enabled is None:
-            config["enable_native_tools"] = True
-    if args.disable_native_tool:
-        config["disabled_native_tools"] = args.disable_native_tool
-    if args.use_builtin_system_prompt:
-        config["use_builtin_system_prompt"] = True
-    if args.no_system_prompt:
-        config["disable_system_prompt"] = True
-    if args.verbose:
-        config["verbose"] = True
-    if args.max_read_chars is not None:
-        config["max_read_chars"] = args.max_read_chars
-    if args.max_retries is not None:
-        config["max_retries"] = args.max_retries
-    if args.max_auto_continues is not None:
-        config["max_auto_continues"] = args.max_auto_continues
-    if args.delivery_verify is not None:
-        config["delivery_verify"] = args.delivery_verify
-    if args.auto_verify_runnable_artifacts is not None:
-        config["auto_verify_runnable_artifacts"] = args.auto_verify_runnable_artifacts
-    security_config = dict(config.get("security", {}) or {})
-    if args.sandbox:
-        security_config["profile"] = normalize_security_profile(args.sandbox)
-    if args.trust_workspace:
-        security_config["profile"] = "open"
-        security_config["allowed_roots"] = None
-        security_config["allow_sensitive_paths"] = True
-        security_config["bash_policy"] = "unrestricted"
-        security_config["approval_mode"] = "approve_all"
-        security_config["env_passthrough"] = ["*"]
-    if args.bash_policy:
-        security_config["bash_policy"] = args.bash_policy
-    if args.allow_outside_cwd:
-        security_config["allowed_roots"] = None
-    if args.allow_sensitive_paths:
-        security_config["allow_sensitive_paths"] = True
-    if security_config:
-        config["security"] = security_config
-
-    compaction_config = dict(config.get("compaction", {}) or {})
-    if args.no_auto_compact:
-        compaction_config["enabled"] = False
-    if args.compact_max_messages is not None:
-        compaction_config["max_messages"] = args.compact_max_messages
-    if args.compact_max_chars is not None:
-        compaction_config["max_chars"] = args.compact_max_chars
-    if args.compact_keep_recent is not None:
-        compaction_config["keep_recent_messages"] = args.compact_keep_recent
-    if args.compact_summary_chars is not None:
-        compaction_config["max_summary_chars"] = args.compact_summary_chars
-    if compaction_config:
-        config["compaction"] = compaction_config
-    protocol_config = dict(config.get("tool_protocol", {}) or {})
-    if args.allow_legacy_tags:
-        protocol_config["allow_legacy_tags"] = True
-    if protocol_config:
-        config["tool_protocol"] = protocol_config
-
-    interfaces_config = dict(config.get("interfaces", {}) or {})
-    web_config = dict(interfaces_config.get("web", {}) or {})
-    if args.no_web:
-        web_config["enabled"] = False
-    if args.web_allow_domain:
-        web_config["allowed_domains"] = args.web_allow_domain
-    if args.allow_private_web:
-        web_config["allow_private_hosts"] = True
-    if web_config:
-        interfaces_config["web"] = web_config
-    skills_config = dict(interfaces_config.get("skills", {}) or {})
-    if args.skill_root:
-        existing = list(skills_config.get("roots", []) or [])
-        existing.extend(args.skill_root)
-        skills_config["roots"] = existing
-    if skills_config:
-        interfaces_config["skills"] = skills_config
-    if interfaces_config:
-        config["interfaces"] = interfaces_config
-
-    context_config = dict(config.get("context", {}) or {})
-    if args.no_context:
-        context_config["enabled"] = False
-    if args.context_file:
-        files = list(context_config.get("files", []) or [])
-        files.extend(args.context_file)
-        context_config["files"] = files
-    if context_config:
-        config["context"] = context_config
-
-    config = merge_settings(config, invocation_overrides)
-    validate_runtime_settings(config)
-    config = resolve_auto_model(config)
-
-    # CWD：命令行 > 配置 > 当前目录
-    cwd = args.cwd or config.get("cwd") or os.getcwd()
-    store = SessionStore(args.session, cwd=cwd)
-
-    if args.doctor:
-        sys.exit(render_doctor(config, cwd, store))
 
     if args.list_models:
         catalog = provider_catalog(config, config.get("active_provider"))
+        config = resolve_auto_model(config, catalog=catalog)
         renderer.console.print("\n[bold]Provider Models[/bold]")
         renderer.console.print(f"  provider   {catalog.provider_name}")
         renderer.console.print(f"  base_url   {catalog.base_url}")
@@ -1692,6 +1365,7 @@ def main():
         renderer.console.print()
         return
 
+    config = resolve_auto_model(config)
     system_prompt = resolve_system_prompt(
         config,
         system_prompt_path=args.system_prompt,
@@ -1746,6 +1420,7 @@ def main():
             elif args.prompt:
                 return await single_run(agent, args.prompt, store=store, autosave=autosave)
             elif args.tui:
+                from .tui import run_tui
                 await run_tui(
                     agent,
                     store=store,

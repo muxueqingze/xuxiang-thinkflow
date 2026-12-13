@@ -29,10 +29,18 @@ RUNTIME_CONFIG_FIELDS = (
 )
 
 
+def string_list(value, default=()) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    return list(default)
+
+
 def validate_runtime_settings(config: dict) -> None:
     if 'max_read_chars' in config and type(config['max_read_chars']) is not int:
         raise ValueError('max_read_chars must be an integer')
-    for key in ('compaction', 'context', 'interfaces', 'tool_protocol'):
+    for key in ('compaction', 'context', 'interfaces', 'tool_protocol', 'security'):
         if key in config and config[key] is not None and not isinstance(config[key], dict):
             raise ValueError(f'{key} must be a configuration object or null')
     plugins = (config.get('interfaces') or {}).get('plugins', [])

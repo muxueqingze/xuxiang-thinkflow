@@ -32,11 +32,11 @@ class ModelCatalog:
     error: str = ""
 
 
-def _as_dict(value: Any) -> dict:
+def as_mapping(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _as_list(value: Any) -> list[str]:
+def config_list(value: Any) -> list[str]:
     if not value:
         return []
     if isinstance(value, str):
@@ -125,11 +125,11 @@ def provider_defaults(config: dict) -> dict:
 def merge_provider_layer(config: dict, active_provider: str | None = None) -> dict:
     """Apply one profile within a single configuration layer."""
     merged = dict(config)
-    providers = _as_dict(config.get("providers"))
+    providers = as_mapping(config.get("providers"))
     selected = config.get("active_provider") if active_provider is None else active_provider
     if not selected or str(selected) not in providers:
         return merged
-    profile = _as_dict(providers[str(selected)])
+    profile = as_mapping(providers[str(selected)])
     for key in PROFILE_FIELDS:
         if key in profile:
             value = profile[key]
@@ -144,7 +144,7 @@ def merge_provider_layer(config: dict, active_provider: str | None = None) -> di
 def merge_active_provider(config: dict, active_provider: str | None = None) -> dict:
     """Flatten a named profile, preserving global defaults for other selections."""
     selected = config.get("active_provider") if active_provider is None else active_provider
-    if not selected or str(selected) not in _as_dict(config.get("providers")):
+    if not selected or str(selected) not in as_mapping(config.get("providers")):
         return dict(config)
     base = dict(config)
     defaults = config.get("_provider_defaults")
@@ -163,10 +163,10 @@ def merge_active_provider(config: dict, active_provider: str | None = None) -> d
 
 
 def provider_catalog(config: dict, provider_name: str | None = None) -> ModelCatalog:
-    providers = _as_dict(config.get("providers"))
+    providers = as_mapping(config.get("providers"))
     selected = provider_name or config.get("active_provider")
     if selected and selected in providers:
-        profile = _as_dict(providers[selected])
+        profile = as_mapping(providers[selected])
         effective = dict(profile)
         if str(selected) == str(config.get("active_provider", "")):
             config = merge_active_provider(config)
@@ -178,9 +178,9 @@ def provider_catalog(config: dict, provider_name: str | None = None) -> ModelCat
         elif not effective.get("api_key"):
             effective["api_key"] = config.get("_provider_defaults", config).get("api_key")
         base_url = str(effective.get("base_url", ""))
-        models = _as_list(effective.get("models"))
+        models = config_list(effective.get("models"))
         catalog = ModelCatalog(selected, base_url, models, source="configured")
-        discovery = _as_dict(effective.get("model_discovery"))
+        discovery = as_mapping(effective.get("model_discovery"))
         if bool(discovery.get("enabled", False)) and effective.get("api_key") and base_url:
             discovered = discover_openai_models(
                 base_url=base_url,
@@ -198,7 +198,7 @@ def provider_catalog(config: dict, provider_name: str | None = None) -> ModelCat
             )
         return catalog
 
-    models = _as_list(config.get("models"))
+    models = config_list(config.get("models"))
     return ModelCatalog(
         str(selected or "default"),
         str(config.get("base_url", "")),
@@ -207,14 +207,14 @@ def provider_catalog(config: dict, provider_name: str | None = None) -> ModelCat
     )
 
 
-def resolve_auto_model(config: dict) -> dict:
+def resolve_auto_model(config: dict, *, catalog: ModelCatalog | None = None) -> dict:
     merged = dict(config)
     model = str(merged.get("model", "") or "")
     if model and model.lower() != "auto":
         return merged
 
-    catalog = provider_catalog(merged, merged.get("active_provider"))
-    preferred = _as_list(merged.get("model_preference"))
+    catalog = catalog or provider_catalog(merged, merged.get("active_provider"))
+    preferred = config_list(merged.get("model_preference"))
     selected = choose_model(catalog.models, preferred or None)
     if selected:
         merged["model"] = selected

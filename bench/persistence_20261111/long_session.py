@@ -41,8 +41,8 @@ async def measure(count):
         def open_agent(store):
             config = AgentConfig(cwd=directory, provider=ProviderConfig(model="fixture", enable_native_tools=False))
             client = httpx.AsyncClient(transport=httpx.MockTransport(offline), trust_env=False)
-            with patch.object(AgentLoop, "_new_http_client", return_value=client):
-                agent = AgentLoop(config, event_sink=lambda _: None)
+            agent = AgentLoop(config, event_sink=lambda _: None)
+            agent.client = client
             store.bind(agent)
             return agent
 

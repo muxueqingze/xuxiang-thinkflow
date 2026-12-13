@@ -3,9 +3,10 @@ import asyncio
 import io
 from itertools import islice
 import re
-from .recall import output_page
+from .recall import output_page, primary_output
 
 
+_REQUEST_PAGE = 12
 _RELATED_PAGE = 48
 
 
@@ -17,8 +18,11 @@ async def receipt_view(context, reference: str, output="", offset=0, query="", *
         if type(offset) is not int or offset < 0 or not isinstance(query,str) or len(query) > 2048:
             raise ValueError("交办记录的查询参数无效。")
         hits = conversation.request_hits(query, include_current=True)
-        window = list(islice(hits, offset, offset + 13))
-        return dict(hits=window[:12], more=len(window)>12)
+        window = list(islice(hits, offset, offset + _REQUEST_PAGE + 1))
+        more = len(window) > _REQUEST_PAGE
+        return dict(hits=window[:_REQUEST_PAGE], more=more,
+                    prev=max(0, offset - _REQUEST_PAGE) if offset else None,
+                    next=offset + _REQUEST_PAGE if more else None)
     if re.fullmatch(r"request:[1-9][0-9]*", reference):
         if type(related_offset) is not int or related_offset < 0:
             raise ValueError("关联操作的起点须为非负整数。")
@@ -55,7 +59,7 @@ async def receipt_view(context, reference: str, output="", offset=0, query="", *
                       read_note=record.read_note, error=record.error[:4000] if "error" not in refs else "")
     if output and output not in refs:
         raise ValueError("该回执没有指定的输出。")
-    selected = output or ("error" if "error" in refs else next(iter(refs), ""))
+    selected = output or primary_output(refs) or next(iter(refs), "")
     result.update(outputs=[dict(name=name, chars=context.outputs.entries[ref]["chars"]) for name, ref in refs.items()],
                   selected=selected, page=None)
     if selected:

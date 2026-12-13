@@ -105,6 +105,36 @@ class IncrementalSessionTests(unittest.TestCase):
         self.store.path.write_text(json.dumps(external), encoding='utf-8')
         self.assertEqual(self.store.inspect(self.store.path)['desktop']['title'], 'Edited externally')
 
+    def test_listing_an_unindexed_session_needs_only_read_access(self):
+        self.store.path.write_text(json.dumps(self.snapshot), encoding="utf-8")
+        with patch.object(SessionStore, "_write_json_atomic", side_effect=PermissionError("read only")) as write:
+            info = self.store.inspect(self.store.path)
+        self.assertEqual(info["desktop"]["title"], "First")
+        self.assertEqual(info["start"], "Keep the original request")
+        write.assert_not_called()
+        self.assertFalse(self.store.path.with_suffix(".index").exists())
+
+    def test_retained_receipt_settles_after_the_recent_id_window_has_moved(self):
+        event = dict(type="tool_started", session_id="first", channel="native", tool="read",
+                     id="old", input_hash="native:abc")
+        self.snapshot["context"]["records"] = [dict(id="old", tool="read", status="success",
+                                                     native_fingerprint="native:abc", content_hash="text-hash")]
+        self.store.save(self.snapshot, history=False)
+        self.store._journal(event)
+        self.store.load()
+        entries = self.store.journal_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(row)["type"] for row in entries], ["tool_started", "tool_completed"])
+
+    def test_desktop_recovery_requires_a_matching_operation_not_just_an_id(self):
+        service = DesktopService()
+        service.data_dir = self.root / "desktop"
+        service.session_id = "a" * 32
+        self.snapshot["context"]["records"] = [dict(id="old", status="success", tool="read")]
+        event = dict(type="tool_started", channel="text", id="old", tool="read")
+        service._journal(event)
+        pending = service._unresolved_intents(snapshot=self.snapshot)
+        self.assertEqual([e["id"] for e in pending], ["old"])
+
     def test_resume_uses_live_file_even_when_its_history_copy_is_newer(self):
         self.store.save(self.snapshot)
         archive, = (self.root / 'history').glob('*.json')

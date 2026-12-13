@@ -43,7 +43,7 @@ function selectTerminal(id, focus = true) {
   activeTerminalId = id;
   for (const [key,view] of terminalViews) view.host.hidden = key !== id;
   renderTerminalTabs(); fitActiveTerminal();
-  if (focus) terminalViews.get(id)?.term.focus();
+  if (focus && !$('workspace-center').classList.contains('terminal-hidden')) terminalViews.get(id)?.term.focus();
 }
 function fitActiveTerminal() {
   clearTimeout(terminalFitTimer);
@@ -54,24 +54,29 @@ function fitActiveTerminal() {
   view.cols = view.term.cols; view.rows = view.term.rows;
   api.request('terminal_resize',{id:activeTerminalId,cols:view.cols,rows:view.rows}).catch(error => { $('terminal-feedback').textContent = error.message; });
 }
-async function loadTerminals() {
+// Restoring a workspace is passive. Even an explicit open must leave the
+// composer alone if the user moved focus while the backend was busy.
+async function loadTerminals(focusOwner = null) {
   if (!connected || !state.cwd) { $('terminal-feedback').textContent = '选择工作区后即可打开终端。'; return; }
   const generation = terminalGeneration;
   try {
     const result = await api.request('terminal_list');
     if (generation !== terminalGeneration) return;
     for (const snapshot of result.terminals) if (!terminalViews.has(snapshot.id)) mountTerminal(snapshot);
-    if (!terminalViews.size) await createTerminal();
-    else selectTerminal(activeTerminalId || terminalViews.keys().next().value);
+    if (!terminalViews.size) await createTerminal(focusOwner);
+    else selectTerminal(activeTerminalId || terminalViews.keys().next().value, focusOwner === document.activeElement);
   } catch (error) { if (generation === terminalGeneration) $('terminal-feedback').textContent = error.message; }
 }
-async function createTerminal() {
+async function createTerminal(focusOwner) {
   if (terminalCreating || !connected || !state.cwd) return;
   terminalCreating = true; renderTerminalTabs(); const generation = terminalGeneration;
   try {
     const snapshot = await api.request('terminal_create',{cols:100,rows:24});
     if (generation !== terminalGeneration) return;
-    mountTerminal(snapshot); selectTerminal(snapshot.id); $('terminal-feedback').textContent = '';
+    mountTerminal(snapshot);
+    const focus = focusOwner === document.activeElement ||
+      (focusOwner === $('new-terminal') && document.activeElement === document.body);
+    selectTerminal(snapshot.id, focus); $('terminal-feedback').textContent = '';
   } catch (error) { if (generation === terminalGeneration) $('terminal-feedback').textContent = error.message; }
   finally { if (generation === terminalGeneration) { terminalCreating = false; renderTerminalTabs(); } }
 }
@@ -96,10 +101,10 @@ function handleTerminalEvent(event) {
 function toggleTerminal(force) {
   const center = $('workspace-center'), visible = typeof force === 'boolean' ? force : center.classList.contains('terminal-hidden');
   center.classList.toggle('terminal-hidden',!visible); $('terminal-panel').inert = !visible; $('terminal-panel').setAttribute('aria-hidden',String(!visible)); $('toggle-terminal').setAttribute('aria-expanded',String(visible));
-  if (visible) loadTerminals(); else if ($('terminal-panel').contains(document.activeElement)) $('toggle-terminal').focus();
+  if (visible) loadTerminals(document.activeElement); else if ($('terminal-panel').contains(document.activeElement)) $('toggle-terminal').focus();
 }
 function initializeTerminalPanel() {
-  $('toggle-terminal').addEventListener('click', () => toggleTerminal()); $('close-terminal-panel').addEventListener('click', () => toggleTerminal(false)); $('new-terminal').addEventListener('click',createTerminal);
+  $('toggle-terminal').addEventListener('click', () => toggleTerminal()); $('close-terminal-panel').addEventListener('click', () => toggleTerminal(false)); $('new-terminal').addEventListener('click', () => createTerminal(document.activeElement));
   $('terminal-tabs').addEventListener('keydown', event => {
     if (!['ArrowLeft','ArrowRight'].includes(event.key)) return;
     event.preventDefault(); const ids = [...terminalViews.keys()]; selectTerminal(ids[(ids.indexOf(activeTerminalId)+(event.key === 'ArrowRight' ? 1 : -1)+ids.length)%ids.length]);

@@ -157,8 +157,8 @@ class UniqueReadTests(unittest.IsolatedAsyncioTestCase):
                                         format='anthropic' if channel == 'anthropic' else 'openai',
                                         enable_native_tools=channel != 'text')
                 client = httpx.AsyncClient(base_url=config.base_url, transport=httpx.MockTransport(receive))
-                with patch.object(AgentLoop, '_new_http_client', return_value=client):
-                    agent = AgentLoop(AgentConfig(cwd=str(self.root), provider=config), event_sink=lambda event: None)
+                agent = AgentLoop(AgentConfig(cwd=str(self.root), provider=config), event_sink=lambda event: None)
+                agent.client = client
                 self.addAsyncCleanup(agent.close)
                 await agent.run('Read the setting.')
                 self.assertEqual(len(requests), 2)

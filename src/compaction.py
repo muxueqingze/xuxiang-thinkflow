@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .context_budget import estimate_message_tokens
+from .context_budget import clip_excerpt, estimate_message_tokens
 from .conversation import ConversationContext
 from .message_projection import ANTHROPIC_THINKING_BLOCKS, strip_feedback_spans
 
@@ -92,13 +92,33 @@ def compact_messages(
     if not messages or (not config.enabled and not force):
         return list(messages), stats
 
+    history = history if history is not None else ConversationContext()
+    # A truncated generation can exhaust the entire next request by itself.
+    # Keep the preceding work (especially the last read) instead of pinning a
+    # detached thinking block and evicting everything the model can act on.
+    if (0 < config.max_chars < chars[-1]
+            or (request_size is not None and 0 < config.max_input_tokens < request_size[1][-1])):
+        tail = messages[-1]
+        body = tail.get('content')
+        thinking_only = (not body and tail.get('reasoning_content')) or (
+            isinstance(body, list) and body and all(b.get('type') in ANTHROPIC_THINKING_BLOCKS for b in body))
+        if (tail.get('role') == 'assistant' and thinking_only and not tail.get('tool_calls')
+                and not tail.get('_thinkflow_actions') and history.pending_feedback_from is None):
+            messages = messages[:-1]
+            before_messages -= 1
+            before_chars -= chars.pop()
+            stats = replace(stats, changed=True, after_messages=before_messages,
+                            after_chars=before_chars, compacted_messages=1)
+            if request_size is not None:
+                total, costs = request_size
+                request_size = (total - costs[-1], costs[:-1])
+
     over_messages = config.max_messages > 0 and before_messages > config.max_messages
     over_chars = config.max_chars > 0 and before_chars > config.max_chars
     over_tokens = request_size is not None and 0 < config.max_input_tokens < request_size[0]
-    if not force and not (over_messages or over_chars or over_tokens):
+    if not messages or (not force and not (over_messages or over_chars or over_tokens)):
         return list(messages), stats
 
-    history = history if history is not None else ConversationContext()
     active_inputs = history.active_inputs
     active_positions = {position: ref for position, ref in history.request_positions.items()
                         if ref in active_inputs}
@@ -113,16 +133,21 @@ def compact_messages(
     pinned_inputs = {i: {"role": "user", "content": active_inputs[ref]}
                      for i, ref in active_positions.items() if i < last_batch}
     has_summary = bool(history.summary and messages[0].get("content") == history.summary)
+    # Both measurements must reserve the same eventual summary. The local
+    # transcript can be much larger than the projected provider messages.
+    cap = config.max_summary_chars
+    if over_chars:
+        cap = min(cap, max(200, config.max_chars // 4))
+    if over_tokens:
+        cap = min(cap, max(200, config.max_input_tokens))
+    if cap != config.max_summary_chars:
+        config = replace(config, max_summary_chars=cap)
     pressure = []
     if over_chars:
-        cap = min(config.max_summary_chars, max(200, config.max_chars // 4))
-        config = replace(config, max_summary_chars=cap)
         pressure.append(_pressure_split(chars, before_chars, config.max_chars,
             {i: len(_stable_json(m)) for i, m in pinned_inputs.items()}, cap + 32, last_batch, has_summary))
     if over_tokens:
         input_tokens, message_tokens = request_size
-        cap = min(config.max_summary_chars, max(200, config.max_input_tokens))
-        config = replace(config, max_summary_chars=cap)
         pressure.append(_pressure_split(message_tokens, input_tokens, config.max_input_tokens,
             {i: estimate_message_tokens(m) for i, m in pinned_inputs.items()}, cap // 2, last_batch, has_summary))
     count_split = (_pressure_split([1] * before_messages, before_messages, config.max_messages,
@@ -159,7 +184,7 @@ def compact_messages(
     pinned = {position: ref for position, ref in sorted(active_positions.items()) if position < split_at}
     visible = set(active_inputs) | {ref for position, ref in history.request_positions.items() if position >= split_at}
     for position, message in enumerate(older):
-        if position == 0 and history.summary and message.get("content") == history.summary:
+        if position == 0 and has_summary:
             continue
         if position in history.request_positions:
             # Instructions have a separate, lossless source. Only the appended
@@ -176,6 +201,11 @@ def compact_messages(
             message = {"role": "observation", "content": suffix}
         count += 1
         entries.append(_message_to_summary_line(count, message, config.max_item_chars, owner))
+        # Independent entries let even a small summary keep the newest whole links.
+        if links := message.get('_thinkflow_actions'):
+            if config.max_item_chars > 0:
+                links = _budgeted_rows(links, config.max_item_chars + 1)
+            entries.extend(f"{owner} {row}".lstrip() for row in links)
 
     summary, kept_entries = _build_summary(entries, config, count=count, history=history, visible=visible)
     prefix = [{"role": "user", "content": summary}]
@@ -197,15 +227,8 @@ def compact_messages(
     if pending is not None:
         history.pending_feedback_from = len(prefix) + max(0, pending - split_at)
 
-    return compacted, CompactionStats(
-        changed=True,
-        before_messages=before_messages,
-        after_messages=len(compacted),
-        before_chars=before_chars,
-        after_chars=after_chars,
-        compacted_messages=len(older),
-        summary_chars=len(summary),
-    )
+    return compacted, replace(stats, changed=True, after_messages=len(compacted), after_chars=after_chars,
+                              compacted_messages=stats.compacted_messages + len(older), summary_chars=len(summary))
 
 
 def _split_for_recent_tokens(messages: list[dict[str, Any]], budget: int) -> int:
@@ -277,15 +300,15 @@ def restore_summary(messages, history, config):
 def _request_lines(history, visible, budget, max_item_chars):
     """Rebuild the opening instruction and recent revisions from their originals."""
     rows = []
-    first = history.requests[0]
+    first = latest = history.requests[0]
     # The opening brief shares space with later corrections. Keep chronological
     # order on the wire even though the most recent correction gets first choice.
     cap = min(max_item_chars or budget, max(48, budget // 3))
 
-    def line(request):
+    def line(request, limit=cap):
         ref = request['ref']
         attachment = f" ({ref}:input)" if 'execution_input' in request else ''
-        return f"{ref}{attachment} | " + _clip(request['text'], cap)
+        return f"{ref}{attachment} | " + clip_excerpt(request['text'], limit, label="")
 
     opening = line(first) if first['ref'] not in visible else ""
     if len(opening) + 1 > budget:
@@ -298,11 +321,49 @@ def _request_lines(history, visible, budget, max_item_chars):
             break
         if rows and len(row) + len(opening) + 2 > budget:
             break
+        if not rows:
+            latest = request
         rows.append(row)
         budget -= len(row) + 1
     if opening and len(opening) + 1 <= budget:
         rows.append(opening)
+        budget -= len(opening) + 1
+    # A short follow-up can depend on the middle of the preceding checklist.
+    # Use spare instruction space only after reserving all selected excerpts.
+    if rows and cap < len(latest['text']) <= cap + budget:
+        rows[0] = line(latest, 0)
     return list(reversed(rows))
+
+
+def _budgeted_rows(entries: list[str], budget: int, *, owner="", item_chars=0) -> list[str]:
+    """Keep the latest fitting row, recent distinct writes, then other rows by recency."""
+    if len(entries) + sum(map(len, entries)) <= budget:
+        return entries
+    prefix = f"{owner} " if owner else ""
+    room = budget // 2
+    if item_chars:
+        room = min(room, item_chars + len(prefix) + 1)  # One item, owner and newline.
+    order = range(len(entries) - 1, -1, -1)
+    selected, targets = set(), set()
+    for i in order:
+        row = entries[i]
+        size = len(row) + 1
+        if size > budget:
+            continue
+        # index_file_actions labels only successful reads and declared writes.
+        fields = row[len(prefix):].split(" ", 2) if row.startswith(prefix + "receipt:") else ()
+        target = fields[2] if len(fields) == 3 and fields[1] != "read" else ""
+        if not selected or (target and target not in targets and size <= room):
+            selected.add(i)
+            budget -= size
+            if target:
+                targets.add(target)
+                room -= size
+    for i in order:
+        if i not in selected and len(entries[i]) < budget:
+            selected.add(i)
+            budget -= len(entries[i]) + 1
+    return [entries[i] for i in sorted(selected)]
 
 
 def _build_summary(entries: list[str], config: CompactionConfig, *, count: int,
@@ -317,21 +378,16 @@ def _build_summary(entries: list[str], config: CompactionConfig, *, count: int,
         requests = _request_lines(history, visible, budget // 2 if entries else budget, config.max_item_chars)
         header.extend(requests)
         budget -= sum(len(row) + 1 for row in requests)
-    kept = []
-    for entry in reversed(entries):
-        if len(entry) + 1 <= budget:
-            kept.append(entry)
-            budget -= len(entry) + 1
-    kept.reverse()
+    kept = _budgeted_rows(entries, budget, owner=history.current_ref, item_chars=config.max_item_chars)
     text = "\n".join([*header, *kept, footer])
     return text[:config.max_summary_chars], kept
 
 
-def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int, owner="") -> str:
+def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int, owner) -> str:
     role = message.get("role", "unknown")
     parts = [f"{index}. " + (f"{owner} " if owner else "") + f"role={role}"]
     if refs := message.get('_thinkflow_actions'):
-        parts.append(f"file actions={len(refs)} last={refs[-1]}")
+        parts.append(f"file actions={len(refs)} last={refs[-1].partition(' ')[0]}")
 
     if message.get("tool_calls"):
         calls = []
@@ -359,7 +415,7 @@ def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int
 def _content_excerpt(content: Any, max_chars: int) -> str:
     # Whitespace can be the entire difference between two file revisions.
     if isinstance(content, str):
-        return _clip(content, max_chars)
+        return clip_excerpt(content, max_chars, label="")
     if isinstance(content, list) and len(content) > 1 and max_chars > 2 * len(content):
         # A native batch can have a short failure between two large results.
         # Allocate short blocks first, then share what remains in original order.
@@ -375,21 +431,11 @@ def _content_excerpt(content: Any, max_chars: int) -> str:
                     blocks[index] = f"{kind} {block['tool_use_id']}: {block['content']}"
                 elif block.get('type') == 'tool_use':
                     blocks[index] = f"{block['name']}:{block['id']} {_stable_json(block['input'])}"
-                blocks[index] = _clip(blocks[index], share)
+                blocks[index] = clip_excerpt(blocks[index], share, label="")
             room -= len(blocks[index])
         return '[' + ','.join(blocks) + ']'
-    return _clip(_stable_json(content), max_chars)
+    return clip_excerpt(_stable_json(content), max_chars, label="")
 
 
 def _stable_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _clip(text: str, max_chars: int) -> str:
-    if max_chars <= 0 or len(text) <= max_chars:
-        return text
-    if max_chars <= 40:
-        return text[:max_chars]
-    head = max_chars // 2
-    tail = max_chars - head - 20
-    return f"{text[:head]} ...[clipped]... {text[-tail:]}"

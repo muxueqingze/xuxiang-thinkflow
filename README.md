@@ -8,7 +8,7 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > 可预测式工具调用不需要打断模型的推理与思考。
 
-**开发中的 0.13.0-rc.1**　桌面可从「更多会话操作」选择「在命令行接续」。长会话可沿旧交办找回已归档的操作和输出。多包项目能为单条 shell 或 Python 命令指定工作目录，SDK 可等待异步验收。见[候选版变化](docs/unreleased.md)和[多阶段实测](bench/workflows/README.md)。
+**开发中的 0.13.0-rc.1**　桌面会话可以分支到 CLI，长任务可以按交办或回执号查原文。分阶段交付时，用 `security.write_roots` 限定这一步允许修改的文件。见[运行预算与接续](docs/configuration.md#运行预算与接续)、[万行清册实测](bench/workflows/README.md#万行清册和分阶段写入)和[候选版变化](docs/unreleased.md)。
 
 **0.12.0**　旧会话升级、长任务恢复和文件条件的用法见[版本说明](docs/release-0.12.0.md)。
 

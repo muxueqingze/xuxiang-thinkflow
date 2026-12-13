@@ -23,6 +23,7 @@ function prepareWorkspaces() {
     const text = Array.from({ length: 200 }, (_, index) => `${name} ${index + 1} ${'text '.repeat(70)}`).join('\n');
     fs.writeFileSync(path.join(nested, `${name}.txt`), `${text}\n`);
   }
+  for (let i = 0; i < 28; i++) fs.writeFileSync(path.join(nested, 'sample-' + i + '.txt'), 'sample');
   fs.mkdirSync(otherWorkspace);
   fs.writeFileSync(path.join(otherWorkspace, 'other.txt'), 'different workspace\n');
 }
@@ -143,6 +144,12 @@ async function verify() {
   await expectPreview('alpha', 'alpha refreshed');
   assert.equal(await control('open-files').getAttribute('aria-pressed'), 'true');
   assert.equal(await control('file-open-tabs').locator('.file-tab').count(), 1);
+
+  await control('close-file-preview').click();
+  const offset = await control('files-list').evaluate(list => list.scrollTop = 260);
+  await select('alpha');
+  await tab('alpha').locator('.file-tab-close').click();
+  assert.equal(await control('files-list').evaluate(list => list.scrollTop), offset);
 
   await openWorkspace(otherWorkspace);
   await file('other.txt').waitFor();

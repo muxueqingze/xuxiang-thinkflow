@@ -39,6 +39,8 @@
 
 ### 2.3 JSON 参数命令
 
+`list_files`、`glob` 与 `grep` 按工具声明读取参数。布尔值直接写 `false` 或 `true`。结果数量须为整数，`glob` 和 `grep` 必须提供 `pattern`。文本 JSON、原生调用和 SDK 注册表采用相同约定。搜索的 `path` 放在 JSON 正文里。省略时从当前目录开始，回执显示 `.`。重复键或标签属性与正文路径冲突都不会执行查询。
+
 搜索和计划工具使用 JSON 正文，沿用同一 parser、FIFO、注册处理器与执行回执：
 
 ```xml
@@ -104,7 +106,7 @@ ThinkFlow 不把所有工具都旁路化。工具按执行语义分流：
 
 默认安全规则：
 
-- 文件工具默认只能访问 `cwd` 内路径，除非配置 `security.allowed_roots = null` 或传 `--allow-outside-cwd`。
+- 文件工具默认只能访问 `cwd` 内路径，除非配置 `security.allowed_roots = null` 或传 `--allow-outside-cwd`。 可用 [security.write_roots](docs/configuration.md#限定本阶段的写入目标) 单独缩小文件工具的可写范围。
 - read 默认拒绝常见密钥文件（如 `.env`、私钥、npm/pypi 凭证），除非显式 `allow_sensitive_paths`。
 - bash 默认 `safe` 模式，拦截明显危险命令，设置超时和输出截断，并只透传基础环境变量。需要开放工作区时可用 `--sandbox open` 或 `--trust-workspace`。
 
@@ -174,7 +176,7 @@ ThinkFlow 不把所有工具都旁路化。工具按执行语义分流：
 
 ### 4.6 bash
 
-执行 Shell 命令。
+通过 `cmd` 属性传入 Shell 命令。命令为空或仅有空白时拒绝执行。
 
 ```xml
 <tf-bash id="9" cwd="packages/web" cmd="npm test" />
@@ -233,7 +235,7 @@ print("checked")
 </tf-python>
 ```
 
-正文是多行Python源码，经stdin交给独立解释器；不经过shell转义、不创建临时脚本。与bash共用cwd、输出捕获、权限、超时和取消；Python子进程固定UTF-8模式及标准输入输出编码，与代码通道和结果解码一致，shell仍沿用项目环境。每次调用无持久变量。Python用于数据处理与集中检查，产物修改用受版本管理的文件工具。默认批次反馈，`need_result=true`立即反馈。
+文本标签之间须有 Python 源码，原生调用用 `code` 字段。缺少源码或仅有空白会在启动解释器前报错。源码经 stdin 交给独立解释器，不经过 shell 转义，无需临时脚本。与bash共用cwd、输出捕获、权限、超时和取消；Python子进程固定UTF-8模式及标准输入输出编码，与代码通道和结果解码一致，shell仍沿用项目环境。每次调用无持久变量。Python用于数据处理与集中检查，产物修改用受版本管理的文件工具。默认批次反馈，`need_result=true`立即反馈。
 
 Python 处理用户给定的大表或历史样本时，可把原文直接作为标准输入。例子会统计第一条用户请求的行数；只有脚本输出进入工具反馈。字符换行按原样传入，`sys.stdin.buffer` 可读取 UTF-8 字节。引用范围是当前会话，也适用于快照恢复。
 
@@ -250,13 +252,13 @@ print(len(sys.stdin.read().splitlines()))</tf-python>
 <tf-recall id="12" ref="request:1:input" query="附件中的关键词" limit="2000" />
 ```
 
-只读回取本会话的原始要求、冻结输入或工具输出，范围按字符计算；结果包含总长度和下一偏移。query是大小写敏感字面文本，按块定位首个匹配，返回匹配字符位置及行片段；未命中是正常结果。request编号按真实用户输入顺序递增，provider工具观察不占编号。`request:N`是用户原话，`request:N:input`是提交时含冻结附件的完整执行输入，后续文件变化不改变它。工具原文使用回执中的短引用，通常为`receipt:N:stdout/stderr`；账本裁剪的命令载荷也可有content/old_text/new_text引用。
+只读回取本会话的原始要求、冻结输入或工具输出，范围按字符计算；结果包含总长度和下一偏移。query是大小写敏感字面文本，按块定位首个匹配，返回匹配字符位置及行片段；未命中是正常结果。request编号按真实用户输入顺序递增，provider工具观察不占编号。`request:N`是用户原话，`request:N:input`是提交时含冻结附件的完整执行输入，后续文件变化不改变它。单独传 `receipt:N` 可取主要输出，顺序为 `error`、`stdout`、`stderr`、`result_content`。没有主要输出时返回操作索引。精确指定流可用 `receipt:N:stdout` 或 `receipt:N:stderr`。已归档的输入可按回执列出的 `content`、`old_text`、`new_text` 或 `cmd` 引用读取。例如 `receipt:3:cmd` 可取该回执中已归档的长命令。
 
 独立回取可与read同批声明，沿用信息批次反馈。回取语法固定在协议中；启用默认原生工具时从首次请求提供recall schema，显式允许或禁用名单仍优先。短结果原样反馈，长输出预览带原文引用与长度；取消/超时保存已收到的输出，保持原停止与恢复语义。原文归实际SessionStore管理，恢复/fork及导出索引见[输出生命周期](docs/output-recall-20261111.md)。
 
 ### 4.10 原生 tool_use
 
-传统 tool_call 通道由 `ToolRegistry` 动态注册。启用后默认从 read、write、edit、bash、python、read_skill、load_tools、recall 中选取当前可用工具。其他工具可按需 load_tools。显式 `native_tools` 名单优先，禁用项和暂不可用项从中排除。bash 和 python 使用同名 `cwd` 参数。
+传统 tool_call 通道由 `ToolRegistry` 动态注册。启用后默认从 read、write、edit、bash、python、read_skill、load_tools、recall 中选取当前可用工具。其他工具可按需 load_tools。显式 `native_tools` 名单优先，禁用项和暂不可用项从中排除。bash 和 python 使用同名 `cwd` 参数。内建命令关闭、工作区只读或可写目标为空时，协议示例和可用工具随权限更新。插件的文本与原生调用共用显式允许及禁用名单，见[插件说明](docs/plugins.md)。
 
 原生调用按序号拼接参数，在批次完整后核对名称和编号。分片更换身份、同批编号重复、块未闭合或终止原因不允许执行时，未确认的原生批次不执行。已结算的文本操作仍按原回执处理。模型端工具列表变化时以发出该请求时声明的工具和执行时的可用性为准。
 
@@ -422,13 +424,14 @@ EDIT_PAIR_RE = r'</new>\s*<old>'
 - 信息批次：按声明顺序合并未反馈结果。纯信息批次保留失败与其他独立读取的成功结果；混合写入/执行链仍在失败处停止。入消息后标记已反馈，快照恢复不重新执行。
 - 失败的命令：保留 status="failed"、summary 和错误信息，模型下一轮必须根据错误调整。
 - need_result 命令：结果详细注入（stdout/stderr/exit_code 或写入详情），并立即进入下一轮。
+
 ## 八、上下文压缩
 
 长程会话默认启用确定性auto-compact，无需模型摘要调用。真实用户要求在run入口独立记录，当前执行输入完整保留一次，最近消息保留原文；旧消息转换为有预算的摘要条目，连续压缩只摘录新增历史，不把上次渲染的摘要再当成普通消息裁剪。
 
-压缩消息以`[THINKFLOW COMPACTED CONTEXT]`开头，包含累计压缩数量、角色、tool_call id、内容片段与可回取的request范围。原文、引用和摘要状态随snapshot恢复与fork保存；旧快照不从provider消息猜造原始要求。压缩边界保持OpenAI和Anthropic工具调用与结果配对。
+压缩消息以`[THINKFLOW COMPACTED CONTEXT]`开头，包含累计压缩数量、角色、tool_call id、内容片段与可回取的request范围。原文、引用和摘要状态随snapshot恢复与fork保存；旧快照不从provider消息猜造原始要求。压缩边界保持OpenAI和Anthropic工具调用与结果配对。 最新一条消息若只有思考内容，单独就超过配置预算，且没有工具调用、待送达反馈或文件操作引用，自动整理时可舍弃这一条，优先保留之前的实际工作。
 
-摘要遗漏的用户要求和工具原文可用 recall 按范围或关键词回取。账本保留最近 4,096 条，另保留待反馈操作和计划引用的证据。正文与输出的预览预算约 200 万字符。移出窗口的已归属回执每 128 条保存一页摘要，沿用会话输出目录。未满一页的摘要随快照保存。索引只在查历史时读取，普通模型请求不携带这些页。旧版本已经移除的关联无法重建。桌面展示最近 120 条消息和 500 条回执，单条长消息显示末尾 32,000 字符。导出含本地原文索引。实现见[长程上下文记录](docs/long-context-20261110.md)和[输出留存](docs/output-recall-20261111.md)。
+摘要遗漏的用户要求和工具原文可用 recall 按范围或关键词回取。账本保留最近 4,096 条，另保留待反馈操作和计划引用的证据。命令、正文与输出的预览共用约 200 万字符预算。移出窗口的已归属回执每 128 条保存一页摘要，沿用会话输出目录。未满一页的摘要随快照保存。索引只在查历史时读取，普通模型请求不携带这些页。旧版本已经移除的关联无法重建。桌面展示最近 120 条消息和 500 条回执，单条长消息显示末尾 32,000 字符。导出含本地原文索引。实现见[长程上下文记录](docs/long-context-20261110.md)和[输出留存](docs/output-recall-20261111.md)。
 
 ---
 

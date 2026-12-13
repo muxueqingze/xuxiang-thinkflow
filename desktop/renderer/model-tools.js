@@ -1,40 +1,68 @@
-
 'use strict';
-let modelRequestBusy = false;
+
+const modelEndpointKey = () => `models:${state.config.provider}:${state.config.base_url}`;
+async function fetchModelCatalog() {
+  const key = modelEndpointKey();
+  const result = await api.request('model_catalog');
+  writeLocal(key, result.models);
+  return result;
+}
+
 function initializeModelTools() {
+  const form = $('settings-form'), list = $('model-catalog-list'), status = $('model-probe-result');
+  const help = status.textContent, probe = $('model-probe'), catalog = $('model-catalog');
+  let pending;
+  function reset() {
+    pending = null;
+    probe.disabled = catalog.disabled = false;
+    list.replaceChildren();
+    status.textContent = help;
+  }
+  $('settings-dialog').addEventListener('close', reset);
+  for (const name of ['provider', 'base_url', 'api_path']) form.elements.namedItem(name).addEventListener('input', reset);
   $('deepseek-preset').addEventListener('click', () => {
-    const form = $('settings-form');
+    reset();
     for (const [name,value] of Object.entries({provider:'openai',base_url:'https://api.deepseek.com',model:'deepseek-flash',api_path:'',thinking_mode:'disabled',reasoning_effort:'high'})) form.elements.namedItem(name).value = value;
-    $('model-probe-result').textContent = 'DeepSeek 配置已填入，尚未保存。请填写密钥并保存后再测试。';
+    updateThinkingSettings();
+    status.textContent = 'DeepSeek 配置已填入，尚未保存。请填写密钥并保存后再测试。';
     form.elements.namedItem('api_key').focus();
   });
-  $('model-probe').addEventListener('click', () => runModelTool('model_probe'));
-  $('model-catalog').addEventListener('click', () => runModelTool('model_catalog'));
-}
-async function runModelTool(method) {
-  if (modelRequestBusy || busy || running()) return;
-  modelRequestBusy = true; $('model-probe').disabled = $('model-catalog').disabled = true;
-  $('model-probe-result').textContent = method === 'model_probe' ? '正在测试已保存连接…' : '正在获取已保存端点的模型列表…';
-  try {
-    const result = await api.request(method);
-    renderModelToolResult(result, method);
-  } catch (error) { $('model-probe-result').textContent = `请求失败：${error.message}。请检查已保存的端点、模型和密钥。`; }
-  finally { modelRequestBusy = false; $('model-probe').disabled = $('model-catalog').disabled = false; }
-}
-function renderModelToolResult(result, method) {
-  const duration = result.latency_ms ?? result.elapsed_ms ?? result.duration_ms, model = result.model || state.config.model || '未提供模型名称';
-  $('model-probe-result').textContent = `${result.ok === false ? '失败' : method === 'model_probe' ? '连接测试通过' : '模型列表已获取'} · ${model}${duration != null ? ` · ${number(duration)} 毫秒` : ''}${result.error ? ` · ${result.error}` : ''}`;
-  if (method !== 'model_catalog') {
-    if (result.usage?.total_tokens != null) $('model-probe-result').textContent += ` · 用量 ${number(result.usage.total_tokens)} token`;
-    return;
+  probe.addEventListener('click', () => run(true));
+  catalog.addEventListener('click', () => run(false));
+
+  async function run(testConnection) {
+    if (pending || busy || running()) return;
+    probe.disabled = catalog.disabled = true;
+    status.textContent = testConnection ? '正在测试已保存连接…' : '正在获取已保存端点的模型列表…';
+    const request = pending = testConnection ? api.request('model_probe') : fetchModelCatalog();
+    try {
+      const result = await request;
+      if (request !== pending) return;
+      const ms = number(result.latency_ms);
+      if (testConnection) {
+        status.textContent = `连接测试通过 · ${result.model} · ${ms} 毫秒`;
+        if (result.usage.total_tokens != null) status.textContent += ` · 用量 ${number(result.usage.total_tokens)} token`;
+        return;
+      }
+      status.textContent = `模型列表已获取 · ${ms} 毫秒`;
+      list.replaceChildren();
+      for (const name of result.models) {
+        const button = element('button', 'model-option', name);
+        button.type = 'button';
+        button.addEventListener('click', () => {
+          form.elements.namedItem('model').value = name;
+          updateThinkingSettings();
+          status.textContent = `已选择 ${name}，请保存后使用。`;
+        });
+        list.append(button);
+      }
+    } catch (error) {
+      if (request === pending) status.textContent = `请求失败：${error.message}。请检查已保存的端点、模型和密钥。`;
+    } finally {
+      if (request === pending) {
+        pending = null;
+        probe.disabled = catalog.disabled = false;
+      }
+    }
   }
-  const list = $('model-catalog-list'); list.replaceChildren();
-  rememberCatalog(result);
-  for (const item of result.models || []) {
-    const name = typeof item === 'string' ? item : item.id || item.name;
-    if (!name) continue;
-    const button = element('button','model-option',name); button.type = 'button';
-    button.addEventListener('click', () => { $('settings-form').elements.namedItem('model').value = name; updateThinkingSettings(); $('model-probe-result').textContent = `已选择 ${name}，请保存后使用。`; }); list.append(button);
-  }
-  if (!list.childElementCount && result.ok !== false) list.append(element('p','field-hint','端点没有返回可选模型。可手动填写模型名称。'));
 }

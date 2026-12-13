@@ -158,6 +158,10 @@ async function verify() {
     options: { reasoning_effort: 'xhigh' } });
 
   await control('settings-side').click();
+  // Switching the unsaved model must not leave an invisible xhigh option selected.
+  await field('model').fill(gatewayModel);
+  await field('model').blur();
+  assert.equal(await field('reasoning_effort').inputValue(), 'high');
   await field('provider').selectOption('anthropic');
   await field('model').fill('fixture-claude');
   await control('settings-nav-context').click();
@@ -187,6 +191,9 @@ async function verify() {
   await field('thinking_budget').fill('3072');
   await saveSettings();
   await verifyThinking('anthropic', 3072, '3.1k');
+  await showThinkingChoices([0, 1024, 4096, 3072]);
+  await page.keyboard.press('Escape');
+  await control('thinking-popover').waitFor({ state: 'hidden' });
   assert.equal(requests.length, 5);
   await turn('Anthropic custom', { path: '/v1/messages', model: 'fixture-claude',
     options: { max_tokens: 8192, thinking: { type: 'enabled', budget_tokens: 3072 } } });

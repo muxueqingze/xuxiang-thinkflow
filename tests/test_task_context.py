@@ -84,9 +84,7 @@ class TaskContextValidationTests(unittest.TestCase):
 
 class TaskContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.temp_parent = Path(__file__).resolve().parents[1] / 'temp' / 'context-research-20261113'
-        self.temp_parent.mkdir(parents=True, exist_ok=True)
-        self.directory = tempfile.TemporaryDirectory(dir=self.temp_parent, prefix='test-')
+        self.directory = tempfile.TemporaryDirectory(prefix='task-context-')
         self.root = Path(self.directory.name)
         self.agents = []
         self.requests = []
@@ -95,8 +93,6 @@ class TaskContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         for agent in self.agents:
             await agent.close()
         self.directory.cleanup()
-        if not any(self.temp_parent.iterdir()):
-            self.temp_parent.rmdir()
 
     async def new_agent(self, provider='openai', native=False):
         agent = AgentLoop(AgentConfig(
@@ -105,7 +101,6 @@ class TaskContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 enable_native_tools=native, max_tokens=1024),
             compaction=CompactionConfig(keep_recent_messages=4, max_summary_chars=3000)),
             event_sink=lambda _: None)
-        await agent.client.aclose()
 
         def unexpected_request(request):
             self.requests.append(request)
@@ -149,6 +144,18 @@ class TaskContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved['task_plan'], candidate)
         self.assertIn(request, restored.conversation.recall('request:1'))
         self.assertEqual(self.requests, [])
+
+    async def test_event_consumer_cannot_rewrite_a_validated_plan(self):
+        agent = await self.new_agent("openai", True)
+
+        def inspect(event):
+            if event["type"] == "plan_updated":
+                event["plan"]["steps"][0]["status"] = "completed"
+
+        agent.events.sink = inspect
+        await agent._update_plan_tool(plan())
+        self.assertEqual(agent.task_plan, plan())
+        self.assertEqual(agent.to_snapshot()["task_plan"], plan())
 
     async def test_current_context_reaches_each_provider_mode(self):
         for provider in ('openai', 'anthropic'):

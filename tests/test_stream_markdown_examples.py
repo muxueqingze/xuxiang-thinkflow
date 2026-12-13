@@ -165,7 +165,6 @@ class StreamMarkdownExampleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(record.id, record.status) for record in self.agent.context.records], [('1', 'success')])
 
     async def test_anthropic_terminal_keeps_inline_examples_and_wire_history(self):
-        self.enterContext(patch.object(renderer, '_strip_legacy_tool_tags', False))
         agent = AgentLoop(
             AgentConfig(cwd=str(self.root), max_run_turns=1, delivery_verify=False,
                         allow_legacy_tool_tags=True, provider=ProviderConfig(
@@ -175,11 +174,11 @@ class StreamMarkdownExampleTests(unittest.IsolatedAsyncioTestCase):
         release_write = asyncio.Event()
         write_finished = asyncio.Event()
         output = io.StringIO()
-        execute_builtin = agent._execute_builtin
+        execute_registered = agent._execute_registered
 
-        async def delayed_write(command):
+        async def delayed_write(command, arguments, *, native):
             await release_write.wait()
-            return await execute_builtin(command)
+            return await execute_registered(command, arguments, native=native)
 
         def observe(event):
             if event['type'] == 'tool_completed' and event.get('id') == '1':
@@ -211,7 +210,7 @@ class StreamMarkdownExampleTests(unittest.IsolatedAsyncioTestCase):
         )
         with (patch.object(renderer, 'console', Console(file=output, force_terminal=False, width=160,
                                                         theme=renderer.THEME)),
-              patch.object(agent, '_execute_builtin', delayed_write)):
+              patch.object(agent, '_execute_registered', delayed_write)):
             self.assertEqual(await single_run(agent, 'Local Markdown example fixture.', autosave=False), 0)
         rendered = output.getvalue()
         for sample in (INLINE, FENCED, LEGACY):

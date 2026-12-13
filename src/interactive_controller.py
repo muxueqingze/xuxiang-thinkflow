@@ -8,8 +8,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import time
 
-from prompt_toolkit.utils import get_cwidth
-
 from . import renderer
 from .agent_loop import AgentLoop
 from .provider import thinking_label
@@ -21,6 +19,29 @@ IDLE_COMMANDS = frozenset({
     "/thinking", "/verbose",
 })
 SESSION_COMMANDS = frozenset({"/clear", "/new", "/resume"})
+
+
+def clip_line(text: str, width: int) -> str:
+    """Keep a prompt or menu label on one physical terminal line."""
+    from prompt_toolkit.utils import get_cwidth
+
+    text = " ".join(str(text or "").replace("\t", " ").splitlines()).strip()
+    if width < 1:
+        return ""
+    used = end = 0
+    for index, char in enumerate(text):
+        used += get_cwidth(char)
+        if used > width:
+            return text[:end] + "…"
+        if used < width:
+            end = index + 1
+    return text
+
+
+def save_unbound_session(agent: AgentLoop, store: SessionStore | None, autosave: bool):
+    """A bound store journals events already. Standalone CLI hosts still need one snapshot."""
+    if autosave and store is not None and getattr(agent, "session_store", None) is not store:
+        store.save(agent.to_snapshot())
 
 
 @dataclass
@@ -66,25 +87,13 @@ class InteractiveController:
 
     def status_line(self, columns: int, permission: str) -> str:
         stats = self.agent.message_stats()
-        usage = self.agent.usage
-        totals = usage.totals()
+        totals = self.agent.usage.totals()
         calls = str(totals["api_calls"]) + ("（旧轮未计量）" if totals["legacy_turns"] else "")
         provider = self.agent.config.provider
         segments = [self.status(), f"思考 {thinking_label(provider)}", provider.model, f"权限 {permission}", "/help",
                     f"上下文 {stats['chars']:,} 字符 / {stats['messages']} 条",
-                    f"HTTP {calls}", f"缓存 {usage.total_cached_tokens:,}"]
-        status = " | ".join(segments)
-        width = max(1, columns - 1)
-        if get_cwidth(status) <= width:
-            return status
-        end = 0
-        used = 0
-        for char in status:
-            used += get_cwidth(char)
-            if used >= width:
-                break
-            end += 1
-        return status[:end] + "…"
+                    f"HTTP {calls}", f"缓存 {totals['cached_tokens']:,}"]
+        return clip_line(" | ".join(segments), columns - 1)
 
     def submit(self, text: str, *, steer: bool = False) -> None:
         steer = steer and not self.paused and self._active is not None and not self._active.done()
@@ -156,13 +165,11 @@ class InteractiveController:
                     for item in self.pending:
                         item.steer = False
                     self.agent.clear_text_tool_activity()
-                    if (self.autosave and self.store is not None
-                            and getattr(self.agent, 'session_store', None) is not self.store):
-                        try:
-                            self.store.save(self.agent.to_snapshot())
-                        except OSError as exc:
-                            self.paused = True
-                            renderer.render_error(f"会话保存失败：{exc}")
+                    try:
+                        save_unbound_session(self.agent, self.store, self.autosave)
+                    except OSError as exc:
+                        self.paused = True
+                        renderer.render_error(f"会话保存失败：{exc}")
         finally:
             self._runner = None
             if not self.pending:

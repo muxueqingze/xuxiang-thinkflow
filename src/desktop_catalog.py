@@ -1,7 +1,6 @@
 """Read-only tool and skill catalogs for the desktop settings panel."""
 
 from .agent_loop import AgentLoop
-from .parser import TOOLS
 from .tool_registry import TOOL_FLOW_CONFIRM, TOOL_KIND_EXEC, ToolResult
 
 
@@ -10,7 +9,8 @@ def runtime_catalog(agent: AgentLoop) -> dict:
     registry = agent.tool_registry
     provider = agent.config.provider
     enabled = agent._enabled_native_tool_names()
-    available = agent._available_native_tools()
+    available = agent._available_tools(native=True)
+    text_tools = agent._available_tools(native=False)
     custom_names = {tool.name for tool in agent.config.interfaces.custom_tools if tool.enabled}
     owners = {tool.name: plugin.name for plugin in agent.plugins for tool in plugin.tools}
     tools = []
@@ -26,7 +26,7 @@ def runtime_catalog(agent: AgentLoop) -> dict:
             "risk": registry.risk(name),
             "native_enabled": name in enabled,
             "on_demand": "load_tools" in enabled and name in available and name not in enabled,
-            "text_protocol": name in TOOLS or (name in owners and name in available),
+            "text_protocol": name in text_tools,
             "extension": (name in owners or name in custom_names) and kind == TOOL_KIND_EXEC and flow == TOOL_FLOW_CONFIRM,
             "plugin": owners.get(name),
         })

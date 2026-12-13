@@ -1,5 +1,6 @@
 """Collect notices from the wheels used to freeze the Windows desktop backend."""
 
+import json
 from importlib.metadata import distribution, packages_distributions
 from pathlib import Path
 import sys
@@ -42,8 +43,12 @@ def write_notices(app):
             b"ThinkFlow Desktop third-party notices\n\n"
             b"Electron: LICENSE and LICENSES.chromium.html\n"
             b"Embedded CPython: resources/backend/python/LICENSE.txt\n"
-            b"xterm.js: resources/app.asar, node_modules/@xterm/{xterm,addon-fit}/LICENSE\n"
         )
+        desktop = Path(__file__).resolve().parents[2] / "desktop"
+        for name in json.loads((desktop / "package.json").read_bytes())["dependencies"]:
+            module = desktop / "node_modules" / name
+            version = json.loads((module / "package.json").read_bytes())["version"]
+            output.write(f"\n===== {name} {version} =====\n".encode() + (module / "LICENSE").read_bytes() + b"\n")
         for name in backend_distributions(backend):
             package = distribution(name)
             project = package.metadata["Name"]

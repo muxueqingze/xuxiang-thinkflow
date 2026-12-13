@@ -21,6 +21,13 @@ class ProjectCommandTests(DecisionFixture):
         (directory / "marker").write_text(name, encoding="utf8")
         return directory
 
+    def package(self, name=None, *, installed=True):
+        directory = self.project(name) if name else self.root
+        (directory / "package.json").write_text('{"scripts":{"build":"node --version"}}', encoding="utf-8")
+        if installed:
+            (directory / "node_modules").mkdir()
+        return directory
+
     async def test_text_and_native_share_one_invocation_directory_without_changing_the_agent(self):
         first, second = self.project(), self.project("other")
         code = "from pathlib import Path; print(Path('marker').read_text(encoding='utf-8'))"
@@ -63,9 +70,7 @@ class ProjectCommandTests(DecisionFixture):
             self.assertEqual(spawn.await_count, 1)
 
     async def test_build_waits_for_already_queued_steering(self):
-        project = self.project("sub")
-        (project / "package.json").write_bytes(b"{}")
-        (project / "node_modules").mkdir()
+        self.package("sub")
         agent = await self.setup_agent(['<tf-touch id="1" path="sub/input"/>Prepared.'], ["Cancelled."],
                                        delivery_verify=True)
         agent.steering_source = AsyncMock(side_effect=[[{"prompt": "Stop before building."}], []])
@@ -87,9 +92,7 @@ class ProjectCommandTests(DecisionFixture):
         self.assertNotIn("VERIFY REQUIRED", str(self.bodies))
 
     async def test_auto_build_uses_registered_tool_and_persists_the_actual_result(self):
-        project = self.project("sub")
-        (project / "package.json").write_bytes(b"{}")
-        (project / "node_modules").mkdir()
+        project = self.package("sub")
         agent = await self.setup_agent(['<tf-touch id="1" path="sub/input"/>Ready.'], delivery_verify=True)
         store = SessionStore(str(self.root / "host.json"), cwd=str(self.root))
         store.bind(agent)
@@ -116,9 +119,7 @@ class ProjectCommandTests(DecisionFixture):
 
     async def test_steering_during_a_build_stops_obsolete_repairs_and_later_projects(self):
         for name in ("a", "b"):
-            project = self.project(name)
-            (project / "package.json").write_bytes(b"{}")
-            (project / "node_modules").mkdir()
+            self.package(name)
         agent = await self.setup_agent(
             ['<tf-touch id="1" path="a/task"/><tf-touch id="2" path="b/task"/>Prepared.'],
             ["Stopped."], delivery_verify=True)
@@ -150,7 +151,7 @@ class ProjectCommandTests(DecisionFixture):
         self.assertEqual(agent.context.records[-1].stdout.strip(), "42")
 
     async def test_steering_after_install_does_not_authorize_a_new_build(self):
-        (self.root / "package.json").write_bytes(b"{}")
+        self.package(installed=False)
         agent = await self.setup_agent(['<tf-touch id="1" path="input"/>Prepared.'], ["Stopped."],
                                        delivery_verify=True)
         commands = []
@@ -172,9 +173,7 @@ class ProjectCommandTests(DecisionFixture):
 
     async def test_turn_limit_keeps_a_late_stop_before_building_another_package(self):
         for name in ("a", "b"):
-            project = self.project(name)
-            (project / "package.json").write_bytes(b"{}")
-            (project / "node_modules").mkdir()
+            self.package(name)
         agent = await self.setup_agent(
             ['<tf-touch id="1" path="a/task"/><tf-touch id="2" path="b/task"/>Ready.'],
             max_run_turns=1, delivery_verify=True)
@@ -195,8 +194,7 @@ class ProjectCommandTests(DecisionFixture):
         self.assertEqual(len(self.bodies), 1)
 
     async def test_run_deadline_keeps_the_cancelled_process_receipt(self):
-        (self.root / "package.json").write_bytes(b"{}")
-        (self.root / "node_modules").mkdir()
+        self.package()
         agent = await self.setup_agent(['<tf-touch id="1" path="input"/>Ready.'],
                                        delivery_verify=True, max_run_seconds=0.25)
         async def build(_):

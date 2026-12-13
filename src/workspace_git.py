@@ -91,13 +91,18 @@ def git_diff(cwd, path, staged=False):
     if root is None:
         raise ValueError("当前工作区没有 Git 仓库。")
 
-    status = _status(cwd, root, untracked=not staged)
-    if not staged and any(item["path"] == path for item in status["untracked"]):
-        patch, _ = _git(cwd, "diff", "--no-index", *DIFF_OPTIONS, "--", "/dev/null", path, allowed=(0, 1))
-    else:
-        group = status["staged" if staged else "unstaged"]
-        entry = next((item for item in group if item["path"] == path), None)
-        paths = [entry["old_path"], path] if entry and "old_path" in entry else [path]
-        index = ("--cached",) if staged else ()
-        patch, _ = _git(cwd, "diff", *index, *DIFF_OPTIONS, "--relative", "--find-renames", "--", *paths)
+    index = ("--cached",) if staged else ()
+    args = ("diff", *index, *DIFF_OPTIONS, "--relative", "--find-renames", "--")
+    patch, _ = _git(cwd, *args, path)
+    # A single-path diff reports a rename as an addition. Only that case
+    # needs the old path from a wider status. Ordinary modifications don't.
+    if patch.startswith("new file mode ", patch.find("\n") + 1):
+        group = _status(cwd, root, untracked=False)["staged" if staged else "unstaged"]
+        old = next((e.get("old_path") for e in group if e["path"] == path), None)
+        if old:
+            patch, _ = _git(cwd, *args, old, path)
+    elif not patch and not staged:
+        other, _ = _git(cwd, "ls-files", "--others", "--exclude-standard", "-z", "--", path)
+        if other == path + "\0":
+            patch, _ = _git(cwd, "diff", "--no-index", *DIFF_OPTIONS, "--", "/dev/null", path, allowed=(0, 1))
     return {"path": path, "staged": staged, "diff": patch[:MAX_DIFF_CHARS], "truncated": len(patch) > MAX_DIFF_CHARS}

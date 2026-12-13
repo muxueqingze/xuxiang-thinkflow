@@ -13,19 +13,19 @@ const sha256 = '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3
 async function preparePythonRuntime(root, destination, buildPython) {
   const cache = path.join(root, 'artifacts', 'build-inputs');
   const archive = path.join(cache, archiveName);
-  if (!fs.existsSync(archive)) {
+  const verified = bytes => crypto.createHash('sha256').update(bytes).digest('hex') === sha256;
+  if (!fs.existsSync(archive) || !verified(fs.readFileSync(archive))) {
     fs.mkdirSync(cache, { recursive: true });
     console.log(`Downloading Python tool runtime: ${url}`);
     const response = await fetch(url);
     if (!response.ok) throw new Error(`Python runtime download failed: HTTP ${response.status}`);
     const bytes = Buffer.from(await response.arrayBuffer());
-    if (crypto.createHash('sha256').update(bytes).digest('hex') !== sha256) {
+    if (!verified(bytes)) {
       throw new Error('Downloaded Python runtime does not match the official release digest.');
     }
-    fs.writeFileSync(archive, bytes);
-  }
-  if (crypto.createHash('sha256').update(fs.readFileSync(archive)).digest('hex') !== sha256) {
-    throw new Error(`Python runtime cache does not match the official release digest: ${archive}`);
+    const staging = `${archive}.${process.pid}.part`;
+    fs.writeFileSync(staging, bytes);
+    fs.renameSync(staging, archive);
   }
   execFileSync(buildPython, ['-c',
     'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])', archive, destination],

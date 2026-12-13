@@ -9,10 +9,25 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Awaitable, Callable
+import os
+from typing import Awaitable, Callable, NamedTuple
 import uuid
 
 from .executor import ExecutionResult
+from .recall import RECALL_MAX_CHARS, RECALL_PAGE_CHARS
+
+
+def integer_argument(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def clipped_text(text: str, limit: int, note: str, *, truncated=False) -> str:
+    if not truncated and len(text) <= limit:
+        return text
+    return f"{text[:limit]}\n\n[THINKFLOW TRUNCATED] {note}"
 
 
 class ToolResult(str):
@@ -45,27 +60,6 @@ TOOL_RISK_LOW = "low"
 TOOL_RISK_MEDIUM = "medium"
 TOOL_RISK_HIGH = "high"
 
-TOOL_KIND_LABELS = {
-    TOOL_KIND_INPUT: "INPUT",
-    TOOL_KIND_OUTPUT: "OUTPUT",
-    TOOL_KIND_EXEC: "EXEC",
-    TOOL_KIND_GENERATE: "GEN",
-    TOOL_KIND_STATE: "状态",
-}
-
-TOOL_FLOW_LABELS = {
-    TOOL_FLOW_DELAYED: "DELAY",
-    TOOL_FLOW_BLOCKING: "BLOCK",
-    TOOL_FLOW_CONFIRM: "ASK",
-}
-
-TOOL_RISK_LABELS = {
-    TOOL_RISK_LOW: "LOW",
-    TOOL_RISK_MEDIUM: "MED",
-    TOOL_RISK_HIGH: "HIGH",
-}
-
-
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
@@ -78,6 +72,7 @@ class ToolSpec:
     pass_call_id: bool = False
     available: Callable[[], bool] | None = None
     write_target: str | None = None  # Path argument for task-scoped file conditions.
+    unavailable_reason: str = ""
 
     def without_handler(self) -> dict:
         return {
@@ -120,10 +115,16 @@ class ToolRegistry:
         """A replacement handler owns its contract, even under a built-in name."""
         return name in self._overrides
 
-    def is_available(self, name: str) -> bool:
-        """Resolve just this registration's live availability for a model call."""
+    def availability_error(self, name: str) -> str:
         spec = self._tools.get(name)
-        return spec is not None and (spec.available is None or spec.available())
+        if spec is None:
+            return f"未知工具: {name}"
+        if spec.available is not None and not spec.available():
+            return spec.unavailable_reason or f"Tool is currently unavailable: {name}"
+        return ""
+
+    def is_available(self, name: str) -> bool:
+        return not self.availability_error(name)
 
     def available_names(self, *, allow=(), deny=()) -> set[str]:
         return {name for name in self._tools
@@ -133,11 +134,14 @@ class ToolRegistry:
         return [tool.without_handler() for name, tool in self._tools.items()
                 if (names is None or name in names) and name not in exclude]
 
+    def _metadata(self, name: str):
+        """An installed registration always wins, including a replaced built-in."""
+        if spec := self._tools.get(name) or BUILTINS_BY_NAME.get(name):
+            return spec
+        return _CUSTOM if name.startswith("custom_") else _HISTORY.get(name, _DEFAULT)
+
     def kind(self, name: str) -> str:
-        spec = self._tools.get(name)
-        if spec:
-            return spec.kind
-        return classify_tool_kind(name)
+        return self._metadata(name).kind
 
     def kind_map(self) -> dict[str, str]:
         return {name: spec.kind for name, spec in self._tools.items()}
@@ -147,39 +151,28 @@ class ToolRegistry:
         return spec.write_target if spec else None
 
     def information_only(self, name: str) -> bool:
-        return (self.kind(name) == TOOL_KIND_INPUT and self.flow(name) == TOOL_FLOW_BLOCKING
-                and name not in {'update_plan', 'load_tools'})
-
-    def flow(self, name: str) -> str:
+        # A historical label cannot authorize an optimistic reply about a missing extension.
         spec = self._tools.get(name)
-        if spec:
-            return spec.flow
-        return classify_tool_flow(name)
+        return spec is not None and spec.kind == TOOL_KIND_INPUT and spec.flow == TOOL_FLOW_BLOCKING
+
+    def affects_workspace(self, name: str) -> bool:
+        return self.kind(name) in (TOOL_KIND_OUTPUT, TOOL_KIND_EXEC, TOOL_KIND_GENERATE)
+
+    def flow(self, name: str, *, native: bool = False) -> str:
+        flow = self._metadata(name).flow
+        return TOOL_FLOW_BLOCKING if native and flow == TOOL_FLOW_DELAYED else flow
 
     def flow_map(self) -> dict[str, str]:
         return {name: spec.flow for name, spec in self._tools.items()}
 
     def risk(self, name: str) -> str:
-        spec = self._tools.get(name)
-        if spec:
-            return spec.risk
-        return classify_tool_risk(name)
+        return self._metadata(name).risk
 
     def risk_map(self) -> dict[str, str]:
         return {name: spec.risk for name, spec in self._tools.items()}
 
     def openai_tools(self, *, names=None) -> list[dict]:
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": schema["name"],
-                    "description": schema["description"],
-                    "parameters": schema["parameters"],
-                },
-            }
-            for schema in self.schemas(names=names)
-        ]
+        return [{"type": "function", "function": schema} for schema in self.schemas(names=names)]
 
     def anthropic_tools(self, *, names=None) -> list[dict]:
         return [
@@ -192,9 +185,9 @@ class ToolRegistry:
         ]
 
     async def execute(self, name: str, tool_input: dict, *, call_id: str = "") -> ToolResult | ExecutionResult:
-        spec = self._tools.get(name)
-        if not spec or not spec.handler:
-            return ToolResult.failure(f"未知工具: {name}")
+        if error := self.availability_error(name):
+            return ToolResult.failure(error)
+        spec = self._tools[name]
         try:
             # Keep the original arguments intact for provider history and replay.
             arguments = deepcopy(tool_input)
@@ -202,7 +195,10 @@ class ToolRegistry:
                       if spec.pass_call_id else await spec.handler(arguments))
         except Exception as exc:
             return ToolResult.failure(f"{name} failed: {exc}")
-        if isinstance(result, (ToolResult, ExecutionResult)):
+        if isinstance(result, ExecutionResult):
+            # Recording redacts text and assigns receipt-local output references.
+            return replace(result, output_refs=result.output_refs.copy(), output_sizes=result.output_sizes.copy())
+        if isinstance(result, ToolResult):
             return result
         if isinstance(result, str):
             return ToolResult(result)
@@ -230,9 +226,9 @@ BUILTIN_TOOL_SPECS = [
         parameters={
             "type": "object",
             "properties": {
-                "ref": {"type": "string", "minLength": 1, "description": "requests、request:1、request:1:input、request:1:receipts 或 receipt:3:stdout"},
+                "ref": {"type": "string", "minLength": 1, "description": "requests、request:1、request:1:input、request:1:receipts、receipt:3（优先错误）或 receipt:3:stdout"},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200000, "default": 8000},
+                "limit": {"type": "integer", "minimum": 1, "maximum": RECALL_MAX_CHARS, "default": RECALL_PAGE_CHARS},
                 "query": {"type": "string", "minLength": 1,
                           "description": "可选字面关键词；从offset找首个匹配，返回匹配行片段"},
             },
@@ -289,14 +285,17 @@ BUILTIN_TOOL_SPECS = [
     ),
     ToolSpec(
         name="bash",
-        description="执行 shell 命令并返回 stdout/stderr/exit_code。",
+        description="执行 shell 命令并返回 stdout/stderr/exit_code。" + (
+            "当前平台使用Windows cmd.exe；用&&依次执行命令，分号不是命令分隔符。不支持Bash heredoc (<<)、tail或单引号引用。"
+            "多行Python直接调用python工具传code；已有脚本可在此运行，保留真实退出码。"
+            if os.name == "nt" else "当前执行器使用/bin/sh。"),
         kind=TOOL_KIND_EXEC,
         flow=TOOL_FLOW_BLOCKING,
         risk=TOOL_RISK_HIGH,
         parameters={
             "type": "object",
             "properties": {
-                "cmd": {"type": "string", "description": "要执行的命令"},
+                "cmd": {"type": "string", "minLength": 1, "description": "要执行的命令"},
                 "cwd": {"type": "string", "description": "可选，本次命令的工作目录。相对路径从工作区解析。"},
             },
             "required": ["cmd"],
@@ -311,7 +310,7 @@ BUILTIN_TOOL_SPECS = [
         parameters={
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "多行Python源代码；print需要反馈的结果"},
+                "code": {"type": "string", "minLength": 1, "description": "多行Python源代码；print需要反馈的结果"},
                 "cwd": {"type": "string", "description": "可选，本次执行的工作目录。相对路径从工作区解析。"},
                 "ref": {"type": "string", "description": "可选，向 stdin 提供完整用户原文 request:N 或冻结附件输入 request:N:input"},
             },
@@ -321,7 +320,7 @@ BUILTIN_TOOL_SPECS = [
     ToolSpec(
         name="write",
         write_target="path",
-        description="覆盖写入文件。输出式写文件优先用 tf-write 流式协议；此工具用于兼容传统 tool_call。",
+        description="新建或完整覆盖文件，创建空文件请用 touch。已有文件须先读取全文。content 中的标签按原文写入。",
         kind=TOOL_KIND_OUTPUT,
         flow=TOOL_FLOW_DELAYED,
         risk=TOOL_RISK_LOW,
@@ -337,7 +336,7 @@ BUILTIN_TOOL_SPECS = [
     ToolSpec(
         name="append",
         write_target="path",
-        description="追加写入文件。输出式追加优先用 tf-append 流式协议；此工具用于兼容传统 tool_call。",
+        description="向文件末尾追加原文，不自动换行。已有文件须先读取全文。",
         kind=TOOL_KIND_OUTPUT,
         flow=TOOL_FLOW_DELAYED,
         risk=TOOL_RISK_LOW,
@@ -418,29 +417,21 @@ BUILTIN_TOOL_SPECS = [
 ]
 
 
-def classify_tool_kind(name: str) -> str:
-    if name == 'update_plan':
-        return TOOL_KIND_STATE
-    if name in {"write", "append", "edit", "mkdir", "touch", "copy"}:
-        return TOOL_KIND_OUTPUT
-    if name in {"bash"} or name.startswith("custom_"):
-        return TOOL_KIND_EXEC
-    if name in {"image_generate"}:
-        return TOOL_KIND_GENERATE
-    return TOOL_KIND_INPUT
+BUILTINS_BY_NAME = {spec.name: spec for spec in BUILTIN_TOOL_SPECS}
 
 
-def classify_tool_flow(name: str) -> str:
-    if name in {"write", "append", "mkdir", "touch", "copy", "edit", "update_plan"}:
-        return TOOL_FLOW_DELAYED
-    if name in {"bash"} or name.startswith("custom_"):
-        return TOOL_FLOW_CONFIRM
-    return TOOL_FLOW_BLOCKING
+class _Labels(NamedTuple):
+    """Labels for a historical receipt when no live registration exists."""
+    kind: str = TOOL_KIND_INPUT
+    flow: str = TOOL_FLOW_BLOCKING
+    risk: str = TOOL_RISK_LOW
 
 
-def classify_tool_risk(name: str) -> str:
-    if name in {"bash"} or name.startswith("custom_"):
-        return TOOL_RISK_HIGH
-    if name in {"edit", "image_generate"}:
-        return TOOL_RISK_MEDIUM
-    return TOOL_RISK_LOW
+_DEFAULT = _Labels()
+_CUSTOM = _Labels(TOOL_KIND_EXEC, TOOL_FLOW_CONFIRM, TOOL_RISK_HIGH)
+_HISTORY = {
+    "check": _Labels(flow=TOOL_FLOW_DELAYED),
+    "update_plan": _Labels(TOOL_KIND_STATE, TOOL_FLOW_DELAYED),
+    "load_tools": _Labels(TOOL_KIND_STATE),
+    "image_generate": _Labels(TOOL_KIND_GENERATE, risk=TOOL_RISK_MEDIUM),
+}

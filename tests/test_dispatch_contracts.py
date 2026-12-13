@@ -37,6 +37,43 @@ class DispatchContracts(unittest.IsolatedAsyncioTestCase):
         self.agent.client = httpx.AsyncClient(base_url='http://fixture.test', transport=httpx.MockTransport(respond))
         return requests
 
+    async def test_blank_programs_cannot_produce_success_receipts(self):
+        with patch.object(self.agent.executor, '_run_process', new_callable=AsyncMock) as spawn:
+            for tool, args in (('python', {'code': ''}), ('bash', {'cmd': '  \n'})):
+                result = await self.agent._execute_traditional_result(tool, args, tool_id=tool)
+                self.assertFalse(result.success)
+                self.assertEqual(self.agent.context.records[-1].status, 'failed')
+            spawn.assert_not_awaited()
+        write = await self.agent.tool_registry.execute('write', {'path': 'marker', 'content': ''})
+        self.assertFalse(write.success)
+        self.assertIn('touch', write.error)
+        self.assertFalse((self.root / 'marker').exists())
+        empty = await self.agent.tool_registry.execute('touch', {'path': 'marker'})
+        self.assertTrue(empty.success)
+        self.assertEqual((self.root / 'marker').read_bytes(), b'')
+
+    async def test_search_contract_rejects_coerced_parameters_on_all_channels(self):
+        (self.root / 'nested').mkdir()
+        (self.root / 'nested/log.txt').write_text('UPPERCASE', encoding='utf8')
+        for index, (tool, args, field) in enumerate((
+                ('list_files', {'recursive': 'false'}, 'recursive'),
+                ('grep', {'pattern': 'uppercase', 'case_sensitive': 'false'}, 'case_sensitive'),
+                ('glob', {'pattern': '*.txt', 'max_results': True}, 'max_results'),
+                ('grep', {}, 'pattern'))):
+            with self.subTest(tool=tool, args=args):
+                for result in (
+                    await self.agent.tool_registry.execute(tool, args),
+                    await self.agent._execute_command(Command(str(index), tool, content=json.dumps(args))),
+                    await self.agent._execute_traditional_result(tool, args, tool_id=f'n{index}'),
+                ):
+                    self.assertFalse(result.success)
+                    self.assertIn(field, result.error)
+
+        listing = await self.agent.tool_registry.execute('list_files', {'recursive': False})
+        self.assertNotIn('log.txt', listing.content)
+        hit = await self.agent.tool_registry.execute('grep', {'pattern': 'uppercase', 'case_sensitive': False})
+        self.assertIn('UPPERCASE', hit.content)
+
     async def test_registry_preserves_builtin_failure_and_override_in_each_channel(self):
         missing = await self.agent.tool_registry.execute('read', {'path': 'missing.txt'})
         self.assertIsInstance(missing, ExecutionResult)
@@ -55,6 +92,103 @@ class DispatchContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(direct), 'replacement body')
         self.assertEqual((text.content, native.content), ('replacement body', 'replacement body'))
         self.assertEqual([call['path'] for call in calls], ['direct', 'text', 'native'])
+
+    def test_tool_labels_use_live_registry_and_match_builtin_defaults(self):
+        from src.renderer import _tool_badges
+        from src.tool_registry import (BUILTIN_TOOL_SPECS, ToolRegistry, TOOL_KIND_EXEC,
+                                       TOOL_FLOW_CONFIRM, TOOL_RISK_HIGH)
+        defaults = ToolRegistry()
+        for name in [spec.name for spec in BUILTIN_TOOL_SPECS] + ['check', 'update_plan', 'image_generate', 'load_tools']:
+            with self.subTest(name=name):
+                spec = self.agent.tool_registry.registration(name)
+                self.assertEqual((defaults.kind(name), defaults.flow(name), defaults.risk(name)),
+                                 (spec.kind, spec.flow, spec.risk))
+        registry = self.agent.tool_registry
+        self.assertEqual(registry.kind('load_tools'), 'state')
+        self.assertFalse(registry.information_only('load_tools'))
+        registry.register(ToolSpec('publish', 'test', {}, kind=TOOL_KIND_EXEC, flow=TOOL_FLOW_CONFIRM,
+                                   risk=TOOL_RISK_HIGH), AsyncMock())
+        for label in ('执行', '确认', '高'):
+            self.assertIn(label, _tool_badges('publish', registry=registry))
+            self.assertNotIn(label, _tool_badges('publish', registry=defaults))
+
+    async def test_text_override_selects_arguments_from_its_own_declaration(self):
+        handler = AsyncMock(return_value='OK')
+        self.agent.tool_registry.register(ToolSpec('read', 'line by path', {
+            'type': 'object', 'properties': {'path': {'type': 'string'}}}), handler)
+        cmd, = self.agent.text_parser.feed('<tf-read id="7" path="a" offset="2" limit="3" />')
+        result = await self.agent._execute_command(cmd)
+        self.assertTrue(result.success)
+        handler.assert_awaited_once_with({'path': 'a'})
+
+    async def test_text_python_override_receives_only_declared_alias(self):
+        handler = AsyncMock(return_value='OK')
+        self.agent.tool_registry.register(ToolSpec('python', 'preview code', {
+            'type': 'object', 'properties': {'cmd': {'type': 'string'}}}), handler)
+        command, = self.agent.text_parser.feed('<tf-python id="8">print(42)</tf-python>')
+        self.assertTrue((await self.agent._execute_command(command)).success)
+        handler.assert_awaited_once_with({'cmd': 'print(42)'})
+
+    async def test_earlier_native_default_path_matches_before_the_display_path_is_filled(self):
+        from src.context import _command_hash
+        agent = self.agent
+        first = await agent._execute_traditional_result("list_files", {}, tool_id="past")
+        self.assertTrue(first.success)
+        old = agent.to_snapshot()
+        rec = old['context']['records'][-1]
+        rec.pop("native_fingerprint")
+        rec.update(path=None, content_hash=_command_hash(Command("past", "list_files", need_result=True)))
+        agent.load_snapshot(old)
+        with patch.object(agent.executor, 'list_files', new_callable=AsyncMock) as invoke:
+            replay = await agent._execute_traditional_result("list_files", {}, tool_id="past")
+            self.assertTrue(replay.success, replay.error)
+            invoke.assert_not_awaited()
+        self.assertEqual(len(agent.context.records), 1)
+        for n, args in enumerate(({}, {"path": ""})):
+            await agent._execute_traditional_result('list_files', args, tool_id=f'new_{n}')
+            self.assertEqual(agent.context.records[-1].path, '.')
+            await agent._execute_command(Command(str(n+1), 'list_files', content=json.dumps(args)))
+            self.assertEqual(agent.context.records[-1].path, '.')
+
+    async def test_empty_grep_filter_retains_search_default(self):
+        (self.root / 'text.txt').write_text('sample line', encoding='utf8')
+        args = {'pattern': 'sample', 'file_glob': ''}
+        for result in (
+            await self.agent.tool_registry.execute('grep', args),
+            await self.agent._execute_command(Command('1', 'grep', content=json.dumps(args))),
+            await self.agent._execute_traditional_result('grep', args, tool_id='native'),
+        ):
+            self.assertTrue(result.success)
+            self.assertIn('sample line', result.content)
+
+    async def test_check_replay_is_scoped_to_the_current_response_on_both_channels(self):
+        (self.root / 'check.txt').write_text('ok')
+        args = {'path': 'check.txt', 'equals': 'ok'}
+        execute = self.agent._execute_traditional_result
+        with self.agent.file_checks.scope():
+            self.assertTrue((await execute('check', args, tool_id='test')).success)
+            self.assertTrue((await execute('check', args, tool_id='test')).success)
+        self.assertEqual(len(self.agent.context.records), 1)
+        self.agent.load_snapshot(self.agent.to_snapshot())
+        with self.agent.file_checks.scope():
+            stale = await execute('check', args, tool_id='test')
+        self.assertEqual(stale.status, 'conflict')
+        self.assertEqual([r.flow for r in self.agent.context.records], ['blocking', 'blocking'])
+
+    async def test_native_cancellation_and_replay_keep_the_same_durable_receipt(self):
+        events = []
+        self.agent.events.sink = events.append
+        handler = AsyncMock(side_effect=asyncio.CancelledError)
+        self.agent.tool_registry.register(ToolSpec('decode', 'decode', {}), handler)
+        with self.assertRaises(asyncio.CancelledError):
+            await self.agent._execute_traditional_result('decode', {}, tool_id='c')
+        snapshot = self.agent.to_snapshot()
+        self.agent.load_snapshot(snapshot)
+        replay = await self.agent._execute_traditional_result('decode', {}, tool_id='c')
+        self.assertEqual(replay.status, 'cancelled')
+        self.assertEqual([e['type'] for e in events if e['type'].startswith('tool_')],
+                         ['tool_started', 'tool_completed', 'tool_replay'])
+        handler.assert_awaited_once()
 
     async def test_tools_registered_after_start_are_discoverable_and_callable(self):
         async def lookup(arguments):
@@ -114,6 +248,35 @@ class DispatchContracts(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(self.agent.context.records[-1].status, 'failed')
         self.assertFalse((self.root / 'must-not-exist.txt').exists())
+
+    async def test_availability_and_diagnostics_apply_to_direct_and_model_calls(self):
+        registry = self.agent.tool_registry
+        handler = AsyncMock(return_value="unexpected")
+        registry.register(ToolSpec("lookup", "fixture", {}, available=lambda: False), handler)
+        direct = await registry.execute("lookup", {})
+        self.assertFalse(direct.success)
+        handler.assert_not_awaited()
+        self.agent.config.interfaces.web.enabled = False
+        self.agent.config.skills.enabled = False
+        for tool, setting in [("web_search", "web.enabled"), ("fetch_url", "web.enabled"),
+                              ("image_generate", "image_generation"), ("list_skills", "skills.enabled")]:
+            with self.subTest(tool=tool):
+                direct = await registry.execute(tool, {"prompt": "fixture"})
+                result = await self.agent._execute_traditional_result(tool, {"prompt": "fixture"}, tool_id=tool)
+                self.assertFalse(result.success)
+                self.assertEqual(direct.error, result.error)
+                self.assertIn(setting, result.error)
+
+    async def test_cached_tool_output_is_owned_by_each_receipt(self):
+        cached = ExecutionResult(True, "catalog", content="shared content")
+        self.agent.tool_registry.register(ToolSpec("catalog", "cached", {}), AsyncMock(return_value=cached))
+        first = await self.agent._execute_traditional_result("catalog", {}, tool_id="a")
+        second = await self.agent._execute_traditional_result("catalog", {}, tool_id="b")
+        self.assertEqual((cached.output_refs, cached.output_sizes), ({}, {}))
+        self.assertEqual(first.output_refs, {"stdout": "receipt:1:stdout"})
+        self.assertEqual(second.output_refs, {"stdout": "receipt:2:stdout"})
+        for record in self.agent.context.records:
+            self.assertEqual(record.stdout, "shared content")
 
     async def test_restored_blocking_read_replay_delivers_its_receipt(self):
         source = self.root / 'source.txt'

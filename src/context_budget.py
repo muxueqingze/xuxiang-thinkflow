@@ -6,6 +6,19 @@ import json
 from typing import Any
 
 
+def clip_excerpt(text: str, max_chars: int, *, label: str = "THINKFLOW") -> str:
+    """Keep both ends within the cap, counting the separator. Zero is unlimited."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    marker = f"\n...[{label} CLIPPED {{}} CHARS]...\n" if label else " ...[clipped]... "
+    # Reserve enough digits for the original length. Never slice with -0.
+    room = max_chars - len(marker.format(len(text)))
+    if room < 2:
+        return text[:max_chars]
+    head = min(max_chars // 2, room - 1)
+    return text[:head] + marker.format(len(text) - room) + text[-(room - head):]
+
+
 def estimate_request_tokens(body: dict[str, Any]) -> int:
     """Estimate tokens for the input fields in a request, excluding generation options."""
     inputs = {key: body[key] for key in ("messages", "system", "tools") if key in body}

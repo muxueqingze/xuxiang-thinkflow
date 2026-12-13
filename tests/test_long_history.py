@@ -84,6 +84,45 @@ class LongHistoryTests(unittest.TestCase):
             collected.append(part)
         self.assertEqual(''.join(collected), reference)
 
+    def test_short_followup_keeps_the_previous_checklist_and_omits_attachments(self):
+        original = "Check the release."
+        correction = "Repair only these entries.\n" + " ".join(f"item-{n:04}" for n in range(250))
+        frozen = correction + "\n" + "PRIVATE_ATTACHMENT" * 1000
+        current = "Continue the repairs."
+        history = ConversationContext()
+        messages = []
+        for text, body in ((original, original), (correction, frozen), (current, current)):
+            history.record_request(len(messages), text, body)
+            messages.extend([{"role": "user", "content": body}, {"role": "assistant", "content": "OK"}])
+        config = CompactionConfig(keep_recent_messages=1)
+        for _ in range(2):
+            messages.extend([{"role": "user", "content": "recent tool output"} for i in range(4)])
+            messages, stats = compact_messages(messages, config, history=history, force=True)
+            self.assertTrue(stats.changed)
+            self.assertIn(original, history.summary)
+            self.assertIn("request:2:input", history.summary)
+            self.assertIn(correction, history.summary)
+            self.assertNotIn("PRIVATE_ATTACHMENT", history.summary)
+            self.assertNotIn(current, history.summary)
+            self.assertIn("recent tool output", history.summary)
+            self.assertLessEqual(len(history.summary), config.max_summary_chars)
+            history = ConversationContext.from_dict(json.loads(json.dumps(history.to_dict())))
+
+    def test_expanding_a_previous_request_cannot_evict_older_corrections(self):
+        history = ConversationContext()
+        messages = []
+        for n in range(8):
+            request = f"Keep rule {n}." if n != 6 else "A" * 1100
+            history.record_request(len(messages), request, request)
+            messages.extend([{"role": "user", "content": request}, {"role": "assistant", "content": "Done."}])
+        config = CompactionConfig(keep_recent_messages=1, max_summary_chars=1200, max_item_chars=100)
+        compact_messages(messages, config, history=history, force=True)
+        for n in range(6):
+            self.assertIn(f"Keep rule {n}.", history.summary)
+        self.assertIn("[clipped]", history.summary)
+        self.assertIn("A" * 1100, history.recall("request:7"))
+        self.assertLessEqual(len(history.summary), 1200)
+
     def test_many_compactions_keep_opening_revision_and_no_past_attachment(self):
         history = ConversationContext()
         messages = []

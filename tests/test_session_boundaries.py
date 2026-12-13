@@ -11,6 +11,30 @@ from test_stream_state import plan, tag
 
 
 class SessionBoundaryTests(DecisionFixture):
+    async def test_resumed_failed_receipt_cannot_replace_a_new_parser_error(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                snapshots = []
+
+                def checkpoint(event):
+                    if event["type"] == "tool_completed":
+                        snapshots.append(a.to_snapshot())
+
+                a = await self.setup_agent(['<tf-write id="1" path="out">first</tf-write>'],
+                                           ['<tf-read id="2" />'], ["Corrected."], on_event=checkpoint)
+                failure = ExecutionResult(False, tool="write", status="unknown", error="commit not confirmed")
+                with patch.object(a.executor, "execute", return_value=failure):
+                    await a.run("Write once.")
+                self.assertEqual(a.stopped_reason, "unconfirmed_side_effect")
+                if restart:
+                    a.load_snapshot(snapshots[0])
+                await a.run("Check the file.")
+                wire = json.dumps(self.bodies[2]["messages"], ensure_ascii=False)
+                self.assertIn("THINKFLOW PARSER ERROR", wire)
+                self.assertEqual(wire.count("commit not confirmed"), 1)
+                self.assertEqual(a.last_answer, "Corrected.")
+                self.assertEqual([r.status for r in a.context.records], ["unknown"])
+
     async def test_unsent_continuation_cannot_follow_new_steering(self):
         for first in ([tag("1", "update_plan", plan()) + "Starting."],
                       Stream(choice({"content": "Partial"}, "length"), "[DONE]")):
@@ -25,6 +49,29 @@ class SessionBoundaryTests(DecisionFixture):
             self.assertEqual(a.last_answer, "Cancelled.")
             self.assertNotIn("THINKFLOW CONTINUE", json.dumps(self.bodies[1]))
             self.assertNotIn("THINKFLOW CONTINUE", json.dumps(a.to_snapshot()["messages"]))
+
+    async def test_steering_and_compaction_preserve_unsent_parser_feedback(self):
+        from src.compaction import CompactionConfig
+
+        for protocol in ("openai", "anthropic"):
+            with self.subTest(protocol=protocol):
+                a = await self.setup_agent(['<tf-read id="7" />'], ["Updated."], protocol=protocol)
+                a.messages.extend([{"role": "user", "content": "Old task."},
+                                   {"role": "assistant", "content": "Done."}])
+                a.config.compaction = CompactionConfig(max_messages=4, keep_recent_messages=1, max_item_chars=32)
+                pending = iter([[{"prompt": "Keep the output."}, {"prompt": "Also check the log."}]])
+
+                async def steer():
+                    return next(pending, [])
+
+                a.steering_source = steer
+                await a.run("Original request.")
+                request = json.dumps(self.bodies[1]["messages"], ensure_ascii=False)
+                self.assertIn("THINKFLOW COMPACTED CONTEXT", request)
+                self.assertIn("Keep the output.", request)
+                self.assertIn("THINKFLOW PARSER ERROR", request)
+                self.assertIn("请使用完整 tf-* 标签", request)
+                self.assertIsNone(a.conversation.pending_feedback_from)
 
     async def test_loading_a_different_task_during_a_run_is_rejected(self):
         a = await self.setup_agent(["Done."])

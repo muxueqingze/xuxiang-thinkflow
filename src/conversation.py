@@ -5,13 +5,13 @@ be tool results or harness observations and are not a source of user intent.
 """
 from __future__ import annotations
 
-import copy
 import io
 import json
 import re
 from dataclasses import dataclass, field
 
-from .recall import recall_index, recall_text
+from .recall import RECALL_PAGE_CHARS, recall_index, recall_text
+from .session_delta import snapshot_tree
 
 
 @dataclass
@@ -70,7 +70,7 @@ class ConversationContext:
                     or not message['content'].startswith(execution)):
                 continue
             paths = ', '.join(entry['attachment_paths'])
-            view = f"{original}\n[Frozen files: {paths}. Full input: {ref}:input (recall or tf-python ref).]"
+            view = f"{original}\n[Frozen files: {paths}. Full input: {ref}:input.]"
             updated = {**message, 'content': view + message['content'][len(execution):]}
             shift = len(view) - len(execution)
             for key in ('_thinkflow_reads', '_thinkflow_writes'):
@@ -128,7 +128,7 @@ class ConversationContext:
             attachment = f' input={hit["ref"]}:input' if hit["expanded"] else ""
             yield f'{hit["ref"]} offset={hit["offset"]}{attachment} {json.dumps(hit["excerpt"], ensure_ascii=False)}'
 
-    def recall(self, ref: str, offset: int = 0, limit: int = 8000, query=None) -> str:
+    def recall(self, ref: str, offset: int = 0, limit: int = RECALL_PAGE_CHARS, query=None) -> str:
         if ref == "requests":
             return recall_index(ref, self.request_index(query), offset, limit, query)
         text = self.original_text(ref)
@@ -138,7 +138,7 @@ class ConversationContext:
 
     def to_dict(self) -> dict:
         return {
-            "requests": copy.deepcopy(self.requests),
+            "requests": snapshot_tree(self.requests),
             "request_positions": {str(key): value for key, value in self.request_positions.items()},
             "summary_entries": list(self.summary_entries),
             **({"summary_owner": self.summary_owner} if self.summary_owner else {}),
@@ -152,7 +152,7 @@ class ConversationContext:
     @classmethod
     def from_dict(cls, data: dict) -> "ConversationContext":
         return cls(
-            requests=copy.deepcopy(data.get("requests", [])),
+            requests=snapshot_tree(data.get("requests", [])),
             request_positions={int(key): value for key, value in data.get("request_positions", {}).items()},
             summary_entries=list(data.get("summary_entries", [])),
             summary_owner=data.get("summary_owner", ""),

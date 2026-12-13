@@ -12,7 +12,8 @@ import re
 import time
 from typing import Optional
 
-from .recall import recall_index
+from .feedback import receipt_header
+from .recall import RECALL_PAGE_CHARS, recall_index
 
 from rich.console import Console
 from rich.text import Text
@@ -24,16 +25,8 @@ from rich.theme import Theme
 from rich.cells import cell_len, set_cell_size
 from rich.status import Status
 
-from .text_filter import strip_command_blocks as filter_command_blocks
-from .tool_registry import (
-    TOOL_FLOW_LABELS,
-    TOOL_KIND_LABELS,
-    TOOL_RISK_HIGH,
-    TOOL_RISK_LABELS,
-    classify_tool_flow,
-    classify_tool_kind,
-    classify_tool_risk,
-)
+from .text_filter import strip_command_blocks as strip_command_blocks
+from .tool_registry import TOOL_RISK_HIGH, ToolRegistry
 
 # ===== VS Code Dark + pi inspired palette =====
 PI_COLORS = {
@@ -89,16 +82,15 @@ THEME = Theme({
 
 console = Console(theme=THEME)
 
-TOOL_LABELS = {
-    "write": ("tool.write", "WRITE"),
-    "append": ("tool.append", "APPEND"),
-    "mkdir": ("tool.mkdir", "MKDIR"),
-    "touch": ("tool.touch", "TOUCH"),
-    "copy": ("tool.copy", "COPY"),
-    "bash": ("tool.bash", "$"),
-    "edit": ("tool.edit", "EDIT"),
-    "read": ("tool.read", "READ"),
+_TOOL_COLORS = {
+    "write": "tool.write", "append": "tool.append", "mkdir": "tool.mkdir",
+    "touch": "tool.touch", "copy": "tool.copy", "bash": "tool.bash",
+    "edit": "tool.edit", "read": "tool.read",
 }
+_TOOL_KINDS = {"input": "输入", "output": "输出", "exec": "执行", "generate": "生成", "state": "状态"}
+_TOOL_FLOWS = {"delayed": "流式", "blocking": "等待", "confirm": "确认"}
+_TOOL_RISKS = {"low": "低", "medium": "中", "high": "高"}
+_DEFAULT_TOOLS = ToolRegistry()
 
 _in_thinking = False
 _text_buffer = ""
@@ -108,65 +100,14 @@ _preview_drawn = False
 _last_preview_update = 0.0
 _new_stream_line = False
 _LIVE_INTERVAL = 0.08
-_strip_legacy_tool_tags = False
-_tool_kind_overrides: dict[str, str] = {}
-_tool_flow_overrides: dict[str, str] = {}
-_tool_risk_overrides: dict[str, str] = {}
 
 
-def set_allow_legacy_tool_tags(allow: bool):
-    global _strip_legacy_tool_tags
-    _strip_legacy_tool_tags = bool(allow)
-
-
-def set_tool_kind_map(kinds: dict[str, str]):
-    global _tool_kind_overrides
-    _tool_kind_overrides = dict(kinds)
-
-
-def set_tool_flow_map(flows: dict[str, str]):
-    global _tool_flow_overrides
-    _tool_flow_overrides = dict(flows)
-
-
-def set_tool_risk_map(risks: dict[str, str]):
-    global _tool_risk_overrides
-    _tool_risk_overrides = dict(risks)
-
-
-def _tool_kind(name: str) -> str:
-    return _tool_kind_overrides.get(name) or classify_tool_kind(name)
-
-
-def _tool_flow(name: str) -> str:
-    return _tool_flow_overrides.get(name) or classify_tool_flow(name)
-
-
-def _tool_risk(name: str) -> str:
-    return _tool_risk_overrides.get(name) or classify_tool_risk(name)
-
-
-def _tool_badges(name: str, need_result: bool = False) -> str:
-    kind_labels = {
-        "input": "输入",
-        "output": "输出",
-        "exec": "执行",
-        "generate": "生成",
-    }
-    flow_labels = {
-        "delayed": "流式",
-        "blocking": "等待",
-        "confirm": "确认",
-    }
-    risk_labels = {
-        "low": "低",
-        "medium": "中",
-        "high": "高",
-    }
-    kind = kind_labels.get(_tool_kind(name), TOOL_KIND_LABELS.get(_tool_kind(name), "工具"))
-    flow = "等待结果" if need_result else flow_labels.get(_tool_flow(name), TOOL_FLOW_LABELS.get(_tool_flow(name), "工具"))
-    risk = _tool_risk(name)
-    risk_label = risk_labels.get(risk, TOOL_RISK_LABELS.get(risk, risk.upper()))
+def _tool_badges(name: str, need_result: bool = False, *, registry=None) -> str:
+    tools = registry or _DEFAULT_TOOLS
+    kind = _TOOL_KINDS.get(tools.kind(name), "工具")
+    flow = "等待结果" if need_result else _TOOL_FLOWS.get(tools.flow(name), "工具")
+    risk = tools.risk(name)
+    risk_label = _TOOL_RISKS.get(risk, risk.upper())
     risk_style = "warn" if risk == TOOL_RISK_HIGH else "tag"
     return f"[tag]{escape(kind)}[/tag] [tag]{escape(flow)}[/tag] [{risk_style}]{escape(risk_label)}[/{risk_style}]"
 
@@ -217,6 +158,7 @@ def render_command_start(
     id: str,
     detail: str,
     need_result: bool = False,
+    *, registry=None,
 ):
     """Show an immediate activity hint when a deterministic tool starts."""
     global _in_thinking, _activity_status
@@ -227,8 +169,7 @@ def render_command_start(
         return
     _prepare_tool_notice()
 
-    color, label = TOOL_LABELS.get(tool, ("white", tool.upper()))
-    badges = _tool_badges(tool, need_result)
+    badges = _tool_badges(tool, need_result, registry=registry)
     line = f"  [tool.running]流式工具调用：{escape(tool)}[/tool.running] {badges} [tag]#{escape(id)}[/tag] [path]{escape(detail)}[/path]"
 
     if console.is_terminal:
@@ -245,6 +186,7 @@ def render_command_exec(
     success: bool,
     extra: str = "",
     need_result: bool = False,
+    *, registry=None,
 ):
     """渲染 ThinkFlow thinking/text 流式工具。"""
     global _in_thinking
@@ -262,7 +204,7 @@ def render_command_exec(
         return
     _prepare_tool_notice()
 
-    color, label = TOOL_LABELS.get(tool, ("white", tool.upper()))
+    color = _TOOL_COLORS.get(tool, "white")
 
     if success:
         status = "[ok]OK[/ok]"
@@ -270,7 +212,7 @@ def render_command_exec(
     else:
         status = "[fail]FAIL[/fail]"
         extra_str = f" [fail]{escape(extra)}[/fail]"
-    badges = _tool_badges(tool, need_result)
+    badges = _tool_badges(tool, need_result, registry=registry)
 
     action = "流式工具完成" if success else "流式工具失败"
     console.print(
@@ -280,7 +222,7 @@ def render_command_exec(
     )
 
 
-def render_tool_summary(records: list):
+def render_tool_summary(records: list, *, registry=None):
     """Render a deterministic end-of-turn command summary."""
     if not records:
         return
@@ -300,8 +242,8 @@ def render_tool_summary(records: list):
 
     shown = records[-8:]
     for rec in shown:
-        color, label = TOOL_LABELS.get(getattr(rec, "tool", ""), ("white", str(getattr(rec, "tool", "")).upper()))
-        kind = _tool_badges(getattr(rec, "tool", ""))
+        color = _TOOL_COLORS.get(getattr(rec, "tool", ""), "white")
+        kind = _tool_badges(getattr(rec, "tool", ""), registry=registry)
         mark = "[ok]✓[/ok]" if getattr(rec, "status", "") == "success" else "[fail]✗[/fail]"
         detail = _record_detail(rec)
         extra = ""
@@ -342,15 +284,20 @@ def _render_receipt(record):
         console.print(Text(f"  {name} · {record.output_sizes[name]} 字符 · /cmds {ref}", style="tag"))
 
 
-def render_request_index(conversation, argument: str):
+def _split_find(argument: str):
+    """Keep internal whitespace and quotes in literal search strings."""
     parts = re.split(r"\s+--find(?:\s+|$)", argument, maxsplit=1)
-    query = parts[1] if len(parts) == 2 else None
-    args = parts[0].split()[1:]
+    return parts[0].split(), parts[1] if len(parts) == 2 else None
+
+
+def render_request_index(conversation, argument: str):
+    args, query = _split_find(argument)
+    args = args[1:]
     try:
         if len(args) > 1 or (args and not args[0].isdecimal()) or query == "":
             raise ValueError("用法 /cmds requests [偏移] [--find 关键词]")
         rows = conversation.request_index(query, include_current=True)
-        console.print(Text(recall_index('requests', rows, int(args[0]) if args else 0, 8000, query)))
+        console.print(Text(recall_index('requests', rows, int(args[0]) if args else 0, RECALL_PAGE_CHARS, query)))
     except ValueError as error:
         render_error(str(error))
 
@@ -374,10 +321,7 @@ def render_tool_details(context, argument: str):
         render_info("/cmds requests --find 关键词 搜交办，/cmds request:N 查操作，/cmds receipt:N 查详情。可用 /cmds receipt:N:stderr --find 错误信息")
         return
 
-    # Preserve internal whitespace and quotes in the literal search string.
-    parts = re.split(r"\s+--find(?:\s+|$)", argument, maxsplit=1)
-    query = parts[1] if len(parts) == 2 else None
-    args = parts[0].split()
+    args, query = _split_find(argument)
     usage = "用法：/cmds 编号 [输出名 [偏移]] 或 /cmds receipt:N:输出名 [偏移] [--find 字面文本]"
     try:
         if not args or args[0] == "--find" or query == "":
@@ -453,11 +397,6 @@ def end_thinking():
     if _in_thinking:
         _in_thinking = False
         console.print()
-
-
-def strip_command_blocks(text: str) -> str:
-    """Project raw assistant text into visible Markdown."""
-    return filter_command_blocks(text, allow_legacy_tags=_strip_legacy_tool_tags)
 
 
 @contextmanager
@@ -559,14 +498,6 @@ def render_text_chunk(text: str):
         _preview_drawn = True
 
 
-def accumulate_text(text: str):
-    """累积正文到 buffer，不输出。"""
-    global _text_buffer
-    if _in_thinking:
-        end_thinking()
-    _text_buffer += text
-
-
 def flush_text():
     """Print the remaining block once at a stream boundary."""
     global _text_buffer, _last_preview_update, _new_stream_line
@@ -580,7 +511,7 @@ def flush_text():
         console.print()
 
 
-def render_tool_call(name: str, args: dict):
+def render_tool_call(name: str, args: dict, *, registry=None):
     """渲染传统 provider tool_call。"""
     global _in_thinking, _activity_status
     _stop_activity()
@@ -590,7 +521,7 @@ def render_tool_call(name: str, args: dict):
     if _compact_tools.get() is not None:
         return
 
-    badges = _tool_badges(name)
+    badges = _tool_badges(name, registry=registry)
     line = Text.from_markup(f"  [tool.running]tool_call：{escape(name)}[/tool.running] {badges} ", emoji=False)
     line.append(_format_args(args))
     if console.is_terminal:
@@ -600,14 +531,15 @@ def render_tool_call(name: str, args: dict):
         console.print(line, highlight=False)
 
 
-def render_tool_result(name: str, result: str, max_lines: int = 8):
+def render_tool_result(name: str, result: str, max_lines: int = 8, *, registry=None):
     """渲染 tool_result。"""
     _stop_activity()
-    badges = _tool_badges(name)
+    badges = _tool_badges(name, registry=registry)
     lines = result.strip().split("\n")
     tools = _compact_tools.get()
+    status = receipt_header(lines[0]).get("status")
     if tools is not None:
-        if lines[0].startswith("[THINKFLOW RECEIPT ") and ' status="success"]' in lines[0]:
+        if status == "success":
             tools[name] += 1
         else:
             _flush_compact_tools()
@@ -619,8 +551,9 @@ def render_tool_result(name: str, result: str, max_lines: int = 8):
     else:
         shown = lines
 
+    label = "[fail]失败[/fail]" if status and status != "success" else "[ok]OK[/ok]"
     console.print(
-        f"  [ok]OK[/ok] [tool.native]tool_result：{escape(name)}[/tool.native] {badges}",
+        f"  {label} [tool.native]tool_result：{escape(name)}[/tool.native] {badges}",
         highlight=False,
     )
     for line in shown:
@@ -641,22 +574,6 @@ def _format_args(args: dict, max_len: int = 140) -> Text:
         rendered = rendered[:max_len - 3]
         rendered.append("...")
     return rendered
-
-
-def render_usage_compact(turns: int, prompt: int, completion: int, cmds: int, cache: int = 0):
-    """底部 usage —— 极简暗色。"""
-    parts = [
-        f"[tag]turns[/tag] [bytes]{turns}[/bytes]",
-        f"[tag]in[/tag] [bytes]{prompt:,}[/bytes]",
-        f"[tag]out[/tag] [bytes]{completion:,}[/bytes]",
-    ]
-    if cmds:
-        parts.append(f"[tag]cmds[/tag] [bytes]{cmds}[/bytes]")
-    if cache:
-        parts.append(f"[tag]cache[/tag] [bytes]{cache:,}[/bytes]")
-
-    console.print(f"\n[tag] · [/tag]".join(parts), highlight=False)
-    console.print()
 
 
 def render_context_compact(agent):
@@ -718,12 +635,6 @@ def render_banner(model: str = "", *, legacy: bool = False):
     console.print()
     console.print(_banner_panel())
     console.print()
-
-
-def render_prompt():
-    """渲染输入提示符。"""
-    console.print()
-    console.print("[prompt]❯[/prompt] ", end="", highlight=False)
 
 
 def render_user_message(text: str):

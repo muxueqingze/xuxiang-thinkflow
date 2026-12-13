@@ -13,6 +13,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.agent_loop import AgentConfig, AgentLoop
+from src.runtime import build_agent_config
 from src.cli import apply_provider_profile, build_provider_profiles, create_agent, write_config_template
 from src.provider import AnthropicProvider, OpenAIProvider, ProviderConfig, ProviderProfileConfig
 from src.model_registry import merge_active_provider
@@ -249,6 +250,16 @@ class OptionalOutputBudgetTests(unittest.IsolatedAsyncioTestCase):
             owner._run_one_turn = AsyncMock(side_effect=turn)
             await owner.run("test")
             self.assertEqual(owner.stopped_reason, reason)
+
+    def test_sdk_preserves_limits_without_lossy_conversion(self):
+        limits = dict(max_run_turns=350, max_auto_continues=None, max_run_seconds=0.75, max_consecutive_failures=5)
+        cfg = build_agent_config(limits, "", self.temp.name)
+        self.assertEqual({name: getattr(cfg, name) for name in limits}, limits)
+        for name in limits:
+            invalid = [True, False] if name == 'max_run_seconds' else [True, 0.25]
+            for value in invalid:
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    build_agent_config({name: value}, "", self.temp.name)
 
     def test_run_budget_validation_rejects_negative_and_nonfinite_values(self):
         for name in ("max_run_turns", "max_auto_continues", "max_run_seconds"):

@@ -21,7 +21,7 @@ from src.interactive_controller import InteractiveController
 from src.parser import Command
 from src.provider import ProviderConfig, ProviderProfileConfig
 from src.session import SessionStore
-from src.tui import run_tui
+from src.tui import MAX_OUTPUT_CHARS, TuiState, run_tui
 
 
 async def wait_for(predicate):
@@ -48,6 +48,36 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.addAsyncCleanup(agent.close)
         return agent
+
+    async def test_model_menu_stays_inside_terminal_cells_for_long_names(self):
+        from prompt_toolkit.formatted_text import to_formatted_text
+        from prompt_toolkit.formatted_text.utils import fragment_list_to_text
+        from prompt_toolkit.utils import get_cwidth
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root:
+            model = "中文模型" * 23 + "e\u0301"
+            provider = ProviderConfig(model=model, profile_name="较长的渠道名称" * 9)
+            agent = self.make_agent(root, provider)
+            for width in (24, 41, 80):
+                with self.subTest(width=width):
+                    size = SimpleNamespace(columns=width, rows=18)
+                    rows = []
+                    async def enter(message, **kwargs):
+                        if not rows and not kwargs:
+                            return '/model'
+                        if not rows:
+                            rows.extend(fragment_list_to_text(to_formatted_text(message())).splitlines())
+                            return None
+                        raise EOFError
+                    output = SimpleNamespace(get_size=lambda: size)
+                    session = SimpleNamespace(prompt_async=enter, app=SimpleNamespace(output=output))
+                    with (create_app_session(output=DummyOutput()),
+                          patch("src.cli._prompt_session", return_value=session),
+                          patch.object(renderer, "render_banner")):
+                        await interactive_loop_v2(agent, autosave=False)
+                    self.assertTrue(any("中文模型" in row for row in rows))
+                    self.assertTrue(all(get_cwidth(row) <= width for row in rows), rows)
+                    self.assertEqual(provider.model, model)
 
     async def test_real_composers_preserve_multiline_key_input_and_paste(self):
         for full_screen in (False, True):
@@ -93,6 +123,43 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(calls, ["  one\ntwo\nthree  ", "first\n  second\n", "active", "keep draft"])
                 requests = agent.conversation.to_dict()["requests"]
                 self.assertEqual([request["text"] for request in requests], calls)
+
+    async def test_exit_fullscreen_reports_late_save_errors_to_the_terminal(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as root, create_pipe_input() as terminal, \
+                create_app_session(input=terminal, output=DummyOutput()), \
+                patch.object(renderer, "console", Console(file=output, theme=renderer.THEME)):
+            agent = self.make_agent(Path(root))
+            store = SessionStore(str(Path(root) / "session.json"), cwd=root)
+            started = asyncio.Event()
+
+            async def running():
+                started.set()
+                await asyncio.Future()
+
+            agent._run_one_turn = running
+            with patch.object(store, "save", side_effect=OSError("late save failure")):
+                app = asyncio.create_task(run_tui(agent, store=store, autosave=True,
+                    handle_slash=handle_slash_command, current_permission_mode=current_permission_mode))
+                try:
+                    terminal.send_text("active\r")
+                    await asyncio.wait_for(started.wait(), 3)
+                    terminal.send_text("/exit\r")
+                    await asyncio.wait_for(app, 3)
+                finally:
+                    if not app.done():
+                        app.cancel()
+                        await asyncio.gather(app, return_exceptions=True)
+            self.assertIn("已停止当前任务", output.getvalue())
+            self.assertIn("late save failure", output.getvalue())
+
+    def test_long_single_line_does_not_erase_all_terminal_output(self):
+        from prompt_toolkit.widgets import TextArea
+        screen = TuiState(output=TextArea(read_only=True))
+        screen.output_chunks.append("a" * MAX_OUTPUT_CHARS + "LAST\n")
+        screen.flush_output()
+        self.assertTrue(screen.output_text.endswith("LAST\n"))
+        self.assertLessEqual(len(screen.output_text), MAX_OUTPUT_CHARS)
 
     async def test_cancel_pauses_fifo_and_close_awaits_save(self):
         output = io.StringIO()

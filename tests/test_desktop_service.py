@@ -171,6 +171,21 @@ class DesktopServiceTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.service.task, timeout=5)
         return await self.service.dispatch("get_state")
 
+    async def test_desktop_and_cli_show_same_available_thinking_choices(self):
+        from src.cli import build_thinking_selection_items
+        await self.initialize()
+        for patch in (
+            {"model": "vendor/DeepSeek-Flash", "thinking_mode": "enabled", "reasoning_effort": "xhigh"},
+            {"model": "compatible"},
+            {"provider": "anthropic", "max_tokens": 8192, "thinking_budget": 3072},
+        ):
+            with self.subTest(patch=patch):
+                state = await self.service.configure(patch)
+                provider = desktop_service.build_agent_config(self.service._config_for_agent(), "").provider
+                items = build_thinking_selection_items(provider)
+                self.assertEqual(state["thinking"]["choices"], [item.value for item in items])
+                self.assertEqual([item.value for item in items if item.meta], [state["thinking"]["setting"]])
+
     async def test_start_save_failure_leaves_no_ghost_run_or_duplicate_input(self):
         await self.ready()
         before = copy.deepcopy(self.service.state())
@@ -538,7 +553,7 @@ class DesktopServiceTests(unittest.IsolatedAsyncioTestCase):
             await self.service.dispatch("new_session")
             state = await self.service.dispatch("resume_session", {"session_id": identifier})
             self.assertEqual(state["ledger"][0]["status"], "success")
-            self.assertIn("1", self.service.agent._executed_ids)
+            self.assertIn("1", self.service.agent.to_snapshot()["executed_ids"])
             self.assertFalse(state["recovery_required"])
             await self.service.dispatch("shutdown")
 
@@ -625,7 +640,7 @@ class DesktopServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.service.session_id, identifier)
                 self.assertFalse(state['recovery_required'])
                 self.assertEqual(state['ledger'][0]['status'], expected_status)
-                self.assertIn('1', self.service.agent._executed_ids)
+                self.assertIn('1', self.service.agent.to_snapshot()['executed_ids'])
                 with LocalSSE([f'<tf-write id="2" path="{channel}-continued.txt">continued</tf-write>恢复后已继续写入。']) as server:
                     await self.service.dispatch('configure', {'base_url': server.url})
                     await self.service.dispatch('run', {'prompt': 'Continue after journal recovery'})
@@ -658,7 +673,7 @@ class DesktopServiceTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(status=status):
                 await self.service.dispatch('new_session')
                 identifier = self.service.session_id
-                with patch.object(self.service.agent, '_execute_builtin', AsyncMock(return_value=
+                with patch.object(self.service.agent, '_execute_registered', AsyncMock(return_value=
                         ExecutionResult(success=False, tool='touch', path='效果.txt', status=status))):
                     await self.service.agent._execute_command(Command('1', 'touch', path='效果.txt'))
                 journal = self.service.journal_path

@@ -8,8 +8,10 @@ ThinkFlow Security Policy
 import fnmatch
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
+
+from .parser import FILE_WRITES
 
 
 DEFAULT_SECRET_PATTERNS = (
@@ -31,7 +33,8 @@ DEFAULT_SECRET_PATTERNS = (
 )
 
 SENSITIVE_ASSIGNMENT_RE = re.compile(
-    r'(?i)(?P<prefix>["\']?(?:api[_-]?key|token|secret|password|access[_-]?token|refresh[_-]?token|bearer[_-]?token)["\']?\s*[:=]\s*)(?P<quote>["\']?)(?P<value>[^"\'\s,}]+)(?P=quote)'
+    r'(?i)(?P<prefix>["\']?(?:api[_-]?key|token|secret|password|access[_-]?token|refresh[_-]?token|bearer[_-]?token)["\']?\s*[:=]\s*)'
+    r'(?:(?P<quote>["\'])(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*(?P=quote)|[^"\'\s,}]+)'
 )
 
 DEFAULT_DANGEROUS_COMMANDS = (
@@ -47,7 +50,7 @@ DEFAULT_DANGEROUS_COMMANDS = (
     r":\(\)\s*\{",
 )
 
-DEFAULT_ENV_PASSTHROUGH = (
+PROCESS_ENV_KEYS = (
     "PATH",
     "PATHEXT",
     "SystemRoot",
@@ -59,13 +62,23 @@ DEFAULT_ENV_PASSTHROUGH = (
     "TMP",
     "SHELL",
     "TERM",
+)
+DEFAULT_ENV_PASSTHROUGH = (
+    *PROCESS_ENV_KEYS,
     "PYTHONUTF8",
     "PYTHONIOENCODING",
     "PYTHONDONTWRITEBYTECODE",
 )
 
 
+def selected_environment(names=PROCESS_ENV_KEYS) -> dict[str, str]:
+    """Use the OS key lookup so Windows also finds mixed-case names like SystemRoot."""
+    return {key: os.environ[key] for key in names if key in os.environ}
+
+
 def normalize_security_profile(profile: str) -> str:
+    if profile is not None and not isinstance(profile, str):
+        raise ValueError("security.profile must be a name")
     value = (profile or "balanced").strip().lower()
     aliases = {
         "readonly": "read-only",
@@ -86,6 +99,49 @@ def normalize_security_profile(profile: str) -> str:
     return aliases.get(value, value)
 
 
+_PROFILE_POLICIES = {
+    "read-only": ("off", "request_all"),
+    "locked": ("off", "request_all"),
+    "balanced": ("safe", "auto"),
+    "open": ("unrestricted", "approve_all"),
+}
+
+
+BASH_POLICIES = tuple(dict.fromkeys(bash for bash, _ in _PROFILE_POLICIES.values()))
+APPROVAL_MODES = tuple(dict.fromkeys(mode for _, mode in _PROFILE_POLICIES.values()))
+
+
+def _permissions(profile: str, cwd: str) -> dict:
+    name = normalize_security_profile(profile)
+    if name not in _PROFILE_POLICIES:
+        raise ValueError(f"unknown security.profile: {name}")
+    bash, approval = _PROFILE_POLICIES[name]
+    unrestricted = name == "open"
+    return dict(allowed_roots=None if unrestricted else [cwd],
+                allow_sensitive_paths=unrestricted, bash_policy=bash, approval_mode=approval,
+                env_passthrough=["*"] if unrestricted else list(DEFAULT_ENV_PASSTHROUGH),
+                read_only=name == "read-only")
+
+
+def select_security_profile(settings: dict, profile: str) -> dict:
+    """Remove inherited grants. The selected profile resolves its roots in the final cwd."""
+    grants = _permissions(profile, ".")
+    return {**{key: value for key, value in settings.items() if key not in grants},
+            "profile": normalize_security_profile(profile)}
+
+
+def inside_root(canonical: str, root: str) -> bool:
+    root = os.path.normcase(os.path.realpath(root))
+    try:
+        return os.path.commonpath([canonical, root]) == root
+    except ValueError:  # Different drives.
+        return False
+
+
+def _roots(paths, cwd):
+    return [os.path.abspath(os.path.join(cwd, os.path.expanduser(path))) for path in paths]
+
+
 @dataclass
 class SecurityPolicy:
     """Executor security policy."""
@@ -100,56 +156,26 @@ class SecurityPolicy:
     bash_timeout_seconds: float = 120.0
     max_bash_output_chars: int = 80_000
     env_passthrough: list[str] = field(default_factory=lambda: list(DEFAULT_ENV_PASSTHROUGH))
+    write_roots: Optional[list[str]] = None
+
+    def __post_init__(self):
+        for name in ("allowed_roots", "write_roots"):
+            roots = getattr(self, name)
+            if roots is not None and (not isinstance(roots, (tuple, list)) or not all(
+                    isinstance(path, (str, os.PathLike)) and os.fspath(path).strip() for path in roots)):
+                raise ValueError(f"security.{name} must be a list of non-empty paths or null")
+        if self.approval_mode not in APPROVAL_MODES:
+            raise ValueError(f"unknown security.approval_mode: {self.approval_mode}")
+        if self.bash_policy not in BASH_POLICIES:
+            raise ValueError(f"unknown security.bash_policy: {self.bash_policy}")
 
     @classmethod
     def from_config(cls, config: dict, cwd: str) -> "SecurityPolicy":
         security = config.get("security", {}) or {}
-        profile = normalize_security_profile(security.get("profile", "balanced"))
-        if profile == "read-only":
-            defaults = {
-                "allowed_roots": [cwd],
-                "allow_sensitive_paths": False,
-                "bash_policy": "off",
-                "approval_mode": "request_all",
-                "env_passthrough": DEFAULT_ENV_PASSTHROUGH,
-                "read_only": True,
-            }
-        elif profile == "locked":
-            defaults = {
-                "allowed_roots": [cwd],
-                "allow_sensitive_paths": False,
-                "bash_policy": "off",
-                "approval_mode": "request_all",
-                "env_passthrough": DEFAULT_ENV_PASSTHROUGH,
-                "read_only": False,
-            }
-        elif profile == "open":
-            defaults = {
-                "allowed_roots": None,
-                "allow_sensitive_paths": True,
-                "bash_policy": "unrestricted",
-                "env_passthrough": ["*"],
-                "approval_mode": "approve_all",
-                "read_only": False,
-            }
-        elif profile == "balanced":
-            defaults = {
-                "allowed_roots": [cwd],
-                "allow_sensitive_paths": False,
-                "bash_policy": "safe",
-                "approval_mode": "auto",
-                "env_passthrough": DEFAULT_ENV_PASSTHROUGH,
-                "read_only": False,
-            }
-        else:
-            raise ValueError(f"unknown security.profile: {profile}")
-
-        if "allowed_roots" in security:
-            roots = security.get("allowed_roots")
-        else:
-            roots = defaults["allowed_roots"]
+        defaults = _permissions(security.get("profile", "balanced"), cwd)
         return cls(
-            allowed_roots=roots,
+            allowed_roots=security.get("allowed_roots", defaults["allowed_roots"]),
+            write_roots=security.get("write_roots"),
             allow_sensitive_paths=bool(security.get("allow_sensitive_paths", defaults["allow_sensitive_paths"])),
             bash_policy=security.get("bash_policy", defaults["bash_policy"]),
             approval_mode=security.get("approval_mode", defaults["approval_mode"]),
@@ -159,36 +185,25 @@ class SecurityPolicy:
             env_passthrough=list(security.get("env_passthrough", defaults["env_passthrough"])),
         )
 
+    def with_profile(self, profile: str, cwd: str) -> "SecurityPolicy":
+        """Replace grants as a unit, keeping process limits and custom filters."""
+        return replace(self, **_permissions(profile, cwd))
+
     def normalized_roots(self, cwd: str) -> Optional[list[str]]:
-        if self.allowed_roots is None:
-            return None
-        roots = []
-        for root in self.allowed_roots:
-            expanded = os.path.expanduser(root)
-            if not os.path.isabs(expanded):
-                expanded = os.path.join(cwd, expanded)
-            roots.append(os.path.abspath(expanded))
-        return roots
+        return None if self.allowed_roots is None else _roots(self.allowed_roots, cwd)
 
     def check_write_allowed(self, operation: str):
-        if self.read_only and operation in {"write", "append", "mkdir", "touch", "copy", "edit", "bash"}:
+        if self.read_only and (operation in FILE_WRITES or operation == "bash"):
             raise PermissionError(f"read-only permission mode blocks side-effect operation: {operation}")
 
-    def check_path(self, path: str, allowed_roots: Optional[list[str]], operation: str):
+    def check_path(self, path: str, allowed_roots: Optional[list[str]], operation: str, *, cwd: str = "."):
         self.check_write_allowed(operation)
         canonical = os.path.normcase(os.path.realpath(path))
-        if allowed_roots is not None:
-            allowed = False
-            for root in allowed_roots:
-                try:
-                    canonical_root = os.path.normcase(os.path.realpath(root))
-                    if os.path.commonpath([canonical, canonical_root]) == canonical_root:
-                        allowed = True
-                        break
-                except ValueError:
-                    continue
-            if not allowed:
-                raise PermissionError(f"路径不在允许范围内: {path}")
+        if allowed_roots is not None and not any(inside_root(canonical, root) for root in allowed_roots):
+            raise PermissionError(f"路径不在允许范围内: {path}")
+        if operation in FILE_WRITES and self.write_roots is not None:
+            if not any(inside_root(canonical, root) for root in _roots(self.write_roots, cwd)):
+                raise PermissionError(f"写入目标不在允许范围内 (security.write_roots): {path}")
 
         if operation == "read" and not self.allow_sensitive_paths:
             for basename in {os.path.basename(path), os.path.basename(canonical)}:
@@ -214,11 +229,7 @@ class SecurityPolicy:
     def command_env(self) -> dict:
         if "*" in self.env_passthrough:
             return os.environ.copy()
-        env = {}
-        for name in self.env_passthrough:
-            if name in os.environ:
-                env[name] = os.environ[name]
-        return env
+        return selected_environment(self.env_passthrough)
 
     def redact_text(self, text: str) -> str:
         """Redact obvious secret assignments before returning text to the model."""

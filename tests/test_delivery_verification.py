@@ -3,6 +3,7 @@ import asyncio
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -10,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from src.agent_loop import AgentConfig, AgentLoop
-from src.delivery import package_projects
+from src.delivery import executed_script, package_projects
 from src.provider import ProviderConfig
 
 
@@ -34,9 +35,9 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, content=f"data: {json.dumps(choice)}\n\ndata: [DONE]\n\n")
 
         client = httpx.AsyncClient(base_url="https://fixture.invalid", transport=httpx.MockTransport(reply))
-        with patch.object(AgentLoop, "_new_http_client", return_value=client):
-            agent = AgentLoop(AgentConfig(cwd=str(directory), provider=ProviderConfig(
-                model="fixture", format="openai"), **config), event_sink=lambda _: None)
+        agent = AgentLoop(AgentConfig(cwd=str(directory), provider=ProviderConfig(
+            model="fixture", format="openai"), **config), event_sink=lambda _: None)
+        agent.client = client
         self.addAsyncCleanup(agent.close)
         return agent, directory, requests
 
@@ -80,14 +81,27 @@ process.exitCode = data === 'B' ? 1 : 0;"""
         self.assertEqual(agent.stopped_reason, "delivery_verification_failed")
         self.assertIn(str(root / "b"), agent.last_error)
 
+    async def test_input_during_build_supersedes_the_old_host_check(self):
+        agent, root, requests = self.scripted('<tf-touch id="1" path="file" />Done.', "Changed.", delivery_verify=True)
+        self.package(root, "")
+        agent.steering_source = AsyncMock(side_effect=[[], [{"prompt": "Do this instead."}], []])
+        obsolete = AsyncMock(return_value="missing original")
+        with patch.object(agent.executor, "execute", wraps=agent.executor.execute) as execute:
+            agent.config.security.bash_policy = "off"
+            await agent.run("Prepare the original.", check_completion=obsolete)
+            self.assertIn("bash", [call.args[0].tool for call in execute.await_args_list])
+        obsolete.assert_not_awaited()
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(agent.last_answer, "Changed.")
+
     async def test_build_honors_bash_policy_through_regular_executor(self):
-        agent, root, _ = self.scripted('<tf-touch id="1" path="file" />Done.', delivery_verify=True,
-                                       max_delivery_fix_attempts=0)
+        agent, root, requests = self.scripted('<tf-touch id="1" path="file" />Done.', delivery_verify=True)
         self.package(root, "")
         agent.config.security.bash_policy = "off"
         with patch.object(agent.executor, "_run_process", new_callable=AsyncMock) as spawn:
             await agent.run("Create the file.")
             spawn.assert_not_awaited()
+        self.assertEqual(len(requests), 1)
         self.assertEqual(agent.stopped_reason, "delivery_verification_failed")
 
     @unittest.skipUnless(shutil.which("npm"), "package checks require npm")
@@ -118,13 +132,43 @@ setInterval(() => {}, 1000);""")
         agent.approval_handler.assert_awaited_once_with("bash", {"cmd": "npm run build", "cwd": str(root)})
         self.assertEqual(agent.stopped_reason, "cancelled")
 
+    async def test_cancellation_during_build_cleanup_keeps_the_receipt_pending(self):
+        from src.executor import ExecutionCancelled, ExecutionResult
+        from src.parser import Command
+
+        for status in ("", "unknown"):
+            agent, _, _ = self.scripted(delivery_verify=True)
+            settled = ExecutionResult(not status, "bash", stdout="captured during cleanup", status=status)
+            with patch.object(agent, "_execute_registered", side_effect=ExecutionCancelled(settled)):
+                with self.assertRaises(ExecutionCancelled):
+                    await agent._execute_command(Command(id="build", tool="bash", cmd="npm run build"), channel="delivery")
+            self.assertIn("captured during cleanup", agent.context.build_injection())
+            self.assertIsNone(agent.context.build_injection())
+
+    async def test_automatic_script_check_does_not_request_a_disabled_command(self):
+        agent, _, requests = self.scripted('<tf-write id="1" path="main.py">print(42)</tf-write>Done.',
+                                            'Stopped.', auto_verify_runnable_artifacts=True)
+        agent.config.security.bash_policy = 'off'
+        await agent.run('Create the script.')
+        self.assertEqual(agent.stopped_reason, 'delivery_verification_failed')
+        self.assertIn('main.py', agent.last_error)
+        self.assertIn('bash', agent.last_error)
+        self.assertEqual(len(requests), 1)
+
+    def test_versioned_python_runner_counts_only_for_a_direct_invocation(self):
+        root = Path.cwd()
+        self.assertEqual(executed_script('"/usr/bin/python3.12" -B "hello world.py"', root),
+                         (root / 'hello world.py').resolve())
+        self.assertIsNone(executed_script('python3.12 -m check app.py', root))
+        self.assertIsNone(executed_script('other-python3.12 app.py', root))
+
     async def test_script_only_direct_success_after_write_clears_each_path(self):
         agent, root, requests = self.scripted(
             native("write", "n1", path="one.py", content="print(1)"),
-            native("bash", "n2", cmd="python one.py"),
+            native("bash", "n2", cmd=f'"{sys.executable}" -B one.py'),
             '<tf-write id="1" path="two.py">print(2)</tf-write>'
             '<tf-append id="2" path="one.py">\nprint(3)</tf-append>Done.',
-            native("bash", "n3", cmd="python two.py"),
+            native("bash", "n3", cmd=f'"{sys.executable}" -B two.py'),
             native("bash", "n4", cmd="echo one.py"),
             "Done.", "I have finished.", auto_verify_runnable_artifacts=True)
         await agent.run("Write and run both scripts.")
@@ -137,11 +181,40 @@ setInterval(() => {}, 1000);""")
 
     async def test_pending_script_can_finish_with_native_execution_and_quoted_path(self):
         agent, root, _ = self.scripted(native("write", "n1", path="hello (world).py", content="print(42)"),
-                                       "Done.", native("bash", "n2", cmd='python "hello (world).py"'),
+                                       "Done.", native("bash", "n2", cmd=f'"{sys.executable}" -B "hello (world).py"'),
                                        "Printed 42.", auto_verify_runnable_artifacts=True)
         await agent.run("Write and run the script.")
         self.assertEqual(agent.stopped_reason, "completed")
         self.assertEqual(agent.context.records[-1].stdout.strip(), "42")
+
+    async def test_package_without_build_never_installs_dependencies(self):
+        agent, root, _ = self.scripted('<tf-touch id="1" path="lib/file" />Done.', delivery_verify=True,
+                                       max_delivery_fix_attempts=0)
+        (root / "lib").mkdir()
+        (root / "lib/package.json").write_text(json.dumps({"scripts": {"test": "node test.js"}}))
+        agent.config.security.approval_mode = "request_all"
+        agent.approval_handler = AsyncMock(return_value=False)
+        await agent.run("Edit the library.")
+        agent.approval_handler.assert_not_awaited()
+        self.assertFalse(any(r.tool == "bash" for r in agent.context.records))
+        self.assertEqual(agent.stopped_reason, "completed")
+
+    @unittest.skipUnless(shutil.which("npm"), "workspace build requires npm")
+    async def test_library_fix_rechecks_the_failed_parent_after_the_child(self):
+        agent, root, _ = self.scripted(
+            '<tf-write id="1" path="input">first</tf-write>Done.',
+            '<tf-write id="2" path="lib/input">valid</tf-write>Fixed.', delivery_verify=True)
+        self.package(root, """const fs=require('fs');
+fs.appendFileSync('checks','parent ');
+process.exitCode=fs.existsSync('lib/out') && fs.readFileSync('lib/out','utf8')==='valid' ? 0 : 1;""")
+        self.package(root / "lib", """const fs=require('fs');
+fs.appendFileSync('../checks','child ');
+fs.copyFileSync('input','out');""")
+        await agent.run("Prepare a working project.")
+        self.assertEqual((root / "checks").read_text(), "parent child parent ")
+        self.assertEqual(agent.stopped_reason, "completed")
+        self.assertEqual([r.status for r in agent.context.records if r.tool == "bash"],
+                         ["failed", "success", "success"])
 
     async def test_identical_file_does_not_retry_failed_build(self):
         agent, root, requests = self.scripted('<tf-write id="1" path="file">A</tf-write>Done.',
@@ -156,7 +229,7 @@ setInterval(() => {}, 1000);""")
         self.assertEqual(agent.approval_handler.await_count, 1)
 
     async def test_replayed_bash_receipt_cannot_verify_new_version(self):
-        run = native("bash", "n2", cmd="python script.py")
+        run = native("bash", "n2", cmd=f'"{sys.executable}" -B script.py')
         agent, root, requests = self.scripted(
             native("write", "n1", path="script.py", content="print(1)"), run,
             '<tf-append id="1" path="script.py">\nprint(2)</tf-append>Edited.',

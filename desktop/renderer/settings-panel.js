@@ -33,7 +33,13 @@ function updateThinkingSettings() {
   $('thinking-mode-label').textContent = deepseek ? '思考模式' : '推理方式';
   form.elements.thinking_mode.options[0].textContent = deepseek ? '关闭' : '跟随模型默认';
   form.elements.thinking_mode.options[1].textContent = deepseek ? '启用' : '指定思考强度';
-  for (const option of form.elements.reasoning_effort.options) option.hidden = deepseek && !['low','high','max'].includes(option.value);
+  const effort = form.elements.reasoning_effort, aliases = state.thinking.deepseek_aliases;
+  for (const option of effort.options) option.hidden = deepseek && Object.hasOwn(aliases, option.value);
+  if (deepseek && aliases[effort.value]) {
+    const choice = aliases[effort.value];
+    if (choice === 'off') form.elements.thinking_mode.value = 'disabled';
+    effort.value = choice === 'off' ? 'high' : choice;
+  }
   form.elements.reasoning_effort.disabled = form.elements.thinking_mode.value !== 'enabled';
   $('thinking-settings-hint').textContent = anthropic ? '0 关闭；启用时至少 1024 token，且小于「上下文与运行」中的输出上限。' : deepseek ? '关闭、低、高、最高，按所选档位发送到 DeepSeek。' : '默认不覆盖模型设置；指定后按该接口的 reasoning_effort 参数发送。';
 }
@@ -67,7 +73,9 @@ function initializeSettingsPanel() {
     const current = buttons.indexOf(document.activeElement), next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length-1 : (current+(event.key === 'ArrowDown' ? 1 : -1)+buttons.length)%buttons.length;
     selectSettingsPage(buttons[next].dataset.settingsPage); buttons[next].focus();
   });
-  for (const field of document.querySelectorAll('[data-runtime-path]')) field.addEventListener('change', () => {
+  $('settings-form').addEventListener('change', event => {
+    const field = event.target.closest('[data-runtime-path]');
+    if (!field) return;
     try {
       const config = JSON.parse($('runtime-config').value);
       if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('运行配置须为对象');

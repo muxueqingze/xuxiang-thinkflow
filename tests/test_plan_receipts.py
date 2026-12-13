@@ -32,6 +32,49 @@ def receipt(identifier, reference, *, status='success'):
 
 
 class PlanReceiptTests(unittest.TestCase):
+    def test_model_schema_has_the_same_limits_as_validation(self):
+        from src.task_plan import PLAN_SCHEMA
+
+        schema = PLAN_SCHEMA["properties"]
+        step = schema["steps"]["items"]["properties"]
+        for name in ("explanation", "title", "acceptance"):
+            candidate = plan("receipt")
+            target = candidate if name == "explanation" else candidate["steps"][0]
+            spec = schema if name == "explanation" else step
+            target[name] = "字" * spec[name]["maxLength"]
+            self.assertEqual(validate_plan(candidate), candidate)
+            target[name] += "长"
+            with self.assertRaises(ValueError):
+                validate_plan(candidate)
+        refs = step["evidence"]
+        maximum = "r" * refs["items"]["maxLength"]
+        candidate = plan(*([maximum] * refs["maxItems"]))
+        self.assertEqual(validate_plan(candidate), candidate)
+        with self.assertRaises(ValueError):
+            validate_plan(plan(maximum + "r"))
+        with self.assertRaises(ValueError):
+            validate_plan(plan(*([maximum] * (refs["maxItems"] + 1))))
+
+    def test_streaming_example_is_a_valid_active_step_and_array_errors_name_the_field(self):
+        import json
+        from src.prompts import STREAM_PROTOCOL_PROMPT
+        example = STREAM_PROTOCOL_PROMPT.split('<tf-update_plan id="14">')[1].split('</tf-update_plan>')[0]
+        candidate = validate_plan(json.loads(example), records=[])
+        step = candidate['steps'][0]
+        self.assertEqual((step['status'], step['evidence']), ('in_progress', []))
+        for value in ('', 'receipt:6', None):
+            step['evidence'] = value
+            with self.assertRaisesRegex(ValueError, 'evidence.*数组'):
+                validate_plan(candidate)
+        step.pop('evidence')
+        with self.assertRaisesRegex(ValueError, 'evidence'):
+            validate_plan(candidate)
+        candidate['steps'] = []
+        for field in ('decisions', 'files'):
+            candidate['context'] = {field: 'one'}
+            with self.assertRaisesRegex(ValueError, field + '.*数组'):
+                validate_plan(candidate)
+
     def test_saving_a_plan_cannot_certify_its_own_completion(self):
         saved = receipt('save', 'receipt:1')
         saved.tool = 'update_plan'

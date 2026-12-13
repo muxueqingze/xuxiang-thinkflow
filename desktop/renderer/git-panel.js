@@ -70,9 +70,9 @@ function makeGitRow(key, group, item) {
   diff.hidden = true;
   details.append(summary, feedback, diff);
   const row = { key, path: item.path, staged, details, summary, badge, feedback, diff,
-    loaded: false, request: null };
+    request: null };
   details.addEventListener('toggle', () => {
-    if (details.open && !row.loaded && !row.request) loadGitDiff(row);
+    if (details.open && !row.request) loadGitDiff(row);
   });
   return row;
 }
@@ -88,6 +88,9 @@ function renderGitStatus(result) {
     for (const item of entries) {
       const key = `${group}:${item.path}`;
       const row = gitRows.get(key) || makeGitRow(key, group, item);
+      // Invalidate both completed and in-flight diffs, including folded rows.
+      row.request = null;
+      row.diff.hidden = true;
       row.summary.title = item.old_path ? `${item.old_path} → ${item.path}` : item.path;
       row.badge.textContent = item.status;
       nextRows.set(key, row);
@@ -107,14 +110,14 @@ async function loadGitStatus() {
     return;
   }
   const request = ++gitStatusRequest, cwd = state.cwd;
+  gitDirty = false;
   $('git-feedback').textContent = '正在读取变更…';
   try {
     const result = await api.request('git_status');
     if (request !== gitStatusRequest || cwd !== state.cwd) return;
-    gitDirty = false;
     renderGitStatus(result);
   } catch (error) {
-    if (request === gitStatusRequest && cwd === state.cwd) $('git-feedback').textContent = error.message;
+    if (request === gitStatusRequest && cwd === state.cwd) { gitDirty = true; $('git-feedback').textContent = error.message; }
   }
 }
 
@@ -126,17 +129,14 @@ async function loadGitDiff(row) {
   try {
     const result = await api.request('git_diff', { path: row.path, staged: row.staged });
     if (!isCurrent()) return;
-    row.loaded = true;
     row.diff.hidden = !result.diff;
     if (result.diff) renderDiff(row.diff, result.diff, true);
     row.feedback.textContent = result.truncated ? '差异较长，当前显示前 100 万字符。' : result.diff ? '' : '没有文本差异。';
   } catch (error) {
     if (!isCurrent()) return;
-    row.loaded = false;
+    row.request = null;
     row.diff.hidden = true;
     row.feedback.textContent = error.message;
-  } finally {
-    if (row.request === request) row.request = null;
   }
 }
 

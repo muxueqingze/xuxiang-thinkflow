@@ -84,6 +84,75 @@ class PromptLayerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await agent.close()
 
+    async def test_permissions_change_the_advertised_contract_on_both_wires(self):
+        from src.desktop_catalog import runtime_catalog
+        agent = create_agent({**self.config, "enable_native_tools": True}, 'CUSTOM_STYLE', str(self.root),
+                             event_sink=lambda _: None)
+        self.addAsyncCleanup(agent.close)
+        policy = agent.config.security
+        for protocol in ('openai', 'anthropic'):
+            agent.config.provider.format = protocol
+            agent.config.provider.max_tokens = 4096
+            for read_only, shell, allowed in ((False, 'off', {'read', 'write', 'edit'}),
+                                              (True, 'off', {'read'}),
+                                              (False, 'safe', {'read', 'write', 'edit', 'bash', 'python'})):
+                with self.subTest(wire=protocol, read_only=read_only, shell=shell):
+                    policy.read_only, policy.bash_policy = read_only, shell
+                    body = agent.build_request_body(agent.build_system_prompt())
+                    system = body['system'] if protocol == 'anthropic' else body['messages'][0]['content']
+                    tools = {item.get('function', item)['name'] for item in body['tools']}
+                    desktop = {t['name']:t for t in runtime_catalog(agent)['tools']}
+                    for name in ('bash', 'python', 'read', 'write', 'edit'):
+                        self.assertEqual(name in tools, name in allowed)
+                        self.assertEqual('<tf-' + name + ' ' in system, name in allowed)
+                        self.assertEqual(desktop[name]['text_protocol'], name in allowed)
+                        self.assertEqual(desktop[name]['native_enabled'], name in allowed)
+                    for name in ('append', 'copy', 'mkdir', 'touch'):
+                        self.assertEqual('<tf-' + name + ' ' in system, not read_only)
+                        self.assertEqual(desktop[name]['on_demand'], not read_only)
+                    self.assertIn('CUSTOM_STYLE', system)
+                    self.assertIn('<tf-list_files ', system)
+                    if read_only:
+                        with self.assertRaises(ValueError):
+                            await agent._load_tools({'names':['copy']})
+        self.assertIn(STREAM_PROTOCOL_PROMPT, system)
+
+    async def test_empty_write_roots_hide_file_writers_but_keep_nonfile_tools(self):
+        agent = create_agent({**self.config, 'enable_native_tools': True}, cwd=str(self.root),
+                             event_sink=lambda _: None)
+        self.addAsyncCleanup(agent.close)
+        for roots in ([], ()):
+            agent.config.security.write_roots = roots
+            declared = agent._enabled_native_tool_names()
+            self.assertTrue({'read', 'bash'} <= declared)
+            self.assertNotIn('write', declared)
+            self.assertNotIn('<tf-copy ', agent.build_system_prompt())
+            with self.assertRaises(ValueError):
+                await agent._load_tools({'names':['append']})
+        agent.config.security.write_roots = ['notes']
+        self.assertIn('write', agent._enabled_native_tool_names())
+        self.assertIn('<tf-copy ', agent.build_system_prompt())
+
+    async def test_host_override_and_native_deny_are_distinct_from_builtin_shell_policy(self):
+        from src import ToolSpec
+        agent = create_agent({**self.config, 'enable_native_tools': True, 'disabled_native_tools':['read']},
+                             cwd=str(self.root), event_sink=lambda _: None)
+        self.addAsyncCleanup(agent.close)
+        agent.config.security.bash_policy = 'off'
+        agent.tool_registry.register(ToolSpec('python', 'format source', {'type':'object','properties':{
+            'code': {'type': 'string'}}}), lambda args: None)
+        names = agent._enabled_native_tool_names()
+        agent.tool_registry.register(ToolSpec('recall', 'temporarily disabled', {}, available=lambda: False),
+                                     lambda args: None)
+        self.assertIn('python', names)
+        self.assertNotIn('bash', names)
+        self.assertNotIn('read', names)
+        prompt = agent.build_system_prompt()
+        self.assertIn('<tf-python ', prompt)
+        self.assertIn('<tf-read ', prompt)
+        self.assertNotIn('<tf-bash ', prompt)
+        self.assertNotIn('<tf-recall ', prompt)
+
     def test_disabling_guidance_keeps_independent_workspace_context(self):
         (self.root / 'AGENTS.md').write_text('WORKSPACE_CONTRACT', encoding='utf8')
         with patch.dict(os.environ, THINKFLOW_HOME=str(self.root / 'home')):

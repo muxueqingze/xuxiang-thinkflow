@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import httpx
 
@@ -66,10 +65,10 @@ class ProviderBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "received"}},
                 {"type": "content_block_stop", "index": 0}, finish("end_turn")))
         http = httpx.AsyncClient(base_url="https://fixture.invalid", transport=httpx.MockTransport(respond))
-        with patch.object(AgentLoop, "_new_http_client", return_value=http):
-            a = AgentLoop(AgentConfig(cwd=str(root), provider=ProviderConfig(
-                model="test", format=kind, max_tokens=1024), max_run_turns=2, max_auto_continues=0,
-                max_retries=0), event_sink=lambda e: None)
+        a = AgentLoop(AgentConfig(cwd=str(root), provider=ProviderConfig(
+            model="test", format=kind, max_tokens=1024), max_run_turns=2, max_auto_continues=0,
+            max_retries=0), event_sink=lambda e: None)
+        a.client = http
         self.addAsyncCleanup(a.close)
         await a.run("Check the build before releasing.")
         self.assertTrue(stream.closed)
@@ -188,6 +187,23 @@ class ProviderBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((root / "released").exists())
         self.assertEqual([r.status for r in agent.context.records], ["failed"])
         json.dumps(sent, ensure_ascii=False).encode()
+
+    async def test_rejected_final_frame_cannot_supply_an_executable_text_command(self):
+        for reason in ("refusal", "pause_turn", "content_filter"):
+            with self.subTest(reason=reason):
+                frame = chunk('<tf-write id="1" path="released">NO</tf-write>', stop=reason)
+                root, agent, requests = await self.agent(Wire(frame))
+                self.assertFalse((root / "released").exists())
+                self.assertEqual(len(requests), 1)
+                self.assertIn(reason, agent.last_error)
+
+    async def test_incomplete_check_does_not_replace_a_provider_stop_with_a_retry(self):
+        for reason in ("refusal", "pause_turn", "content_filter", "length", "model_context_window_exceeded"):
+            with self.subTest(reason=reason):
+                wire = Wire(chunk("<tf-che"), chunk(stop=reason))
+                _, agent, requests = await self.agent(wire)
+                self.assertEqual(len(requests), 1)
+                self.assertNotEqual(agent.stopped_reason, "completed")
 
     async def test_refusal_filter_and_context_exhaustion_do_not_commit_pending_native_calls(self):
         for reason in ("refusal", "content_filter", "model_context_window_exceeded", "pause_turn"):

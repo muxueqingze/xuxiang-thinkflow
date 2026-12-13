@@ -103,6 +103,122 @@ class OutputRecallTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'Unknown output reference'):
             restored.context.recall('receipt:1:stdout')
 
+    async def test_bare_receipt_retrieves_default_output_across_compaction_and_reload(self):
+        from src.desktop_receipts import receipt_view
+
+        ctx = self.agent.context
+        ctx.current_request = 'request:1'
+        for number, result in enumerate((
+            ExecutionResult(True, 'review', stdout='正文\r\n原始结果', stderr='warning', exit_code=0),
+            ExecutionResult(False, 'review', stdout='partial', error='明确诊断', exit_code=2),
+            ExecutionResult(True, 'review', stderr='warning', exit_code=0),
+            ExecutionResult(True, 'write', bytes_written=12000),
+        ), 1):
+            ctx.record(Command(str(number), result.tool, path='file', content='x' * 12000), result)
+            ctx.records[-1].injected = 1
+        ctx.compact_history(payload_budget=0)
+        ctx.compact_history(keep_records=0)
+        restored = self.make_agent()
+        restored.load_snapshot(self.agent.to_snapshot())
+        for n, name in enumerate(('stdout', 'error', 'stderr'), 1):
+            ref = f'receipt:{n}'
+            self.assertEqual((await receipt_view(restored.context, ref))['selected'], name)
+            self.assertEqual(await restored._recall_tool({'ref': ref, 'limit': 4}),
+                             restored.context.recall(f'{ref}:{name}', limit=4))
+        result = restored.context.recall('receipt:1', query='原始结果')
+        self.assertIn('receipt:1:stdout', result)
+        self.assertIn('原始结果', result)
+        info = restored.context.recall('receipt:4')
+        self.assertIn('write success', info)
+        self.assertNotIn('xxxxxxxx', info)
+        self.assertIn('receipt:4:content', info)
+
+    async def test_returned_extension_output_survives_storage_failure_and_replay(self):
+        from unittest.mock import patch
+
+        calls = []
+
+        async def register(_):
+            calls.append("issued")
+            return 'confirmed ticket'
+
+        self.agent.tool_registry.register(ToolSpec(
+            'register_ticket', 'register', {'type': 'object', 'properties': {}}, kind='output'), register)
+        blocked = self.root / 'occupied'
+        blocked.write_text('ordinary file')
+        self.agent.bind_output_store(blocked)
+        with patch.object(self.agent.outputs, 'put_text', wraps=self.agent.outputs.put_text) as save:
+            first = await self.agent._execute_traditional_result('register_ticket', {}, tool_id='1')
+            again = await self.agent._execute_traditional_result('register_ticket', {}, tool_id='1')
+            self.assertEqual(calls, ['issued'])
+            for result in (first, again):
+                self.assertTrue(result.success)
+                self.assertIn('confirmed ticket', self.agent._format_tool_result(result))
+                self.assertIn('归档失败', self.agent._format_tool_result(result))
+                self.assertEqual(result.output_refs, {})
+            record, = self.agent.context.records
+            self.assertEqual(record.status, 'success')
+            record.injected = 1
+            self.agent.context.compact_history(payload_budget=0)
+            self.assertEqual(save.call_count, 1)
+            self.assertFalse(record.output_refs)
+            self.assertEqual(blocked.read_text(), 'ordinary file')
+
+    async def test_spool_write_error_does_not_publish_or_leave_partial_output(self):
+        from unittest.mock import patch
+        from src.output_store import _OutputWriter
+
+        folder = self.root / 'receipts'
+        self.agent.bind_output_store(folder)
+        write = _OutputWriter.write
+
+        def partial(writer, text):
+            write(writer, text[:2])
+            raise OSError('write incomplete')
+
+        with patch.object(_OutputWriter, 'write', partial), self.assertRaisesRegex(OSError, 'write incomplete'):
+            self.agent.outputs.put_text('original')
+        self.assertEqual(list(folder.iterdir()), [])
+        self.assertFalse(self.agent.outputs.entries)
+
+    async def test_large_command_source_shares_the_receipt_budget_without_changing_identity(self):
+        from src.desktop_receipts import receipt_view
+
+        ctx = self.agent.context
+        ctx.current_request = 'request:1'
+        self.agent.set_output_secrets(['fixture-marker'])
+        source = '# fixture-marker\r\n' + '值\r\n' * 6000 + '# last line'
+        command = Command('21', 'python', cmd=source)
+        ctx.record(command, ExecutionResult(True, tool='python', stdout='answer', exit_code=0))
+        record = ctx.records[0]
+        ctx.compact_history(payload_budget=450)
+        self.assertTrue(record.cmd.endswith('# last line'))
+        self.assertNotIn('fixture-marker', record.cmd)
+        self.assertNotIn('cmd', record.output_refs)
+        record.injected = 1
+        ctx.compact_history(payload_budget=450)
+        self.assertLessEqual(len(record.cmd), 450)
+        self.assertTrue(record.payload_clipped)
+        restored = self.make_agent()
+        restored.load_snapshot(self.agent.to_snapshot())
+        from unittest.mock import AsyncMock
+        restored.executor.python = AsyncMock()
+        replay = await restored._execute_command(command)
+        restored.executor.python.assert_not_awaited()
+        self.assertEqual(replay.stdout, 'answer')
+        self.assertFalse(replay.truncated)
+        self.assertNotIn('输出已截断', restored._format_tool_result(replay))
+        self.assertEqual(len(restored.context.records), 1)
+        restored.context.compact_history(keep_records=0)
+        self.assertEqual(restored.context.records, [])
+        self.assertIn('answer', restored.context.recall('receipt:1'))
+        redacted = source.replace('fixture-marker', '[REDACTED]')
+        recovered = restored.context.recall('receipt:1:cmd', limit=len(redacted))
+        self.assertIn(redacted, recovered)
+        view = await receipt_view(restored.context, 'receipt:1:cmd', query='last line')
+        self.assertEqual(view['selected'], 'cmd')
+        self.assertEqual(view['page']['match'], redacted.index('last line'))
+
     async def test_ledger_clips_its_view_without_losing_read_result(self):
         original = 'prefix ' * 700 + 'UNIQUE_MIDDLE_中文' + ' suffix' * 1000
         (self.root / 'large.txt').write_bytes(original.encode())
@@ -155,10 +271,10 @@ class OutputRecallTests(unittest.IsolatedAsyncioTestCase):
              'input': json.dumps({'path': 'source.txt', 'content': original})},
             {'id': 'read-original', 'name': 'read', 'input': json.dumps({'path': 'source.txt'})},
         ])
-        before = self.agent._messages_with_runtime_status()[-1]
+        before = self.agent.build_request_body('')['messages'][-1]
         self.assertIn('Exact same complete content', before['content'])
         self.agent.context.compact_history(payload_budget=500)
-        after = self.agent._messages_with_runtime_status()[-1]
+        after = self.agent.build_request_body('')['messages'][-1]
         self.assertEqual(after, before)
         self.assertNotIn(original, after['content'])
 
@@ -180,8 +296,8 @@ class OutputRecallTests(unittest.IsolatedAsyncioTestCase):
         self.agent.tool_registry.register(ToolSpec(name='fixture_search', description='Fixture search',
             parameters={'type': 'object', 'properties': {}}), lambda _input: self.search_output(original))
         result = await self.agent._execute_traditional_result('fixture_search', {}, tool_id='extension-output')
-        self.assertIn(original, self.agent._native_result_text(result))
-        self.assertIn('receipt:4:stdout', self.agent._native_result_text(result))
+        self.assertIn(original, self.agent._format_tool_result(result))
+        self.assertIn('receipt:4:stdout', self.agent._format_tool_result(result))
 
     @staticmethod
     async def search_output(text):
@@ -316,6 +432,18 @@ class OutputRecallTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(again.success)
         self.assertEqual(again.stdout, 'new')
 
+
+
+    async def test_failed_legacy_command_never_archives_the_error_tail_as_original(self):
+        note = 'stderr 归档失败'
+        ctx = self.agent.context
+        ctx.record(Command('1', 'python', cmd='example'), ExecutionResult(
+            False, 'python', exit_code=2, error='tail' * 600, stderr='tail' * 600,
+            truncated=True, archive_error=note, read_note=note))
+        ctx.records[0].injected = 1
+        ctx.compact_history(payload_budget=240)
+        self.assertNotIn('error', ctx.records[0].output_refs)
+        self.assertNotIn('receipt:1:error', ctx.output_index)
 
 if __name__ == '__main__':
     unittest.main()

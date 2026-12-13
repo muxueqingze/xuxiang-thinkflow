@@ -1,7 +1,32 @@
 """Attach harness observations to tool results without inventing a user turn."""
 from __future__ import annotations
-from html import escape
 import json
+
+from .parser import escape_attribute, parse_attributes
+
+_RECEIPT_PREFIX = "[THINKFLOW RECEIPT "
+
+
+def native_receipt(identifier, evidence, tool, status):
+    return (f'{_RECEIPT_PREFIX}id="{escape_attribute(identifier)}" evidence_ref="{evidence}" '
+            f'tool="{escape_attribute(tool)}" status="{status}"]\n')
+
+
+def receipt_header(text: str) -> dict[str, str]:
+    if not text.startswith(_RECEIPT_PREFIX):
+        return {}
+    end = text.find("\n")
+    line = text[:end] if end >= 0 else text
+    return parse_attributes(line[len(_RECEIPT_PREFIX):-1]) if line.endswith("]") else {}
+
+
+def _file_args(identifier, path, need_result, match):
+    args = f'id="{identifier}" path="{escape_attribute(path)}"'
+    if need_result:
+        args += ' need_result="true"'
+    if match == "file":
+        args += ' match="file"'
+    return args
 
 
 def _file_action(record, remaining, redact):
@@ -15,21 +40,16 @@ def _file_action(record, remaining, redact):
         return ""
     if any(redact(value) != value for value in (record.path, record.glob) if value):
         return ""
-    args = f'id="{record.id}" path="{escape(record.path, quote=True)}"'
-    if record.need_result:
-        args += ' need_result="true"'
+    args = _file_args(record.id, record.path, record.need_result, record.match)
     if record.tool == "read":
         for name in ("offset", "limit", "glob"):
             value = getattr(record, name)
             if value is not None:
-                args += f' {name}="{escape(str(value), quote=True)}"'
+                args += f' {name}="{escape_attribute(value)}"'
         return f'<tf-read {args} />'
     if record.tool == "edit":
-        if record.match == "file":
-            args += ' match="file"'
-        pairs = json.loads(record.content) if record.content else [
-            {"old_text": record.old_text, "new_text": record.new_text}]
-        body = ''.join(f'<old>{pair["old_text"]}</old><new>{pair["new_text"]}</new>' for pair in pairs)
+        body = (''.join(f'<old>{item["old_text"]}</old><new>{item["new_text"]}</new>'
+                        for item in json.loads(record.content)) if record.content else record.edit_body())
     else:
         body = record.content
     if not body or '</tf-' in body or '<\\/tf-' in body:
@@ -37,24 +57,74 @@ def _file_action(record, remaining, redact):
     return f'<tf-{record.tool} {args}>{body}</tf-{record.tool}>'
 
 
+def _paired_writes(messages):
+    """Count a retained write body once, whether it lives in a call or its receipt."""
+    paired = {}
+    for item in messages:
+        if item.get('role') == 'user' and isinstance(item.get('content'), str):
+            for span in item.get('_thinkflow_writes', ()):
+                paired[span['id']] = (item['content'], span)
+    return paired
+
+
+def _body_credit(record, paired):
+    if record.id not in paired or record.payload_clipped:
+        return 0
+    source, span = paired[record.id]
+    if (span['tool'], span['path'], span.get('need_result', False), span.get('match')) != (
+            record.tool, record.path, record.need_result, record.match):
+        return 0
+    # Composite edits have a distinct JSON receipt. Only a verbatim match earns credit.
+    payload = record.edit_body() if record.tool == "edit" and record.content is None else record.content
+    body = f'>\n{payload}\n</{record.tool}>'
+    return len(payload) if payload and source[span['start']:span['end']] == body else 0
+
+
+def index_file_actions(records, write_target, redact):
+    """Ordered rows survive JSON key sorting. Only the receipt ID selects a call."""
+    return [f'{r.evidence_ref} {r.tool} {r.target_text(redact)}'.rstrip()
+            for r in records if r.status == 'success' and (r.tool == 'read' or write_target(r.tool))]
+
+
+def restore_file_actions(messages, records, write_target, redact):
+    """Earlier snapshots retained bare IDs. Fill only labels backed by retained receipts."""
+    old = [m for m in messages if any(' ' not in ref for ref in m.get('_thinkflow_actions', ()))]
+    if old:
+        refs = {ref for item in old for ref in item['_thinkflow_actions']}
+        rows = index_file_actions((r for r in records if r.evidence_ref in refs), write_target, redact)
+        labels = {row.partition(' ')[0]: row for row in rows}
+        for item in old:
+            item['_thinkflow_actions'] = [labels.get(ref, ref) for ref in item['_thinkflow_actions']]
+
+
 def project_file_actions(messages, records, redact, *, include_reasoning=False):
     """The agent's final answer alone hides how it changed files. Link that turn to its receipts."""
     if not any('_thinkflow_actions' in item for item in messages):
         return messages
     by_ref = {record.evidence_ref: record for record in records}
+    paired = _paired_writes(messages)
     result = []
     for item in messages:
         if '_thinkflow_actions' in item:
             item = item.copy()
+            refs = item.pop('_thinkflow_actions')
+            if item.get('tool_calls') or not isinstance(item.get('content'), str):
+                # Native calls and signed blocks already carry their wire representation.
+                result.append(item)
+                continue
             actions = []
             visible_reasoning = (item.get("reasoning_content") or "") if include_reasoning else ""
             remaining = 4000
-            for ref in item.pop('_thinkflow_actions'):
-                if ref in by_ref:
-                    text = _file_action(by_ref[ref], remaining, redact)
-                    if text and len(text) <= remaining and text not in visible_reasoning and redact(text) == text:
-                        actions.append(text)
-                        remaining -= len(text)
+            for row in refs:
+                ref = row.partition(' ')[0]
+                if ref not in by_ref:
+                    continue
+                record = by_ref[ref]
+                budget = remaining + _body_credit(record, paired)
+                text = _file_action(record, budget, redact)
+                if text and len(text) <= budget and text not in visible_reasoning and redact(text) == text:
+                    actions.append(text)
+                    remaining = budget - len(text)
             item['content'] = ''.join(actions) + item['content']
         result.append(item)
     return result
@@ -76,9 +146,9 @@ def project_read_results(messages: list[dict], complete_reads: dict[str, int], *
         if item.get('_thinkflow_writes'):
             spans.extend(item['_thinkflow_writes'])
             spans.sort(key=lambda s: s['start'])
-        if identifier in complete_reads and content.startswith('[THINKFLOW RECEIPT '):
+        if identifier in complete_reads and receipt_header(content).get('status') == 'success':
             start = content.find('\n') + 1
-            if start and 'status="success"' in content[:start]:
+            if start:
                 spans.insert(0, {'id': identifier, 'start': start,
                                  'end': start + complete_reads[identifier]})
         if not spans:
@@ -95,7 +165,8 @@ def project_read_results(messages: list[dict], complete_reads: dict[str, int], *
                 # Different tag spelling or a vanished source keeps the full body.
                 tool = span['tool']
                 body = payload.removeprefix('>\n').removesuffix(f'\n</{tool}>')
-                command = f'<tf-{tool} id="{span["id"]}" path="{span["path"]}">{body}</tf-{tool}>'
+                args = _file_args(span['id'], span['path'], span.get('need_result'), span.get('match'))
+                command = f'<tf-{tool} {args}>{body}</tf-{tool}>'
                 # The matching call normally belongs to the most recent turn.
                 omit = any(command in text for text in reversed(command_text))
                 if omit and counts is not None:

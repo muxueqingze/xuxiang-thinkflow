@@ -22,6 +22,16 @@ def receipt(identifier, payload, status='success'):
 
 
 class MessageProjectionTests(unittest.TestCase):
+    def test_native_receipt_delivery_and_status_do_not_depend_on_attribute_order(self):
+        for status in ("success", "failed"):
+            result = (f'[THINKFLOW RECEIPT id="reader" tool="read" evidence_ref="receipt:4" '
+                      f'status="{status}" truncated="false"]\nstatus="success"')
+            message = {"role": "tool", "tool_call_id": "reader", "content": result}
+            delivered = set()
+            projected = project_messages([message], "anthropic", delivered_reads=delivered)
+            self.assertEqual(delivered, {"reader"} if status == "success" else set())
+            self.assertEqual(projected[0]["content"][0]["is_error"], status != "success")
+
     def test_native_fields_survive_and_foreign_reasoning_stays_in_history(self):
         anthropic = [{'role': 'assistant', 'content': [
             {'type': 'thinking', 'thinking': 'private', 'signature': 'signed-by-provider'},

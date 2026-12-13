@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import httpx
 
@@ -59,12 +58,25 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, stream=streams[len(requests) - 1])
 
         client = httpx.AsyncClient(base_url='https://fixture.invalid', transport=httpx.MockTransport(reply))
-        with patch.object(AgentLoop, '_new_http_client', return_value=client):
-            agent = AgentLoop(AgentConfig(cwd=directory, provider=ProviderConfig(
-                model='fixture', format=protocol, max_tokens=1024), max_auto_continues=max_auto_continues,
-                max_retries=0, require_final_response=require_final_response), event_sink=events.append)
+        agent = AgentLoop(AgentConfig(cwd=directory, provider=ProviderConfig(
+            model='fixture', format=protocol, max_tokens=1024), max_auto_continues=max_auto_continues,
+            max_retries=0, require_final_response=require_final_response), event_sink=events.append)
+        agent.client = client
         self.addAsyncCleanup(agent.close)
         return agent, requests, events
+
+    async def test_failed_lookup_does_not_override_the_provider_stop(self):
+        for finish in ("refusal", "content_filter", "pause_turn", "model_context_window_exceeded", "length"):
+            with self.subTest(finish=finish):
+                wire = Stream(choice({"content": '<tf-read id="1" path="missing" />'}),
+                              choice({}, finish), "[DONE]")
+                agent, requests, _ = self.scripted(wire, Stream(choice({"content": "unexpected"}, "stop"), "[DONE]"))
+                await agent.run("Read.")
+                self.assertEqual(len(requests), 1)
+                self.assertEqual([r.status for r in agent.context.records], ["failed"])
+                expected = "max_auto_continues" if finish in ("length", "model_context_window_exceeded") else "error"
+                self.assertEqual(agent.stopped_reason, expected)
+                self.assertIsNone(agent.last_answer)
 
     async def test_disconnect_after_tool_finish_returns_one_receipt_then_short_answer(self):
         tool = Stream(native_write('tool_calls'), httpx.RemoteProtocolError('lost trailer'))
@@ -290,7 +302,10 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
         suffix = '\nThe closing tag is </｜ DSML ｜  calls >. <tf-read id="99" path="example"/>  '
         mixed = {'content': DSML_SPACED_PWD + suffix}
         broken = DSML_SPACED_PWD.replace('invoke   name', 'invoke broken') + suffix
-        for frames, visible in (([choice(mixed), choice(real, 'tool_calls')], suffix),
+        from src.context import LEDGER_HEADER
+        literal = {'content': DSML_SPACED_PWD + LEDGER_HEADER}
+        for frames, visible in (([choice(literal), choice(real, 'tool_calls')], LEDGER_HEADER),
+                                ([choice(mixed), choice(real, 'tool_calls')], suffix),
                                 ([choice(real), choice(mixed, 'tool_calls')], suffix),
                                 ([choice(real), choice({'content': broken}, 'tool_calls')], broken)):
             agent, requests, events = self.scripted(Stream(*frames), Stream(choice({'content': 'Done.'}, 'stop')))
@@ -366,6 +381,55 @@ class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(requests), 3)
                 for name in ('a', 'b'):
                     self.assertEqual(Path(agent.config.cwd, name + '.txt').read_bytes(), name.upper().encode())
+
+    async def test_partial_observation_prefix_stays_before_later_tools(self):
+        write = '<tf-write id="1" path="result.txt">saved</tf-write>'
+        for first in (Stream(choice({'content': '当前'}), choice({'reasoning_content': write}, 'stop')),
+                      Stream(choice({'content': '当前'}), native_write('tool_calls')),
+                      Stream(choice({'content': '当前<tf-read id="1" path="missing"/>完成'}, 'stop'))):
+            agent, requests, events = self.scripted(first, Stream(choice({'content': 'Done.'}, 'stop')),
+                                                     max_auto_continues=1)
+            await agent.run('Report after the operation.')
+            self.assertEqual(len(requests), 2)
+            self.assertEqual(agent.last_answer, 'Done.')
+            self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'), '当前Done.')
+            kinds = [e['type'] for e in events]
+            self.assertLess(kinds.index('text_delta'), kinds.index('tool_started'))
+
+    async def test_interrupted_private_cursor_is_not_part_of_the_next_answer(self):
+        partial = '当前 ThinkFlow 起始戳记：218\nrequest:11'
+        for reason in ("refusal", "length"):
+            with self.subTest(reason=reason):
+                a, _, events = self.scripted(Stream(choice({"content": partial}), choice({}, reason)),
+                                              Stream(choice({"content": "Done."}, "stop")), max_auto_continues=1)
+                await a.run("Continue.")
+                self.assertNotIn("起始戳记", "".join(e["text"] for e in events if e["type"] == "text_delta"))
+                if reason == "length":
+                    self.assertEqual(a.last_answer, "Done.")
+
+    def test_quoted_provider_fragment_is_not_delivered_again(self):
+        from src.reply_delivery import ReplyDelivery
+        out = []
+        reply = ReplyDelivery(out.append)
+        reply.append("A", literal=True)
+        reply.feed(delta=reply.append("B"))
+        reply.flush()
+        self.assertEqual("".join(out), "AB")
+
+    async def test_partial_observation_prefix_survives_a_disconnect(self):
+        agent, _, events = self.scripted(Stream(choice({'content': '['}), httpx.ReadError('lost')),
+                                          Stream(choice({'content': 'link]'}, 'stop')), max_auto_continues=1)
+        await agent.run('Write [link].')
+        self.assertEqual(agent.last_answer, '[link]')
+        self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'text_delta'), '[link]')
+
+    async def test_last_turn_preserves_failed_verification_at_zero_budget(self):
+        agent, _, events = self.scripted(Stream(choice({'content': 'Done.'}, 'stop')))
+        agent.config.max_run_turns = 1
+        await agent.run('Write both files.', check_completion=lambda: 'Missing the second file.')
+        self.assertEqual(agent.stopped_reason, 'incomplete_response')
+        self.assertEqual(agent.last_error, 'Missing the second file.')
+        self.assertEqual(events[-1]['auto_continues'], 0)
 
     async def test_unsent_final_prompt_does_not_leak_into_next_task(self):
         agent, requests, _ = self.scripted(

@@ -71,7 +71,7 @@ class PromptCacheOptionsTests(unittest.IsolatedAsyncioTestCase):
                 field = 'prompt_cache_key' if protocol == 'openai' else 'cache_control'
                 expected = 'fixture' if protocol == 'openai' else {'type': 'ephemeral'}
                 self.assertEqual(first, {**await self.send_agent(default), field: expected})
-                agent.messages = agent._messages_with_current_runtime()
+                agent.messages = agent._messages_with_runtime_status()
                 agent.messages.extend([{'role': 'assistant', 'content': 'answer'}, {'role': 'user', 'content': 'next'}])
                 following = await self.send_agent(agent)
                 history = first.pop('messages')
@@ -97,7 +97,7 @@ class PromptCacheOptionsTests(unittest.IsolatedAsyncioTestCase):
                     agent.context.next_stamp = stamp
                     agent.messages.extend([{'role': 'assistant', 'content': 'Continuing.'},
                                            {'role': 'user', 'content': 'Next step.'}])
-                    agent.messages = agent._messages_with_current_runtime()
+                    agent.messages = agent._messages_with_runtime_status()
                     current = await self.send_agent(agent)
                     self.assertEqual(current['messages'][:len(first['messages'])], first['messages'])
                     history = json.dumps(current['messages'], ensure_ascii=False)
@@ -110,7 +110,7 @@ class PromptCacheOptionsTests(unittest.IsolatedAsyncioTestCase):
                 history = json.dumps(rebuilt['messages'], ensure_ascii=False)
                 self.assertEqual(history.count('Use contract A.'), 1)
                 self.assertEqual(history.count('[EXECUTION ENVIRONMENT]'), 1)
-                agent.messages = agent._messages_with_current_runtime()
+                agent.messages = agent._messages_with_runtime_status()
                 restored = self.agent({'provider': protocol})
                 restored.load_snapshot(json.loads(json.dumps(agent.to_snapshot())))
                 self.assertEqual(await self.send_agent(restored), rebuilt)
@@ -126,20 +126,20 @@ class PromptCacheOptionsTests(unittest.IsolatedAsyncioTestCase):
         agent.native_write_fallback = True
         plan = {'steps': [], 'explanation': '', 'context': {'summary': 'A'}}
         await agent._update_plan_tool(plan)
-        agent.messages = agent._messages_with_current_runtime()
+        agent.messages = agent._messages_with_runtime_status()
         initial = await self.send_agent(agent)
         await agent._update_plan_tool(dict(reversed(plan.items())))
         self.assertEqual(await self.send_agent(agent), initial)
         for summary in ('B', 'A'):
             await agent._update_plan_tool({**plan, 'context': {'summary': summary}})
-            agent.messages = agent._messages_with_current_runtime()
+            agent.messages = agent._messages_with_runtime_status()
             tail = (await self.send_agent(agent))['messages'][-1]['content']
             self.assertEqual(json.loads(tail.split('[CURRENT TASK PLAN]\n')[1])['context']['summary'], summary)
             self.assertNotIn('[EXECUTION ENVIRONMENT]', tail)
         agent.native_write_fallback = False
         agent.executor.cwd = str(Path(self.root) / 'next')
         await agent._update_plan_tool({**plan, 'context': {}})
-        agent.messages = agent._messages_with_current_runtime()
+        agent.messages = agent._messages_with_runtime_status()
         cleared = await self.send_agent(agent)
         tail = cleared['messages'][-1]['content']
         self.assertIn('[EXECUTION ENVIRONMENT]', tail)
@@ -155,14 +155,44 @@ class PromptCacheOptionsTests(unittest.IsolatedAsyncioTestCase):
             user_input = f'Process attachment {index}'
             agent.conversation.record_request(len(agent.messages), user_input, source)
             agent.messages.append({'role': 'user', 'content': user_input})
-            agent.messages = agent._messages_with_current_runtime()
+            agent.messages = agent._messages_with_runtime_status()
             body = await self.send_agent(agent)
             self.assertIn(f'tf-python 加 ref="request:{index}:input"', body['messages'][-1]['content'])
             agent.context.next_stamp += 1
-            agent.messages = agent._messages_with_current_runtime()
+            agent.messages = agent._messages_with_runtime_status()
             tail = (await self.send_agent(agent))['messages'][-1]['content']
             self.assertNotIn('tf-python 加 ref=', tail)
             self.assertEqual(agent.conversation.original_text(f'request:{index}:input'), source)
+
+    async def test_long_input_and_recovery_hints_follow_current_tool_permissions(self):
+        from src import ToolSpec
+        source = "Review.\n" + "原始附件" * 2600
+        for mode in ("off", "read-only", "override"):
+            with self.subTest(mode=mode):
+                agent = self.agent({'native_tools': []})
+                if mode == "override":
+                    agent.tool_registry.register(ToolSpec('python', 'format', {'properties': {
+                        'code': {'type': 'string'}}}), lambda _: None)
+                elif mode == "read-only":
+                    agent.config.security.read_only = True
+                else:
+                    agent.config.security.bash_policy = "off"
+                agent.conversation.record_request(0, "Review.", source, attachment_paths=("data.csv",))
+                agent.messages = [{'role':'user', 'content':source}]
+                agent._enable_native_write_fallback()
+                self.assertEqual(agent.native_write_fallback, mode != "read-only")
+                body = await self.send_agent(agent)
+                suffix = body["messages"][-1]["content"].removeprefix(source)
+                self.assertIn("request:1:input", suffix)
+                self.assertNotIn("tf-python", suffix)
+                self.assertNotIn("write/edit/bash", suffix)
+                agent.conversation.finish_attachments()
+                agent.conversation.record_request(1, "Continue.", "Continue.")
+                agent.messages.append({'role':'user', 'content':'Continue.'})
+                messages = (await self.send_agent(agent))['messages']
+                self.assertIn("request:1:input", messages[1]['content'])
+                self.assertNotIn("tf-python", messages[1]['content'])
+                self.assertEqual(agent.conversation.original_text('request:1:input'), source)
 
     async def test_selection_switch_and_explicit_clear_do_not_reuse_another_profile_key(self):
         settings = {'active_provider': 'group', 'providers': {

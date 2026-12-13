@@ -10,7 +10,7 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > Predictable tool calls do not have to interrupt model reasoning.
 
-**Development build 0.13.0-rc.1** · Continue a desktop session in an independent CLI branch. Follow an earlier request to archived tool outputs, set a working directory per command, and await host checks before delivery. [Candidate notes in Chinese](docs/unreleased.md)
+**Development build 0.13.0-rc.1** · Continue a desktop session in an independent CLI branch, recall a result by receipt number, and limit file tools to the current delivery targets with `security.write_roots`. See the [run budget and resume guide](docs/configuration.md#运行预算与接续), [10,000-row catalog trial](bench/workflows/README.md#万行清册和分阶段写入), and [candidate notes](docs/unreleased.md) in Chinese.
 
 **File edits** · Apply multiple replacements to one file in a single edit. Each match must be unique, observed and disjoint in the original version. A verified search hit supports an exact edit. SDK hosts can bind file conditions to a destination for a single run and check the final reply via `agent.last_answer`. [Examples and SDK extensions (Chinese)](docs/conditional-execution.md)
 

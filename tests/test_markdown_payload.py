@@ -71,6 +71,15 @@ class MarkdownPayloadTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FenceBoundaryTests(unittest.TestCase):
+    def test_non_command_slash_does_not_capture_the_following_command(self):
+        sample = "<tf-write/x>"
+        for parts in ([sample + COMMAND], list(sample + COMMAND)):
+            parser = StreamingParser(allow_legacy_tags=False)
+            visible = SafeTextStreamFilter(allow_legacy_tags=False)
+            self.assertEqual([c.id for piece in parts for c in parser.feed(piece)], ["1"])
+            self.assertIsNone(parser.flush())
+            self.assertEqual("".join(visible.feed(piece) for piece in parts) + visible.flush(), sample)
+
     def test_unfinished_open_tag_does_not_enable_top_level_fenced_example(self):
         gate = MarkdownFenceCommandGate()
         parser = StreamingParser(allow_legacy_tags=False)

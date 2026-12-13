@@ -1,8 +1,8 @@
 """Instance-scoped runtime events and the optional legacy terminal view."""
 
 from collections.abc import Callable
+from functools import partial
 
-from . import renderer
 from .text_filter import strip_command_blocks
 
 
@@ -34,18 +34,27 @@ class RuntimeView:
         self.plugin_tools = plugin_tools
 
     def __getattr__(self, name):
-        terminal_method = getattr(renderer, name)
+        # Terminal-only hooks remain replaceable by an embedding host.
+        if name == "flush_text" or name.startswith("render_"):
+            return partial(self._terminal, name)
+        raise AttributeError(name)
 
-        def render(*args, **kwargs):
-            if name == "render_text_chunk":
-                self.events.emit("text_delta", text=args[0], channel="text")
-            elif name == "render_error":
-                self.events.emit("error", error=str(args[0]))
-            elif name == "render_info":
-                self.events.emit("status_notice", message=str(args[0]))
-            if self.events.sink is None:
-                return terminal_method(*args, **kwargs)
-        return render
+    def _terminal(self, name, *args, **kwargs):
+        if self.events.sink is None:
+            from . import renderer
+            return getattr(renderer, name)(*args, **kwargs)
+
+    def render_text_chunk(self, text):
+        self.events.emit("text_delta", text=text, channel="text")
+        self._terminal("render_text_chunk", text)
+
+    def render_error(self, error):
+        self.events.emit("error", error=str(error))
+        self._terminal("render_error", error)
+
+    def render_info(self, message):
+        self.events.emit("status_notice", message=str(message))
+        self._terminal("render_info", message)
 
     def strip_command_blocks(self, text: str) -> str:
         return strip_command_blocks(text, allow_legacy_tags=self.allow_legacy_tags, plugin_tools=self.plugin_tools)

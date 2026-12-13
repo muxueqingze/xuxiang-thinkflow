@@ -19,22 +19,26 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
+from .agent_loop import AgentConfig
+from .executor import await_settled
 from .runtime import create_agent, resolve_system_prompt, build_agent_config
-from .provider import normalize_max_tokens, thinking_kind, thinking_setting, thinking_label, validate_thinking_budget
+from .provider import (DEEPSEEK_EFFORT_ALIASES, OPENAI_EFFORTS, thinking_choices, thinking_kind,
+                       thinking_setting, thinking_label, validate_thinking_budget)
 from .model_registry import merge_active_provider
-from .configuration import RUNTIME_CONFIG_FIELDS, validate_runtime_settings
+from .configuration import RUNTIME_CONFIG_FIELDS
 from .desktop_terminal import DesktopTerminals
 from .desktop_journal import pending_intents
 from .message_projection import project_reasoning
 from .desktop_receipts import receipt_view
 from .desktop_catalog import runtime_catalog, read_catalog_skill
-from .session import SessionStore
+from .session import SessionStore, append_journal, completed_intent, original_receipts
+from .workspace import WorkspaceView, valid_attachments
 from .workspace_git import git_diff, git_status
 
 
 DEFAULT_CONFIG = {
     "provider": "openai", "base_url": "", "api_path": "", "model": "", "api_key": "",
-    "max_tokens": None, "max_run_turns": 40, "max_run_seconds": 1800,
+    "max_tokens": None, "max_run_turns": AgentConfig.max_run_turns, "max_run_seconds": AgentConfig.max_run_seconds,
     "enable_native_tools": False,
     "use_builtin_system_prompt": True, "system_prompt": "",
     "security_profile": "balanced",
@@ -45,7 +49,13 @@ COMMAND_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 INPUT_PENDING = {"received", "queued"}
 INPUT_TERMINAL = {"completed", "awaiting_input", "failed", "cancelled", "interrupted"}
 WORKSPACE_TOOLS = {"git_status", "git_diff", "terminal_list", "terminal_create",
-                   "terminal_input", "terminal_resize", "terminal_close"}
+                   "terminal_input", "terminal_resize", "terminal_close", "workspace_files", "read_workspace_file",
+                   "workspace_changes", "workspace_diff", "revert_workspace_change"}
+
+
+# State written with the checkpoint must also be restored on a failed switch.
+_SESSION_FIELDS = ("title", "title_custom", "pinned", "archived", "transcript", "status", "last_error",
+                   "recovery", "input_commands", "queue_paused", "queue_pause_reason")
 
 
 class DesktopService:
@@ -55,23 +65,11 @@ class DesktopService:
         self.cwd = ""
         self.config = dict(DEFAULT_CONFIG)
         self.agent = None
-        self.store = None
-        self.session_id = ""
-        self.title = "新会话"
-        self.title_custom = False
-        self.pinned = False
-        self.archived = False
+        self._install_session("", None, {"title": "新会话"})
         self.navigation_warning = ""
-        self.transcript: list[dict] = []
-        self.status = "idle"
-        self.last_error = ""
         self.task: asyncio.Task | None = None
         self.pending_approval = None
         self.approval_future = None
-        self.recovery: list[dict] = []
-        self.active_intents: dict[str, dict] = {}
-        self._reply_index = None
-        self._last_event_state = 0.0
         self._shutdown = False
         self._secrets: set[str] = set()
         self._receipt_cache: dict[str, dict] = {}
@@ -79,13 +77,8 @@ class DesktopService:
         self.terminals = DesktopTerminals(self.emit, self._clean, self._secrets.copy)
         self.stream_id = uuid.uuid4().hex
         self.seq = 0
-        self.input_commands: list[dict] = []
-        self._durable_inputs: list[dict] = []
         self._unsaved_result = False
-        self.queue_paused = False
-        self.queue_pause_reason = ""
         self._input_lock = asyncio.Lock()
-        self._active_command = None
         self._closing = False
         self._workspace_mutating = False
 
@@ -121,13 +114,14 @@ class DesktopService:
     def _emit(self, event):
         self.seq += 1
         event = {**event, "stream_id": self.stream_id, "seq": self.seq, "session_id": self.session_id}
-        if event.get("type") == "state" and event.get("state"):
-            event["state"] = {**event["state"], "stream_id": self.stream_id, "seq": self.seq, "session_id": self.session_id}
+        if event["type"] == "state":
+            event["state"]["seq"] = self.seq
         self.emit(self._clean(event))
 
     def _publish_state(self):
-        self._emit({"type": "state", "state": self.state()})
-        return self.state()
+        state = self.state()
+        self._emit({"type": "state", "state": state})
+        return state
 
     def _require_idle(self):
         if self._workspace_mutating:
@@ -152,19 +146,7 @@ class DesktopService:
 
     def _journal(self, event, *, session_id=None):
         journal_path = self._session_path(session_id).with_suffix(".jsonl") if session_id else self.journal_path
-        journal_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = self._clean({"time": time.time(), **event})
-        with journal_path.open("a+b") as stream:
-            if stream.tell():
-                stream.seek(-1, os.SEEK_END)
-                if stream.read(1) != b"\n":
-                    stream.seek(0)
-                    committed_end = stream.read().rfind(b"\n") + 1
-                    stream.truncate(committed_end)
-                    stream.seek(0, os.SEEK_END)
-            stream.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
+        append_journal(journal_path, self._clean({"time": time.time(), **event}))
 
     def _save(self, *, history=False, incremental=False):
         if not self.agent or not self.store:
@@ -172,15 +154,9 @@ class DesktopService:
         self._assign_message_ids()
         snapshot = self.agent.to_snapshot()
         snapshot["desktop"] = {
-            "id": self.session_id, "cwd": self.cwd, "title": self.title,
-            "title_custom": self.title_custom,
-            "pinned": self.pinned, "archived": self.archived,
-            "updated_at": time.time(), "status": self.status,
-            "transcript": self.transcript, "recovery": self.recovery,
-            "last_error": self.last_error,
-            "input_commands": self.input_commands, "queue_paused": self.queue_paused,
-            "queue_pause_reason": self.queue_pause_reason,
+            "id": self.session_id, "cwd": self.cwd, "updated_at": time.time(),
             "stream_id": self.stream_id, "seq": self.seq,
+            **{name: getattr(self, name) for name in _SESSION_FIELDS},
         }
         self.store.save(self._clean_checkpoint(snapshot), history=history, incremental=incremental)
         self._durable_inputs = copy.deepcopy(self.input_commands)
@@ -243,17 +219,13 @@ class DesktopService:
             self.transcript[self._reply_index]["content"] += event.get("text", "")
             event = {**event, "message_id": self.transcript[self._reply_index]["id"]}
         if kind in ("tool_started", "tool_completed"):
-            intent_key = f"{event.get('channel', 'stream')}:{event.get('id', '')}"
+            # Intent first, result last. A crash between the two retains a
+            # pending operation with its receipt if it has already committed.
             if kind == "tool_started":
                 self._journal(event)
-                self.active_intents[intent_key] = event
-                self._save(incremental=True)
-            else:
-                # Snapshot must precede the completed journal marker: after a crash
-                # an extra unresolved intent is safer than losing a committed receipt.
-                self._save(incremental=True)
+            self._save(incremental=True)
+            if kind == "tool_completed":
                 self._journal(event)
-                self.active_intents.pop(intent_key, None)
         elif kind == "turn_finished":
             self._save(incremental=True)
         elif kind == "plan_updated":
@@ -270,7 +242,7 @@ class DesktopService:
             self._save()
         self._emit(event)
         if kind in ("plan_updated", "steering_applied"):
-            self._emit({"type": "state", "state": self.state()})
+            self._publish_state()
 
     async def _approval(self, tool, tool_input):
         request_id = uuid.uuid4().hex
@@ -278,7 +250,7 @@ class DesktopService:
         self.status = "approval"
         self.approval_future = asyncio.get_running_loop().create_future()
         self._emit({"type": "approval_required", **self.pending_approval})
-        self._emit({"type": "state", "state": self.state()})
+        self._publish_state()
         try:
             return await self.approval_future
         finally:
@@ -291,17 +263,15 @@ class DesktopService:
             return []
         result = []
         for path in self.session_root.glob("*.json"):
+            if not SESSION_ID.fullmatch(path.stem):
+                continue
             try:
                 data = SessionStore.inspect(path)
                 meta = data.get("desktop", {})
-                if meta.get("cwd") != self.cwd:
-                    continue
                 title = meta.get("title", "新会话")
-                if not isinstance(title, str):
-                    continue
-                updated_at = meta.get("updated_at", path.stat().st_mtime)
-                if (not SESSION_ID.fullmatch(path.stem) or isinstance(updated_at, bool)
-                        or not isinstance(updated_at, (int, float)) or not math.isfinite(updated_at)):
+                updated_at = meta.get("updated_at", data.get("mtime"))
+                if (meta.get("cwd") != self.cwd or not isinstance(title, str)
+                        or type(updated_at) not in (int, float) or not math.isfinite(updated_at)):
                     continue
                 result.append({"id": path.stem, "title": title,
                                "pinned": meta.get("pinned") is True,
@@ -323,8 +293,8 @@ class DesktopService:
             fields = ("id", "tool", "path", "dest", "status", "flow", "risk", "error",
                       "bytes_written", "output_summary", "content_hash", "exit_code",
                       "evidence_ref", "request_ref", "read_note", "truncated", "payload_clipped", "output_sizes")
-            ledger = [{name: (getattr(record, name, None)[:4000] if isinstance(getattr(record, name, None), str)
-                              else getattr(record, name, None)) for name in fields}
+            ledger = [{name: (value[:4000] if isinstance(value := getattr(record, name, None), str) else value)
+                       for name in fields}
                       for record in self.agent.context.records[-500:]]
             context = self.agent.message_stats()
             context["archived_records"] = self.agent.context.archived_records
@@ -363,8 +333,9 @@ class DesktopService:
             "transcript_window": {"total": len(self.transcript), "shown": len(visible_messages)},
             "context": context, "pending_approval": self.pending_approval,
             "thinking": {"kind": thinking_kind(provider), "setting": thinking_setting(provider),
-                         "label": thinking_label(provider), "output_limit": provider.max_tokens},
-            "task_plan": copy.deepcopy(getattr(self.agent, "task_plan", {"explanation": "", "steps": []})),
+                         "label": thinking_label(provider), "output_limit": provider.max_tokens,
+                         "choices": thinking_choices(provider), "deepseek_aliases": DEEPSEEK_EFFORT_ALIASES},
+            "task_plan": getattr(self.agent, "task_plan", {"explanation": "", "steps": []}),
             "plan_receipts": {key: self.agent.context.evidence_ref_for(key)
                               for step in getattr(self.agent, "task_plan", {}).get("steps", [])
                               for key in step.get("evidence", [])},
@@ -374,20 +345,15 @@ class DesktopService:
 
     @staticmethod
     def _validate_config(config):
-        validate_runtime_settings(config)
-        build_agent_config(config, system_prompt='', cwd='.')
+        provider = build_agent_config(config, system_prompt='', cwd='.').provider
         if config["provider"] not in ("openai", "anthropic"):
             raise ValueError("模型协议须为 openai 或 anthropic。")
         if config["security_profile"] not in ("balanced", "read-only", "open"):
             raise ValueError("无效权限模式。")
-        if config["thinking_mode"] not in ("disabled", "enabled") or config["reasoning_effort"] not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
-            raise ValueError("无效思考模式或推理强度。")
+        if config["reasoning_effort"] not in OPENAI_EFFORTS:
+            raise ValueError("无效推理强度。")
         if type(config['thinking_budget']) is not int or config['thinking_budget'] < 0:
             raise ValueError('思考预算须为非负整数。')
-        if type(config["stream_options_include_usage"]) is not bool:
-            raise ValueError("用量流选项须为布尔值。")
-        if type(config["use_builtin_system_prompt"]) is not bool:
-            raise ValueError("工程指引选项须为布尔值。")
         for field in ("base_url", "api_path", "model", "api_key", "system_prompt"):
             if not isinstance(config[field], str):
                 raise ValueError(f"{field} 须为文本。")
@@ -399,23 +365,22 @@ class DesktopService:
                 raise ValueError("端点不可包含查询参数或片段。")
         if config["api_path"] and (not config["api_path"].startswith("/") or config["api_path"].startswith("//")):
             raise ValueError("API 路径须以单个 / 开头。")
-        budget = normalize_max_tokens(config["max_tokens"])
+        budget = provider.max_tokens
         if config["provider"] == "anthropic" and budget is None:
             raise ValueError("Anthropic 必须设置正整数 max_tokens，不支持省略输出预算。")
         config["max_tokens"] = budget
         if config['provider'] == 'anthropic':
-            validate_thinking_budget(build_agent_config(config, system_prompt='', cwd='.').provider, config['thinking_budget'])
+            validate_thinking_budget(provider, config['thinking_budget'])
         for name, maximum in (("max_run_turns", 1000), ("max_run_seconds", 86400)):
             value = config[name]
             if value is None:
                 continue
+            # AgentConfig already checks the type and non-negative range.
             minimum = 0 if name == 'max_run_seconds' else 1
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not minimum <= value <= maximum:
+            if not minimum <= value <= maximum:
                 raise ValueError(f"{name} 须在 {minimum}–{maximum} 之间，或使用 null 取消限额。")
-            if name != "max_run_seconds" and int(value) != value:
-                raise ValueError(f"{name} 须为整数。")
 
-    async def configure(self, params):
+    async def configure(self, params, *, initial_dir=None):
         self._require_idle()
         candidate = dict(self.config)
         if params.get('replace_runtime_config'):
@@ -429,6 +394,9 @@ class DesktopService:
         if params.get("clear_api_key"):
             candidate["api_key"] = ""
         self._validate_config(candidate)
+        if initial_dir is not None:
+            initial_dir.mkdir(parents=True, exist_ok=True)
+            self.data_dir = initial_dir.resolve()
         if candidate.get("api_key"):
             self._secrets.add(candidate["api_key"])
         previous = self.config
@@ -442,6 +410,26 @@ class DesktopService:
             raise
         return self._publish_state()
 
+    def _install_session(self, session_id, store, meta, *, recovery=None):
+        """Apply session-local fields together on creation, restore and fork."""
+        self.store = store
+        self.session_id = session_id
+        self.title = meta.get("title", "恢复的会话")
+        self.title_custom = meta.get("title_custom") is True
+        self.pinned = meta.get("pinned") is True
+        self.archived = meta.get("archived") is True
+        self.transcript = copy.deepcopy(meta.get("transcript", []))
+        self._assign_message_ids()
+        self._reply_index = None
+        self.input_commands = self._load_inputs(meta)
+        self._durable_inputs = copy.deepcopy(self.input_commands)
+        self.queue_paused = meta.get("queue_paused") is True
+        self.queue_pause_reason = str(meta.get("queue_pause_reason", ""))
+        self.recovery = recovery or []
+        self.status = ("error" if self.recovery else
+                       "awaiting_input" if meta.get("status") == "awaiting_input" else "idle")
+        self.last_error = "上次执行意外中断。请核对实际文件后继续，不会自动重放操作。" if self.recovery else ""
+
     async def _new_session(self, *, snapshot=None, transcript=None):
         if not self.cwd:
             raise ValueError("请先选择工作区。")
@@ -450,24 +438,8 @@ class DesktopService:
         if snapshot is not None:
             snapshot = {**snapshot, "session_id": session_id}
         await self._replace_agent(snapshot, close_previous=False, output_dir=store.output_dir)
-        self.session_id = session_id
-        self.store = store
-        self.transcript = copy.deepcopy(transcript or [])
-        self._assign_message_ids()
-        self.input_commands = []
-        self._durable_inputs = []
-        self.queue_paused = False
-        self.queue_pause_reason = ""
-        self._active_command = None
-        self.title = "新会话" if not transcript else self.title + " · 分支"
-        self.title_custom = False
-        self.pinned = False
-        self.archived = False
-        self.status = "idle"
-        self.last_error = ""
-        self.recovery = []
-        self.active_intents = {}
-        self._reply_index = None
+        self._install_session(session_id, store, {
+            "title": self.title + " · 分支" if transcript else "新会话", "transcript": transcript or []})
         self._attach_change_store()
         self._save()
 
@@ -476,21 +448,14 @@ class DesktopService:
         pending = pending_intents(journal_path)
         if pending and snapshot is None:
             snapshot = SessionStore(str(journal_path.with_suffix(".json")), cwd=self.cwd).load()
-        if snapshot is not None:
-            receipts = {}
-            for record in snapshot.get("context", {}).get("records", []):
-                if record.get("status") != "skipped":
-                    receipts.setdefault(record["id"], record)
-            fingerprints = snapshot.get("command_fingerprints", {})
+        if pending:
+            receipts = original_receipts(snapshot)
             for key, event in list(pending.items()):
-                receipt = receipts.get(event.get("id"), {})
-                # Agent receipts precede completion appends. UI reverts have no
-                # ledger receipt; cancelled/unknown results still need review.
-                if (event.get("type") == "tool_started" and event.get("channel") in ("text", "native", "refresh", "delivery")
-                        and receipt.get("status") in ("success", "failed", "conflict")
-                        and fingerprints.get(event.get("id")) == event.get("input_hash")):
-                    self._journal({**event, "type": "tool_completed", "status": receipt["status"]},
-                                  session_id=session_id)
+                # UI reverts do not share the agent's receipt IDs.
+                if event.get("channel") not in ("text", "native", "refresh", "delivery"):
+                    continue
+                if completed := completed_intent(snapshot, event, receipts.get(event.get("id"))):
+                    self._journal(completed, session_id=session_id)
                     del pending[key]
         return list(pending.values())
 
@@ -510,21 +475,8 @@ class DesktopService:
                        or not 0 <= item.get("answer_start", 0) <= len(item["content"]) for item in transcript)):
             raise ValueError("会话显示记录损坏；原文件仍保留在本机。")
         recovery = self._unresolved_intents(session_id, snapshot=data)
-        inputs = self._load_inputs(meta)
         await self._replace_agent(data, close_previous=False, output_dir=store.output_dir)
-        self.store = store
-        self.session_id = session_id
-        self.title = meta.get("title", "恢复的会话")
-        self.title_custom = meta.get("title_custom") is True
-        self.pinned = meta.get("pinned") is True
-        self.archived = meta.get("archived") is True
-        self.transcript = copy.deepcopy(meta.get("transcript", []))
-        self._assign_message_ids()
-        self.input_commands = inputs
-        self._durable_inputs = copy.deepcopy(self.input_commands)
-        self.queue_paused = meta.get("queue_paused") is True
-        self.queue_pause_reason = str(meta.get("queue_pause_reason", ""))
-        self._active_command = None
+        self._install_session(session_id, store, meta, recovery=recovery)
         changed = False
         for item in self.input_commands:
             if item["status"] == "running":
@@ -536,12 +488,6 @@ class DesktopService:
         if changed or any(item["status"] in INPUT_PENDING for item in self.input_commands):
             self.queue_paused = True
             self.queue_pause_reason = "会话已恢复，请核对上次执行并手动继续队列。"
-        self.recovery = recovery
-        self.active_intents = {}
-        self.status = ("error" if self.recovery else
-                       "awaiting_input" if meta.get("status") == "awaiting_input" else "idle")
-        self.last_error = "上次执行意外中断。请核对实际文件后继续，不会自动重放操作。" if self.recovery else ""
-        self._reply_index = None
         self._attach_change_store()
         if changed:
             self._save()
@@ -551,9 +497,7 @@ class DesktopService:
         self._require_idle()
         if self._unsaved_result:
             self._save()
-        runtime_fields = ("agent", "store", "session_id", "title", "title_custom", "pinned", "archived",
-                          "transcript", "status", "last_error", "recovery", "active_intents", "_reply_index",
-                          "input_commands", "_durable_inputs", "queue_paused", "queue_pause_reason", "_active_command")
+        runtime_fields = ("agent", "store", "session_id", "_reply_index", "_durable_inputs", *_SESSION_FIELDS)
         previous_runtime = {name: getattr(self, name) for name in runtime_fields}
         previous_agent = self.agent
         try:
@@ -589,16 +533,16 @@ class DesktopService:
         self.cwd = str(path.resolve())
         changed = os.path.normcase(previous_cwd) != os.path.normcase(self.cwd)
         self.navigation_warning = ""
-        sessions = [item for item in self.sessions() if not item["archived"]]
-        preferred = params.get("session_id")
-        candidates = [item["id"] for item in sessions]
-        if preferred in candidates:
-            candidates.remove(preferred)
-            candidates.insert(0, preferred)
-        elif preferred:
-            self.navigation_warning = ("上次会话已归档、丢失或无法读取，已恢复其他可用会话。" if candidates
-                                       else "上次会话已归档、丢失或无法读取，已新建会话。")
         try:
+            sessions = [item for item in self.sessions() if not item["archived"]]
+            preferred = params.get("session_id")
+            candidates = [item["id"] for item in sessions]
+            if preferred in candidates:
+                candidates.remove(preferred)
+                candidates.insert(0, preferred)
+            elif preferred:
+                self.navigation_warning = ("上次会话已归档、丢失或无法读取，已恢复其他可用会话。" if candidates
+                                           else "上次会话已归档、丢失或无法读取，已新建会话。")
             for identifier in candidates:
                 try:
                     return await self._switch_session(resume_id=identifier, workspace_changed=changed)
@@ -668,10 +612,7 @@ class DesktopService:
                     or not isinstance(item.get("prompt"), str) or len(item["prompt"]) > 200000
                     or not re.fullmatch(r"[a-f0-9]{64}", str(item.get("content_hash", "")))):
                 raise ValueError("输入回执记录损坏。")
-            attachments = item.get("attachments", [])
-            if (not isinstance(item.get("attachment_context", ""), str) or not isinstance(attachments, list)
-                    or len(attachments) > 8 or any(not isinstance(part, dict) or set(part) != {"path", "revision"}
-                        or not isinstance(part["path"], str) or not isinstance(part["revision"], str) for part in attachments)
+            if (not isinstance(item.get("attachment_context", ""), str) or not valid_attachments(item.get("attachments", []))
                     or any(isinstance(item.get(field), bool) or not isinstance(item.get(field), (int, float))
                            or not math.isfinite(item[field]) for field in ("created_at", "updated_at"))):
                 raise ValueError("输入回执记录损坏。")
@@ -680,13 +621,11 @@ class DesktopService:
 
     def _input_receipt(self, item):
         fields = ("id", "prompt", "status", "created_at", "updated_at", "content_hash", "attachments", "error", "delivery")
-        return self._clean({field: copy.deepcopy(item[field]) for field in fields if field in item})
+        return self._clean({field: item[field] for field in fields if field in item})
 
     @staticmethod
     def _transition_input(item, status, **fields):
-        now = time.time()
-        item.update(status=status, updated_at=now, **fields)
-        item.setdefault("lifecycle", []).append({"status": status, "time": now})
+        item.update(status=status, updated_at=time.time(), **fields)
 
     def _find_input(self, command_id, items=None):
         if not isinstance(command_id, str) or not COMMAND_ID.fullmatch(command_id):
@@ -730,9 +669,7 @@ class DesktopService:
             existing = self._find_input(command_id)
             self._validate_prompt(prompt)
             attachments = params.get("attachments", [])
-            if (not isinstance(attachments, list) or len(attachments) > 8
-                    or any(not isinstance(item, dict) or set(item) != {"path", "revision"}
-                           or not isinstance(item["path"], str) or not isinstance(item["revision"], str) for item in attachments)):
+            if not valid_attachments(attachments):
                 raise ValueError("附件须为最多 8 个 path/revision 对象。")
             delivery = params.get('delivery', 'follow_up')
             if delivery not in ('follow_up', 'steer'):
@@ -754,17 +691,14 @@ class DesktopService:
                 raise ValueError("待发送队列最多 20 项。")
             attachment_context = ""
             if attachments:
-                from .workspace import WorkspaceView
                 view = WorkspaceView(self.cwd, executor=getattr(self.agent, "executor", None))
                 attachment_context = await asyncio.to_thread(view.prepare_attachments, attachments)
                 self._require_input_target(params.get("session_id"))
             now = time.time()
             item = {"id": command_id, "prompt": prompt, "attachments": copy.deepcopy(attachments),
                     "attachment_context": attachment_context, "content_hash": fingerprint,
-                    **delivery_fields,
-                    "status": "queued", "created_at": now, "updated_at": now,
-                    "lifecycle": [{"status": "received", "time": now}, {"status": "queued", "time": now}]}
-            previous = (copy.deepcopy(self.input_commands), self.queue_paused, self.queue_pause_reason)
+                    **delivery_fields, "status": "queued", "created_at": now, "updated_at": now}
+            previous = (self.input_commands, self.queue_paused, self.queue_pause_reason)
             if answering:
                 position = next((i for i, queued in enumerate(self.input_commands)
                                  if queued["status"] in INPUT_PENDING), len(self.input_commands))
@@ -773,9 +707,9 @@ class DesktopService:
             else:
                 self.input_commands = [*self.input_commands, item]
             self._persist_inputs(previous)
-            self._emit({"type": "state", "state": self.state()})
+            state = self._publish_state()
             self._schedule_queue()
-            return {"receipt": self._input_receipt(item), "state": self.state()}
+            return {"receipt": self._input_receipt(item), "state": state}
 
     @staticmethod
     def _input_prompt(command):
@@ -792,7 +726,6 @@ class DesktopService:
                         if item['status'] in INPUT_PENDING and item.get('delivery') == 'steer']
             for item in commands:
                 if item.get('attachments'):
-                    from .workspace import WorkspaceView
                     view = WorkspaceView(self.cwd, executor=self.agent.executor)
                     await asyncio.to_thread(view.grant_attachment_baselines, item['attachments'])
             # The shared loop admits these messages and emits steering_applied in
@@ -810,7 +743,7 @@ class DesktopService:
     def _begin_run(self, prompt, command=None):
         self._require_run_config()
         previous = (self.transcript, self.title, self.status, self.last_error, self._reply_index,
-                    copy.deepcopy(self.input_commands), self._active_command)
+                    copy.deepcopy(self.input_commands))
         message = {"id": uuid.uuid4().hex, "role": "user", "content": prompt}
         if command and command.get("attachments"):
             message["attachments"] = copy.deepcopy(command["attachments"])
@@ -820,12 +753,11 @@ class DesktopService:
         self.status, self.last_error, self._reply_index = "running", "", None
         if command:
             self._transition_input(command, "running")
-            self._active_command = command["id"]
         try:
             self._save()
         except Exception:
             (self.transcript, self.title, self.status, self.last_error, self._reply_index,
-             self.input_commands, self._active_command) = previous
+             self.input_commands) = previous
             raise
 
     async def _queue_worker(self):
@@ -839,14 +771,23 @@ class DesktopService:
                 self.queue_paused = True
                 self.queue_pause_reason = "启动或保存失败，请修复后手动继续队列。"
                 self.last_error, self.status = f"输入未启动：{exc}", "error"
-                self._emit({"type": "state", "state": self.state()})
+                self._publish_state()
                 break
-            self._emit({"type": "state", "state": self.state()})
+            self._publish_state()
             prompt = self._input_prompt(command)
             await self._run(prompt, command_id=command["id"])
 
-    async def update_input(self, params):
+    @contextlib.asynccontextmanager
+    async def _session_input(self):
+        """Controls belong to the session visible before waiting on attachment I/O."""
+        store = self.store
         async with self._input_lock:
+            if self.store is not store:
+                raise ValueError("当前会话已切换，请在原会话重试。")
+            yield
+
+    async def update_input(self, params):
+        async with self._session_input():
             item = self._find_input(params.get("command_id"))
             if not item or item["status"] not in INPUT_PENDING:
                 raise ValueError("只能修改或移除尚未运行的输入。")
@@ -862,24 +803,23 @@ class DesktopService:
                 self._transition_input(item, "cancelled", error="用户移除了尚未执行的输入。")
             item["updated_at"] = time.time()
             self._persist_inputs(previous)
-            self._emit({"type": "state", "state": self.state()})
-            return self.state()
+            return self._publish_state()
 
     async def set_queue_paused(self, paused):
-        async with self._input_lock:
+        async with self._session_input():
             if not self.agent:
                 raise ValueError("请先选择工作区。")
             if not paused:
                 self._require_input_target(self.session_id)
                 self._require_run_config()
-            previous = (copy.deepcopy(self.input_commands), self.queue_paused, self.queue_pause_reason)
+            previous = (self.input_commands, self.queue_paused, self.queue_pause_reason)
             self.queue_paused = paused
             self.queue_pause_reason = "用户已暂停队列；当前执行继续，后续输入等待。" if paused else ""
             self._persist_inputs(previous)
-            self._emit({"type": "state", "state": self.state()})
+            state = self._publish_state()
             if not paused:
                 self._schedule_queue()
-            return self.state()
+            return state
 
     def get_input_receipt(self, params):
         identifier = params.get("session_id")
@@ -898,7 +838,6 @@ class DesktopService:
             if command_id:
                 command = self._find_input(command_id)
                 if command.get("attachments"):
-                    from .workspace import WorkspaceView
                     view = WorkspaceView(self.cwd, executor=getattr(self.agent, "executor", None))
                     await asyncio.to_thread(view.grant_attachment_baselines, command["attachments"])
             options = {}
@@ -951,7 +890,6 @@ class DesktopService:
             self._transition_input(item, outcome)
             if self.last_error:
                 item["error"] = self.last_error
-        self._active_command = None
         # An undelivered correction belongs to the run that just ended, not
         # to some later task. Keep it at its original place in the queue.
         for item in self.input_commands:
@@ -967,10 +905,121 @@ class DesktopService:
             self.queue_pause_reason = "执行结果未成功保存，请核对本机记录后继续。"
             for item in active_inputs:
                 self._transition_input(item, "interrupted", error=self.last_error)
-        self._emit({"type": "state", "state": self.state()})
+        self._publish_state()
         self._emit({"type": "run_finished", "status": self.status, "error": self.last_error})
         if not command_id and not self.queue_paused:
             asyncio.get_running_loop().call_soon(self._schedule_queue)
+
+    async def _workspace_action(self, method, params):
+        if not self.cwd:
+            raise ValueError("请先选择工作区。")
+        if method == "git_status":
+            return self._clean(await asyncio.to_thread(git_status, self.cwd))
+        if method == "git_diff":
+            return self._clean(await asyncio.to_thread(git_diff, self.cwd, params.get("path"), params.get("staged", False)))
+        if method == "terminal_list":
+            return self.terminals.list()
+        if method == "terminal_create":
+            return await self.terminals.create(self.cwd, params.get("cols", 80), params.get("rows", 24))
+        identifier = params.get("id")
+        if method == "terminal_input":
+            return await self.terminals.input(identifier, params.get("data"))
+        if method == "terminal_resize":
+            return await self.terminals.resize(identifier, params.get("cols"), params.get("rows"))
+        if method == "terminal_close":
+            return await self.terminals.close(identifier)
+        executor = getattr(self.agent, "executor", None)
+        if method in ("workspace_files", "read_workspace_file"):
+            view = WorkspaceView(self.cwd, executor=executor)
+            if method == "workspace_files":
+                return await asyncio.to_thread(view.files, params.get("path", ""), params.get("query", ""))
+            return await asyncio.to_thread(view.read_file, params.get("path", ""))
+        change_store = getattr(executor, "change_store", None)
+        if not change_store:
+            raise ValueError("请先选择工作区。")
+        if method == "workspace_changes":
+            return {"changes": await asyncio.to_thread(change_store.list_changes)}
+        if method == "workspace_diff":
+            return await asyncio.to_thread(change_store.diff, params.get("change_id"))
+        if method != "revert_workspace_change":
+            raise ValueError(f"未知工作区操作：{method}")
+        async with self._session_input():
+            self._require_idle()
+            if self.config["security_profile"] == "read-only":
+                raise ValueError("只读模式不可恢复文件。")
+            self._workspace_mutating = True
+            try:
+                return await self._revert_change(change_store, params)
+            finally:
+                self._workspace_mutating = False
+
+    async def _revert_change(self, change_store, params):
+        previous_changes = await asyncio.to_thread(change_store.change_ids)
+        intent = {"channel": "ui", "id": uuid.uuid4().hex, "tool": "revert",
+                  "path": f"文件变更 {params.get('change_id', '')}"}
+        self._journal({"type": "tool_started", **intent})
+        try:
+            work = asyncio.create_task(asyncio.to_thread(
+                change_store.revert, params.get("change_id"), params.get("expected_revision")))
+            result, cancelled = await await_settled(work)
+            self._save()
+            self._journal({"type": "tool_completed", "status": "success", "change_id": result.get("id", ""), **intent})
+        except Exception:
+            definitely_unstarted = False
+            try:
+                current_changes = await asyncio.to_thread(change_store.change_ids)
+                definitely_unstarted = not (current_changes - previous_changes)
+            except OSError:
+                pass
+            if definitely_unstarted:
+                self._journal({"type": "tool_completed", "status": "failed", **intent})
+                raise
+            self.recovery = self._unresolved_intents()
+            self.queue_paused = True
+            self.queue_pause_reason = "文件恢复结果尚未确认，请核对文件后继续。"
+            self.status = "error"
+            self.last_error = "文件恢复未完成或回执未保存，请核对实际文件。"
+            with contextlib.suppress(Exception):
+                self._save()
+            self._publish_state()
+            raise
+        if cancelled:
+            raise asyncio.CancelledError
+        return {"change": result, "changes": await asyncio.to_thread(change_store.list_changes)}
+
+    def _fork_cli_session(self, params):
+        self._require_idle()
+        self._require_input_target(params.get("session_id"), archived_allowed=True)
+        if self.recovery or pending_intents(self.journal_path):
+            raise ValueError("请先核对未确认的执行。")
+        # Even a pre-upgrade CLI may now autosave without touching the
+        # desktop session. Only the runtime snapshot crosses this boundary.
+        destination = SessionStore(cwd=self.cwd)
+        state = self._clean(self.agent.to_snapshot())
+        # The receiving CLI can predate source-bound reasoning.
+        state["messages"] = project_reasoning(state["messages"], None)
+        branch, snapshot = destination.fork_archive(state)
+        branch.save(snapshot, history=False)
+        return {"command": f"/resume {branch.path}"}
+
+    def _export_session(self):
+        content = [f"# {self.title}", f"工作区：{self.cwd}"]
+        for message in self.transcript:
+            label = "用户" if message["role"] == "user" else "续想"
+            content += [f"\n## {label}", message["content"]]
+        content.append("\n## 执行账本（保留的回执，已整理的输出见索引）\n")
+        for record in self.agent.context.records if self.agent else ():
+            content.append(f"- {record.evidence_ref} · {record.request_ref or '未关联'} · #{record.id} · {record.tool} · {record.status}"
+                           f" · {record.path or ''} {record.read_note}".rstrip())
+        if self.agent and self.agent.outputs.entries:
+            content.append("\n## 完整工具输出（本地文件索引）\n")
+            for ref, original in self.agent.context.output_index.items():
+                metadata = self.agent.outputs.entries[original]
+                content.append(f"- {ref} · {metadata['chars']} 字符 · {self.agent.outputs.path_for(original)}")
+        markdown = self._clean("\n\n".join(content))
+        if len(markdown) > 16000000:
+            raise ValueError("该会话超过单次导出上限；完整记录仍保留在本机数据目录中。")
+        return {"markdown": markdown}
 
     async def dispatch(self, method, params=None):
         params = {} if params is None else params
@@ -985,13 +1034,7 @@ class DesktopService:
             initial_config = params.get("config", {})
             if not isinstance(initial_config, dict):
                 raise ValueError("配置须为对象。")
-            candidate = {**DEFAULT_CONFIG, **{k: v for k, v in initial_config.items()
-                                            if k in DEFAULT_CONFIG or k in RUNTIME_CONFIG_FIELDS}}
-            self._validate_config(candidate)
-            data_dir.mkdir(parents=True, exist_ok=True)
-            self.data_dir = data_dir.resolve()
-            await self.configure(initial_config)
-            return self.state()
+            return await self.configure(initial_config, initial_dir=data_dir)
         if not self.data_dir:
             raise ValueError("请先初始化服务。")
         if method == "get_state":
@@ -1023,78 +1066,11 @@ class DesktopService:
         if method in ("resume_queue", "pause_queue"):
             return await self.set_queue_paused(method == "pause_queue")
         if method in WORKSPACE_TOOLS:
-            if not self.cwd:
-                raise ValueError("请先选择工作区。")
-            if method == "git_status":
-                return self._clean(await asyncio.to_thread(git_status, self.cwd))
-            if method == "git_diff":
-                return self._clean(await asyncio.to_thread(git_diff, self.cwd, params.get("path"), params.get("staged", False)))
-            if method == "terminal_list":
-                return self.terminals.list()
-            if method == "terminal_create":
-                return await self.terminals.create(self.cwd, params.get("cols", 80), params.get("rows", 24))
-            identifier = params.get("id")
-            if method == "terminal_input":
-                return await self.terminals.input(identifier, params.get("data"))
-            if method == "terminal_resize":
-                return await self.terminals.resize(identifier, params.get("cols"), params.get("rows"))
-            return await self.terminals.close(identifier)
-        if method in ("workspace_files", "read_workspace_file"):
-            if not self.cwd:
-                raise ValueError("请先选择工作区。")
-            from .workspace import WorkspaceView
-            view = WorkspaceView(self.cwd, executor=getattr(self.agent, "executor", None))
-            if method == "workspace_files":
-                return await asyncio.to_thread(view.files, params.get("path", ""), params.get("query", ""))
-            return await asyncio.to_thread(view.read_file, params.get("path", ""))
+            return await self._workspace_action(method, params)
         if method in ("model_probe", "model_catalog"):
             self._require_idle()
             from .provider_diagnostics import probe, catalog
             return self._clean(await (probe if method == "model_probe" else catalog)(dict(self.config)))
-        if method in ("workspace_changes", "workspace_diff", "revert_workspace_change"):
-            change_store = getattr(getattr(self.agent, "executor", None), "change_store", None)
-            if not change_store:
-                raise ValueError("请先选择工作区。")
-            if method == "workspace_changes":
-                return {"changes": await asyncio.to_thread(change_store.list_changes)}
-            if method == "workspace_diff":
-                return await asyncio.to_thread(change_store.diff, params.get("change_id"))
-            async with self._input_lock:
-                self._require_idle()
-                if self.config["security_profile"] == "read-only":
-                    raise ValueError("只读模式不可恢复文件。")
-                self._workspace_mutating = True
-                try:
-                    previous_changes = {item["id"] for item in await asyncio.to_thread(change_store.list_changes)}
-                    intent = {"channel": "ui", "id": uuid.uuid4().hex, "tool": "revert",
-                              "path": f"文件变更 {params.get('change_id', '')}"}
-                    self._journal({"type": "tool_started", **intent})
-                    try:
-                        result = await asyncio.to_thread(change_store.revert, params.get("change_id"), params.get("expected_revision"))
-                        self._save()
-                        self._journal({"type": "tool_completed", "status": "success", "change_id": result.get("id", ""), **intent})
-                    except Exception:
-                        definitely_unstarted = False
-                        try:
-                            current_changes = await asyncio.to_thread(change_store.list_changes)
-                            definitely_unstarted = not any(item["id"] not in previous_changes for item in current_changes)
-                        except Exception:
-                            pass
-                        if definitely_unstarted:
-                            self._journal({"type": "tool_completed", "status": "failed", **intent})
-                            raise
-                        self.recovery = self._unresolved_intents()
-                        self.queue_paused = True
-                        self.queue_pause_reason = "文件恢复结果尚未确认，请核对文件后继续。"
-                        self.status = "error"
-                        self.last_error = "文件恢复未完成或回执未保存，请核对实际文件。"
-                        with contextlib.suppress(Exception):
-                            self._save()
-                        self._emit({"type": "state", "state": self.state()})
-                        raise
-                    return {"change": result, "changes": await asyncio.to_thread(change_store.list_changes)}
-                finally:
-                    self._workspace_mutating = False
         if method == "configure":
             return await self.configure(params)
         if method == "open_workspace":
@@ -1111,19 +1087,7 @@ class DesktopService:
                 raise ValueError("请先恢复会话并核对未确认执行。")
             return await self._switch_session(fork=True)
         if method == "fork_cli_session":
-            self._require_idle()
-            self._require_input_target(params.get("session_id"), archived_allowed=True)
-            if self.recovery or pending_intents(self.journal_path):
-                raise ValueError("请先核对未确认的执行。")
-            # Even a pre-upgrade CLI may now autosave without touching the
-            # desktop session. Only the runtime snapshot crosses this boundary.
-            destination = SessionStore(cwd=self.cwd)
-            state = self._clean(self.agent.to_snapshot())
-            # The receiving CLI can predate source-bound reasoning.
-            state["messages"] = project_reasoning(state["messages"], None)
-            branch, snapshot = destination.fork_archive(state)
-            branch.save(snapshot, history=False)
-            return {"command": f"/resume {branch.path}"}
+            return self._fork_cli_session(params)
         if method == "acknowledge_recovery":
             self._require_idle()
             self._journal({"type": "recovery_acknowledged"})
@@ -1137,20 +1101,12 @@ class DesktopService:
             return self._publish_state()
         if method == "run":
             self._require_idle()
-            if not self.agent or not self.cwd:
-                raise ValueError("请先选择工作区。")
-            if self.archived:
-                raise ValueError("该会话已归档，请先取消归档或创建新会话。")
-            if self.recovery:
-                raise ValueError("请先核对并确认上次中断的执行。")
-            if not self.config["base_url"] or not self.config["model"]:
-                raise ValueError("请先在设置中填写模型端点和模型名称。")
+            self._require_input_target(self.session_id)
             prompt = params.get("prompt", "")
-            if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 200000:
-                raise ValueError("输入须为 1–200000 字符的文本。")
+            self._validate_prompt(prompt)
             self._begin_run(prompt)
             self.task = asyncio.create_task(self._run(prompt))
-            self._emit({"type": "state", "state": self.state()})
+            self._publish_state()
             return {"started": True}
         if method == "cancel":
             self.queue_paused = True
@@ -1173,23 +1129,7 @@ class DesktopService:
                 self._save()
             return self._publish_state()
         if method == "export_session":
-            content = [f"# {self.title}", f"工作区：{self.cwd}"]
-            for message in self.transcript:
-                label = "用户" if message["role"] == "user" else "续想"
-                content += [f"\n## {label}", message["content"]]
-            content.append("\n## 执行账本（保留的回执，已整理的输出见索引）\n")
-            for record in self.agent.context.records if self.agent else ():
-                content.append(f"- {record.evidence_ref} · {record.request_ref or '未关联'} · #{record.id} · {record.tool} · {record.status}"
-                               f" · {record.path or ''} {record.read_note}".rstrip())
-            if self.agent and self.agent.outputs.entries:
-                content.append("\n## 完整工具输出（本地文件索引）\n")
-                for ref, original in self.agent.context.output_index.items():
-                    metadata = self.agent.outputs.entries[original]
-                    content.append(f"- {ref} · {metadata['chars']} 字符 · {self.agent.outputs.path_for(original)}")
-            markdown = self._clean("\n\n".join(content))
-            if len(markdown) > 16000000:
-                raise ValueError("该会话超过单次导出上限；完整记录仍保留在本机数据目录中。")
-            return {"markdown": markdown}
+            return self._export_session()
         if method == "shutdown":
             await self.close()
             self._shutdown = True

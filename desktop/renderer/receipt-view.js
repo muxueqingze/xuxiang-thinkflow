@@ -27,7 +27,7 @@ async function searchRequests(query, offset = 0) {
   const request = ++requestSearch;
   const session_id = state.session_id;
   try {
-    const {hits, more} = await api.request('receipt_view', {session_id, reference:'requests', offset, query});
+    const {hits, prev, next} = await api.request('receipt_view', {session_id, reference:'requests', offset, query});
     if (request !== requestSearch || session_id !== state.session_id) return;
     const list = $('request-results');
     const nav = element('div','request-nav');
@@ -37,8 +37,8 @@ async function searchRequests(query, offset = 0) {
       nav.append(button);
     };
     link('返回执行记录', () => { $('receipt-reference').value=''; resetLookup(); });
-    if (offset) link('上一页', () => searchRequests(query,offset-12));
-    if (more) link('下一页', () => searchRequests(query,offset+12));
+    if (prev != null) link('上一页', () => searchRequests(query,prev));
+    if (next != null) link('下一页', () => searchRequests(query,next));
     list.replaceChildren(nav);
     if (!hits.length) list.append(element('p','panel-feedback','未找到对应的用户原话。'));
     for (const row of hits) {
@@ -98,15 +98,14 @@ async function loadReceiptPage(reference, output, offset, query, relatedOffset =
     if (receiptRequest !== request || session_id !== state.session_id) return;
     restore();
     const { page, selected, outputs } = result;
-    const statuses = {success:'成功', failed:'失败', denied:'已拒绝', error:'错误', conflict:'冲突', skipped:'已跳过', cancelled:'已停止', unknown:'待核对'};
     const labels = {stdout:'标准输出', stderr:'标准错误', error:'错误详情', result_content:'执行说明',
-      content:'命令正文', old_text:'修改前', new_text:'修改后'};
+      content:'命令正文', cmd:'执行命令', old_text:'修改前', new_text:'修改后'};
     const types = {request:'用户原话', read:'读取', list_files:'目录', grep:'搜索', glob:'路径匹配', write:'写入', edit:'编辑', append:'追加'};
     const partial = result.truncated && ['read','list_files','glob','grep'].includes(result.tool);
     const original = result.tool === 'request';
     $('receipt-dialog').classList.toggle('request-view', original);
     $('receipt-title').textContent = original ? result.reference.replace('request:', '第 ') + ' 次交办 · 原话' :
-      [types[result.tool] || result.tool || '工具回执', result.id && '#' + result.id, result.reference, statuses[result.status] || result.status].filter(Boolean).join('  ·  ');
+      [types[result.tool] || result.tool || '工具回执', result.id && '#' + result.id, result.reference, ledgerStatuses[result.status] || result.status].filter(Boolean).join('  ·  ');
     info.replaceChildren();
     if (result.request_ref) {
       const origin = element('button','text-button',result.request_ref.replace('request:', '请求 ')+' · 查看原话');
@@ -129,7 +128,7 @@ async function loadReceiptPage(reference, output, offset, query, relatedOffset =
         (relatedOffset+1)+'–'+(relatedOffset+result.related.length) : result.related.length;
       choices.add(new Option('查看关联操作（'+span+' 条）', ''));
       for (const item of result.related) {
-        choices.add(new Option([item.ref, types[item.tool] || item.tool, statuses[item.status] || item.status, item.path].filter(Boolean).join(' · '),item.ref));
+        choices.add(new Option([item.ref, types[item.tool] || item.tool, ledgerStatuses[item.status] || item.status, item.path].filter(Boolean).join(' · '),item.ref));
       }
       choices.addEventListener('change',()=>{
         if (!choices.value) return;
@@ -165,9 +164,9 @@ async function loadReceiptPage(reference, output, offset, query, relatedOffset =
     $('receipt-find').textContent = found && $('receipt-query').value === query ? '下一处' : '查找';
     $('receipt-range').textContent = !page ? '执行摘要' : miss ? '共 ' + number(page.total) + ' 字符' :
       (found ? '命中第 ' + number(page.match + 1) + ' 字符  ·  ' : '') + number(page.start + 1) + '–' + number(page.end) + ' / ' + number(page.total) + ' 字符';
-    $('receipt-prev').disabled = !page || (!miss && !page.start);
+    $('receipt-prev').disabled = page?.prev == null;
     $('receipt-prev').textContent = miss ? '回到开头' : '上一页';
-    $('receipt-next').disabled = !page || miss || page.end >= page.total;
+    $('receipt-next').disabled = page?.next == null;
     $('receipt-copy').disabled = !page?.text;
     if (!$('receipt-dialog').open) {
       $('receipt-dialog').showModal();
@@ -219,11 +218,11 @@ function initializeReceiptView() {
   });
   $('receipt-prev').addEventListener('click', () => {
     const {reference, output, page} = currentReceipt;
-    loadReceiptPage(reference, output, page.match === -1 ? 0 : Math.max(0, page.start - 8000), '');
+    loadReceiptPage(reference, output, page.prev, '');
   });
   $('receipt-next').addEventListener('click', () => {
     const {reference, output, page} = currentReceipt;
-    loadReceiptPage(reference, output, page.end, '');
+    loadReceiptPage(reference, output, page.next, '');
   });
   $('receipt-copy').addEventListener('click', async () => {
     const request = receiptRequest;

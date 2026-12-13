@@ -3,11 +3,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import re
-import sys
 
+from .executor import python_command
 from .interfaces import CustomToolConfig
 
 
@@ -33,14 +32,7 @@ def _tool(entry: dict, directory: Path) -> CustomToolConfig:
         raise ValueError(f"{name}.parameters must be an object schema")
     argv = [str((directory / arg).resolve()) if arg.startswith("./") else arg for arg in command]
     if argv[0] == "python":
-        # Desktop ships a separate interpreter; the frozen service is not a Python CLI.
-        python = os.environ.get("THINKFLOW_PYTHON")
-        if not python and getattr(sys, "frozen", False):
-            runtime = Path(sys.executable).parent / "python"
-            python = str(runtime / "python.exe")
-            if len(argv) > 1 and not argv[1].startswith("-"):
-                argv.insert(1, str(runtime / "thinkflow_stdin.py"))
-        argv[:1] = [python or sys.executable, "-X", "utf8"]
+        argv = python_command(*argv[1:])
     return CustomToolConfig(name, description, parameters, argv,
                             timeout_seconds=float(entry.get("timeout_seconds", 120)))
 

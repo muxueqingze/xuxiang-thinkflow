@@ -1,6 +1,6 @@
 # 续想 ThinkFlow · 执行架构
 
-更新于 2026-12-12。原 v0.5 设计保留于 Git 提交 `b45c01e`。当前协议见 [PROTOCOL](PROTOCOL.md)。
+更新于 2026-12-13。原 v0.5 设计保留于 Git 提交 `b45c01e`。当前协议见 [PROTOCOL](PROTOCOL.md)。
 
 ## 核心判断
 
@@ -21,7 +21,7 @@
 
 工具是否需要形成模型回合边界，取决于它的结果是否为后续推理提供新信息。可预测的文件写入在输出流中排队执行；参数已知的独立读取和检查在同次生成中集中声明，结果在批次结束后统一反馈。依赖尚未返回的信息，才需要先结束生成。真实失败、显式need_result和confirm仍即时形成边界。
 
-最小信息量用于选择相关文件、搜索范围和检查输出，并去除已存在的精确正文副本；首次工具结果、实际错误和供应商要求的reasoning完整保留。省量主要来自减少反馈回合，不靠减少必要工程工作或截短思考。
+最小信息量用于选择文件、搜索范围和检查输出，并去除当前请求里已有的精确副本。首次工具反馈保留实际返回的内容和错误。需要回传的思考块跟随来源和工具批次，压缩时保留配对。
 
 这是一种有边界的乐观执行，不是事务，也不是「正在生成就代表已成功」。最终成功以执行回执为准。模型必须支持可读取的输出流以及遵循协议；无法获取 thinking 的端点可以使用 text 通道。不会假定所有供应商都暴露原始推理内容。
 
@@ -50,11 +50,11 @@ CLI / Electron desktop
 - 解析器只提交完整 canonical tf-* 标签；普通 XML 和正文代码围栏示例不执行。
 - 已知完整旧正文可作为 edit 的显式前置条件。执行器在目标文件变更链内逐字节比较；匹配则允许已声明的后续操作继续，不符则停止并反馈。普通读取在结果被实际请求接受后授予模型对应版本和区间；直接 SDK 调用在读取返回时授予。见[设计实测](docs/research/verified-edits-20261118.md)。
 - 所有文本命令沿用单worker FIFO；信息工具先等之前的写入，已知独立调用在同批声明，成功结果按序完整反馈一次。批量反馈不等于本机并行。
-- 后台失败与 SSE 读取竞速；发现失败后停止队列中尚未执行的操作。
+- 后台命令和流式读取同步推进。独立查询失败后，同批其他独立查询可以继续。后续依赖操作从第一条起记为 `skipped`。可预测操作失败或结果未知时，未开始的操作不再执行。详见[队列顺序](docs/command-execution-queue.md)。
 - 同一块中落在显式need_result/confirm即时边界之后的命令记skipped，由模型根据结果重新决策；普通read/bash/python不会截掉同批后续声明。
 - 截断或断连不把不同请求的残缺命令拼在一起；未完整的命令丢弃，下一请求使用新 id。
 - 取消会等待已开始的文件操作收尾，并清理本次 shell 进程；不回滚已完成副作用。
-- 重复 id 不能伪造成功；相同命令返回原回执，内容冲突报错。去重窗口仍有限，不提供分布式 exactly-once 保证。
+- 同一编号、同一输入可复用保留窗口内的回执。条件判断仍须对本次版本成立。编号冲突、结果未知或原回执已移出窗口时，不据此重新执行。
 - parser仅在完整命令的语义校验成功后登记id；拒绝的命令没有副作用，可用原id修正重发，不因无效输入制造第二次重复编号错误。
 - 压缩切点保持工具调用与结果配对，覆盖OpenAI的tool消息与Anthropic的user/tool_result块；近期保留的结果不会与调用分离。
 - 原始要求在run入口单独记录，不能从provider的user角色推断；当前执行输入完整保留一次。压缩新增历史时沿用结构化摘要条目，旧要求按request引用回取，状态随会话快照和分支保存。见[长程上下文](docs/long-context-20261110.md)。
@@ -64,7 +64,8 @@ CLI / Electron desktop
 
 | 模块 | 职责 |
 |---|---|
-| `agent_loop.py` | provider调用、核心协议注入、反馈边界、FIFO生命周期、运行限额 |
+| `agent_loop.py` | 创建与结算本次响应，协调传输、命令、操作记录、验收及续跑预算 |
+| `command_queue.py / reply_delivery.py` | 文本队列与原生批次共用失败规则。用户答复按已结算的操作确定可交付范围 |
 | `configuration.py / config_cli.py` | 配置文件分层、字段来源、稀疏修改与无模型配置命令；数组替换、对象合并 |
 | `runtime.py` | 共享配置构造、实际默认值预览与Agent工厂；CLI、桌面和嵌入宿主复用 |
 | `prompts.py` | 分开维护框架协议与推荐工程指引，协议按真实工具集合生成 |
@@ -72,12 +73,12 @@ CLI / Electron desktop
 | `executor.py / security.py` | 文件动作、shell与原生Python代码块；共用进程输出、取消及权限策略 |
 | `tool_registry.py / interfaces.py` | 工具schema、分流/风险、自定义接口 |
 | `context.py / feedback.py / compaction.py` | 可审计回执、observation 合并、去重与确定性摘录；先压缩再按最终历史判断重复 |
-| `context_budget.py` | 对实际待发messages/system/tools作输入估算；可选阈值在反馈注入后触发一次本地整理 |
+| `context_budget.py` | 估算实际输入，统一历史摘要、回执和构建错误中限长片段的截取方式 |
 | `conversation.py` | 原始用户要求、request引用、字符范围回取与结构化摘要状态；与provider消息分离 |
 | `output_capture.py / output_store.py / recall.py` | 流式保存完整输出与尾部预览、不可变原文、共用字符范围及字面搜索；实际SessionStore绑定归档根 |
 | `file_observations.py` | 分块范围读取、整文件SHA256与字符覆盖；精确编辑后维护同版本观察位置 |
 | `events.py` | 实例级事件与可选终端视图，不修改全局renderer来服务桌面 |
-| `session.py` | 原子快照、fsync、历史保留 |
+| `session.py / session_delta.py / receipt_index.py` | 原子快照、增量对齐、历史轮换与归档操作检索 |
 | `desktop_service.py` | 私有NDJSON RPC、工作区会话、分支、授权、恢复、导出 |
 | `desktop/` | 本地界面、窗口、目录对话框、系统加密凭据 |
 
@@ -85,7 +86,7 @@ CLI / Electron desktop
 
 运行时工厂从CLI移到核心，桌面不再导入终端入口。CLI可将全局、原项目配置及专属项目覆盖合并，也可显式选择独立文件；桌面仍使用自己的加密设置存储，并开放现有核心运行参数。宿主显式选择配置与会话存储，复用ToolRegistry扩展能力。语义、优先级和SDK示例见[配置说明](docs/configuration.md)。
 
-Electron main 通过子进程 stdin/stdout 与 Python 服务通信，没有本地 HTTP 监听器。renderer 不解析 tf-*、不执行文件操作、不持有回读凭据的接口。preload 仅暴露允许的方法。页面使用本地资源、CSP、contextIsolation 和 sandbox；这保护 UI 边界，不代表模型的 shell 被操作系统隔离。
+Electron 主进程通过子进程的标准输入输出与 Python 服务通信。`desktop/requests.cjs` 集中声明前端可以调用的方法和字段。渲染进程使用本地资源，无法直接读回密钥、执行文件操作或解析工具协议。页面隔离和工具权限分别配置。
 
 独立 Windows 包包含 Electron 与 PyInstaller Python 运行时，用户无需安装 Python/Node。开发依赖仍分别由 pip 与 desktop/package-lock.json 管理。
 
@@ -107,7 +108,7 @@ Electron main 通过子进程 stdin/stdout 与 Python 服务通信，没有本�
 
 工具启动前 fsync 写 intent；完成后先原子保存包含回执的 snapshot，再写 completed 标记。崩溃窗口宁可留下待核对意图，也不自动重复副作用。恢复存在未完成或取消中的意图时，必须人工核对后继续。确认只解除恢复锁，不重放工具，不声称自动回滚。
 
-CLI 继续沿用原有会话路径和策略；桌面使用独立数据目录，尚未提供 CLI 历史导入。跨进程共同写同一工作区不是本版支持的调度能力。
+桌面可以创建供 CLI 接续的独立分支，复制对话、回执、计划和输出目录。两份存档独立，操作的工作区文件仍然共享。跨进程更新同一份存档时，后写者需要先重新载入。
 
 ### 桌面交互状态
 
@@ -129,7 +130,7 @@ update_plan将步骤、验收条件和工具回执引用存入agent快照。完�
 
 工具事件区分开始、完成、成功、失败、跳过与取消。账本展示 path/hash/bytes/flow/risk。用量来自供应商返回；缺少usage时不应据此推断免费调用。节省API调用是「成功的delayed操作若逐条同步调用」的反事实估算，不是对原生批量调用的实测胜率，也不是实际省下的钱。
 
-CLI和桌面默认使用tf-*文本协议；CLI的`--native-tools`、桌面设置的原生工具开关或显式`enable_native_tools=true`启用原生兼容能力。原生模式首批schema包含read/write/edit/bash/python/read_skill/load_tools；搜索、计划、联网和扩展工具从同一registry由load_tools(names)按需开放，会话及快照保留已加载名称。显式native_tools名单优先，disabled_native_tools继续生效。原生多个调用同批提交、一次反馈；其回执仍标记blocking。独立嵌入调用的ProviderConfig保留原生默认，应用入口负责默认策略。
+CLI和桌面默认使用tf-*文本协议；CLI的`--native-tools`、桌面设置的原生工具开关或显式`enable_native_tools=true`启用原生兼容能力。原生模式首批 schema 从 read、write、edit、bash、python、read_skill、load_tools、recall 中选取可用工具；搜索、计划、联网和扩展工具从同一registry由load_tools(names)按需开放，会话及快照保留已加载名称。显式native_tools名单优先，disabled_native_tools继续生效。原生多个调用同批提交、一次反馈；其回执仍标记blocking。独立嵌入调用的ProviderConfig保留原生默认，应用入口负责默认策略。
 
 工具协议由AgentLoop在请求前按真实开放工具生成，CLI切换provider无需改写用户提示。推荐工程指引默认启用，可由system_prompt/文件替换或关闭；工作区规则独立按context配置加载。桌面使用相同两字段保存推荐／自定义／关闭。用户提示不会替换框架协议。DeepSeek文本模式显式发送tool_choice=none，原生模式发送auto。返回独立行上的DSML控制标记（含未闭合开头）或空正文stop且无已执行命令时，记录provider_protocol_error并进入原有错误反馈；不把空响应当完成，也不执行DSML。供应商要求的reasoning不删改。提前关闭供应商流可能收不到最终usage，界面标明用量不完整。
 
@@ -137,7 +138,7 @@ CLI和桌面默认使用tf-*文本协议；CLI的`--native-tools`、桌面设置
 
 OpenCode Go 请求使用 ThinkFlow 自有 User-Agent 和会话级 x-opencode-session；会话标识随快照恢复，新CLI会话重新分配。Python子进程沿用调用方已有的UTF-8及不写bytecode设置，API密钥仍不在默认传递列表。
 
-`tf-python`正文与原生`python(code)`把多行Python直接通过stdin交给独立解释器，可集中执行数据处理和独立检查。它与bash共用`Executor._run_process`，复用cwd、输出捕获、超时和进程树取消；Python子进程固定UTF-8模式及标准输入输出编码，与现有代码输入和结果解码一致，shell仍沿用项目环境。不生成临时脚本，不经过shell转义。产物修改用受版本管理的文件工具。工具授权与read-only检查仍由AgentLoop原执行链处理。解释器是`THINKFLOW_PYTHON`或PATH中的`python`，每次调用没有跨进程变量状态。
+`tf-python`正文与原生`python(code)`把多行Python直接通过stdin交给独立解释器，可集中执行数据处理和独立检查。它与bash共用`Executor._run_process`，复用cwd、输出捕获、超时和进程树取消；Python子进程固定UTF-8模式及标准输入输出编码，与现有代码输入和结果解码一致，shell仍沿用项目环境。不生成临时脚本，不经过shell转义。产物修改用受版本管理的文件工具。工具授权与read-only检查仍由AgentLoop原执行链处理。显式指定的 `THINKFLOW_PYTHON` 优先。源码版沿用当前 Python，Windows 独立包使用自带解释器。脚本和 Python 插件由同一入口解析解释器。
 
 工具失败继续进入原有反馈恢复链。`max_consecutive_failures`默认null，可在配置中显式指定数字；它不再以隐藏的3次阈值截停仍可恢复的工具错误。现有任务轮数/时间预算、取消及不确定副作用停止保持原语义。
 

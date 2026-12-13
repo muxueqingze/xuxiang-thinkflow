@@ -63,6 +63,16 @@ class DesktopNavigationTests(unittest.IsolatedAsyncioTestCase):
     def metadata(self, state, identifier):
         return next(item for item in state["sessions"] if item["id"] == identifier)
 
+    async def test_failed_session_enumeration_restores_the_original_workspace(self):
+        agent, store = self.service.agent, self.service.store
+        with patch.object(self.service, "sessions", side_effect=PermissionError("unreadable folder")):
+            with self.assertRaises(PermissionError):
+                await self.open(self.other)
+        self.assertEqual(self.service.cwd, str(self.workspace))
+        self.assertIs(self.service.agent, agent)
+        self.assertIs(self.service.store, store)
+        self.assertEqual(self.service.session_id, self.first)
+
     async def test_metadata_persists_without_switching_or_replacing_history(self):
         await self.service.dispatch("run", {"prompt": "Original transcript"})
         await self.service.task

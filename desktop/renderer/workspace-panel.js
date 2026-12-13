@@ -12,11 +12,11 @@ const changeReasonNames = {
   snapshot_too_large: '文件超过快照上限，无法预览或回退',
   binary_file: '二进制文件暂不支持文本差异与回退',
   unconfirmed_change: '变更最终状态未确认，请核对实际文件',
+  invalid_change_receipt: '记录损坏或原路径不可用，请核对文件',
   new_file_requires_manual_recovery: '新建文件可查看差异；删除须手动核对处理',
   touch_timestamp_not_reversible: '时间戳更新不能恢复原时间',
 };
 function changeReason(value) { return changeReasonNames[value] || (value?.startsWith('revision_conflict') ? '文件版本已变化，回退被拒绝。请刷新并核对当前文件。' : value || ''); }
-function normalizeChange(value) { return { ...value, revertible: value.can_revert ?? value.revertible ?? false, after_revision: value.expected_revision ?? value.after_revision ?? value.after_hash, before_revision: value.before_revision ?? value.before_hash }; }
 function resetWorkspacePanel({ workspaceChanged = true } = {}) {
   resetReceiptView();
   changeRequest++; previewChange = null; changeLoading = false; workspaceDirty = true;
@@ -40,7 +40,7 @@ function updateWorkspaceControls() {
   $('refresh-changes').disabled = !connected || !state.cwd || changeLoading;
   $('attach-file').disabled = !state.cwd || !connected || sending;
   $('attach-preview-file').disabled = !tab?.snapshot || sending;
-  $('open-revert').disabled = !previewChange?.revertible || running() || busy || !connected;
+  $('open-revert').disabled = !previewChange?.can_revert || running() || busy || !connected;
   $('confirm-revert').disabled = running() || revertBusy || busy || !connected;
   $('close-revert').disabled = $('cancel-revert').disabled = revertBusy;
 }
@@ -68,22 +68,21 @@ function selectWorkspaceTab(tab) {
   if (!$('workbench').classList.contains('ledger-hidden')) onWorkspacePanelShown();
   syncPanelButtons();
 }
-function markWorkspaceDirty() {
-  filesDirty = true; workspaceDirty = true;
-  gitDirty = true;
-  if (!$('workbench').classList.contains('ledger-hidden') && workspaceTab === 'changes') {
-    if (changesSource === 'git') loadGitStatus();
-    if (changesSource === 'agent' && !previewChange) loadWorkspaceChanges();
-  }
+function markWorkspaceDirty(changes) {
+  filesDirty = gitDirty = true;
+  workspaceDirty = !changes;
+  if (changes) renderWorkspaceChanges(changes);
+  if (workspaceTab === 'changes' && !$('workbench').classList.contains('ledger-hidden')) selectChangesSource(changesSource);
 }
 async function loadWorkspaceFiles() {
   if (!connected || !state.cwd) { $('files-feedback').textContent = '请先选择工作区。'; return; }
   const epoch = workspaceRequestEpoch, request = ++fileRequest, cwd = state.cwd;
-  fileLoading = true; $('files-feedback').textContent = '正在读取文件列表…'; updateWorkspaceControls();
+  // Consume the current refresh request up front. A later change must survive this response.
+  filesDirty = false; fileLoading = true; $('files-feedback').textContent = '正在读取文件列表…'; updateWorkspaceControls();
   try {
     const result = await api.request('workspace_files', { path: fileDirectory, query: $('file-search').value.trim() });
     if (epoch !== workspaceRequestEpoch || request !== fileRequest || cwd !== state.cwd) return;
-    fileDirectory = result.path === '.' ? '' : result.path || ''; filesDirty = false;
+    fileDirectory = result.path === '.' ? '' : result.path || '';
     const list = $('files-list'); list.replaceChildren();
     for (const item of result.entries || []) {
       const row = element('button','file-entry'); row.dataset.path = item.path; row.dataset.kind = item.kind;
@@ -93,7 +92,9 @@ async function loadWorkspaceFiles() {
     }
     $('files-feedback').textContent = result.truncated ? '当前目录条目较多，列表已截断；使用关键词筛选。' : list.childElementCount ? `${list.childElementCount} 项 · 只读浏览` : '当前目录没有匹配的文件。';
     if (!activeFilePath) renderFileView();
-  } catch (error) { if (epoch === workspaceRequestEpoch && request === fileRequest) $('files-feedback').textContent = `${error.message}。可刷新或返回上一级。`; }
+  } catch (error) {
+    if (request === fileRequest) { filesDirty = true; $('files-feedback').textContent = `${error.message}。可刷新或返回上一级。`; }
+  }
   finally { if (request === fileRequest) { fileLoading = false; updateWorkspaceControls(); } }
 }
 function rememberFileScroll() {
@@ -103,7 +104,7 @@ function rememberFileScroll() {
     const content = $('preview-file-content');
     tab.scrollTop = content.scrollTop;
     tab.scrollLeft = content.scrollLeft;
-  } else if (!tab) fileListScroll = $('files-list').scrollTop;
+  } else if (!activeFilePath) fileListScroll = $('files-list').scrollTop;
 }
 
 function restoreFileScroll() {
@@ -190,21 +191,22 @@ async function readFileTab(tab) {
 async function loadWorkspaceChanges() {
   if (!connected || !state.cwd) { $('changes-feedback').textContent = '请先选择工作区。'; return; }
   const epoch = workspaceRequestEpoch, request = ++changeRequest, key = contextKey(state);
-  changeLoading = true; $('changes-feedback').textContent = '正在读取文件变更…'; updateWorkspaceControls();
+  workspaceDirty = false; changeLoading = true; $('changes-feedback').textContent = '正在读取文件变更…'; updateWorkspaceControls();
   try {
     const result = await api.request('workspace_changes');
     if (epoch !== workspaceRequestEpoch || request !== changeRequest || key !== contextKey(state)) return;
-    renderWorkspaceChanges(result.changes || []); workspaceDirty = false;
-  } catch (error) { if (epoch === workspaceRequestEpoch && request === changeRequest) $('changes-feedback').textContent = `${error.message}。可再次刷新。`; }
+    renderWorkspaceChanges(result.changes);
+  } catch (error) {
+    if (request === changeRequest) { workspaceDirty = true; $('changes-feedback').textContent = `${error.message}。可再次刷新。`; }
+  }
   finally { if (request === changeRequest) { changeLoading = false; updateWorkspaceControls(); } }
 }
 function renderWorkspaceChanges(changes) {
   const list = $('changes-list'); list.replaceChildren(); $('changes-count').textContent = changes.length;
   const names = { write: '写入', edit: '修改', create: '新建', delete: '删除', reverted: '已回退', success: '成功', conflict: '版本冲突', unavailable: '无法回退' };
-  for (const raw of changes.slice().reverse()) {
-    const item = normalizeChange(raw);
+  for (const item of changes.slice().reverse()) {
     const entry = element('button','change-entry'); entry.dataset.changeId = item.id;
-    entry.append(element('strong','',item.path),element('small','',`${names[item.operation] || item.operation || '变更'} · ${names[item.status] || item.status || '已记录'}${item.revertible ? ' · 可预览回退' : ''}${item.unavailable_reason ? ' · ' + changeReason(item.unavailable_reason) : ''}`));
+    entry.append(element('strong','',item.path),element('small','',`${names[item.operation] || item.operation || '变更'} · ${names[item.status] || item.status || '已记录'}${item.can_revert ? ' · 可预览回退' : ''}${item.unavailable_reason ? ' · ' + changeReason(item.unavailable_reason) : ''}`));
     entry.disabled = item.can_diff === false;
     entry.addEventListener('click', () => openWorkspaceChange(item.id)); list.append(entry);
   }
@@ -216,9 +218,9 @@ async function openWorkspaceChange(id) {
   try {
     const result = await api.request('workspace_diff', { change_id: id });
     if (epoch !== workspaceRequestEpoch || request !== changeRequest || key !== contextKey(state)) return;
-    previewChange = { ...normalizeChange(result), id }; $('changes-list').hidden = true; $('change-preview').hidden = false;
+    previewChange = result; $('changes-list').hidden = true; $('change-preview').hidden = false;
     $('change-file-name').textContent = result.path; renderDiff($('change-diff'),result.diff || '这次变更没有可显示的文本差异。');
-    $('change-file-info').textContent = `${previewChange.revertible ? '可回退' : '当前不能回退'}${result.unavailable_reason ? ' · ' + changeReason(result.unavailable_reason) : ''} · 版本 ${String(previewChange.after_revision || '').slice(0,12)}`;
+    $('change-file-info').textContent = `${previewChange.can_revert ? '可回退' : '当前不能回退'}${result.unavailable_reason ? ' · ' + changeReason(result.unavailable_reason) : ''} · 版本 ${String(previewChange.expected_revision || '').slice(0,12)}`;
     $('changes-feedback').textContent = '';
   } catch (error) { if (epoch === workspaceRequestEpoch && request === changeRequest) $('changes-feedback').textContent = `${error.message}。请刷新变更列表。`; }
   finally { if (request === changeRequest) { changeLoading = false; updateWorkspaceControls(); } }
@@ -271,23 +273,27 @@ function initializeWorkspacePanel() {
   $('refresh-changes').addEventListener('click', () => { if (previewChange) openWorkspaceChange(previewChange.id); else loadWorkspaceChanges(); });
   $('close-change-preview').addEventListener('click', () => { previewChange = null; $('change-preview').hidden = true; $('changes-list').hidden = false; loadWorkspaceChanges(); });
   $('open-revert').addEventListener('click', () => {
-    if (!previewChange?.revertible || running() || busy) return;
+    if (!previewChange?.can_revert || running() || busy) return;
     $('revert-path').textContent = previewChange.path; $('revert-diff').textContent = previewChange.diff || ''; $('revert-error').hidden = true;
     $('revert-dialog').showModal(); $('cancel-revert').focus();
   });
   for (const id of ['close-revert','cancel-revert']) $(id).addEventListener('click', () => { if (!revertBusy) $('revert-dialog').close(); });
   $('revert-dialog').addEventListener('cancel', event => { if (revertBusy) event.preventDefault(); });
   $('revert-form').addEventListener('submit', async event => {
-    event.preventDefault(); if (!previewChange?.revertible || running() || busy || revertBusy) return;
+    event.preventDefault(); if (!previewChange?.can_revert || running() || busy || revertBusy) return;
     const selected = { ...previewChange }, epoch = workspaceRequestEpoch, key = contextKey(state);
     revertBusy = true; busy = true; updateControls();
     try {
-      const result = await api.request('revert_workspace_change', { change_id: selected.id, expected_revision: selected.after_revision });
+      const result = await api.request('revert_workspace_change', { change_id: selected.id, expected_revision: selected.expected_revision });
       if (epoch !== workspaceRequestEpoch || key !== contextKey(state)) return;
-      if (result.state) applyState(result.state);
       $('revert-dialog').close(); previewChange = null; $('change-preview').hidden = true; $('changes-list').hidden = false;
-      if (result.changes) renderWorkspaceChanges(result.changes); else await loadWorkspaceChanges();
-      toast('文件变更已回退'); workspaceDirty = true;
+      // Pre-revert responses cannot replace the restored file, history or diff.
+      fileRequest++; changeRequest++; gitStatusRequest++;
+      fileLoading = changeLoading = false;
+      markWorkspaceDirty(result.changes);
+      const tab = fileTabs.get(selected.path);
+      if (tab) { tab.snapshot = null; readFileTab(tab); }
+      toast('文件变更已回退');
     } catch (error) {
       if (epoch === workspaceRequestEpoch && key === contextKey(state)) {
         $('revert-error').textContent = changeReason(error.message); $('revert-error').hidden = false;

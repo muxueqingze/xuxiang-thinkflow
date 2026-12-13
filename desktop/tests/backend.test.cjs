@@ -13,6 +13,13 @@ test('private stdio handles split NDJSON, events, RPC errors and shutdown', asyn
 test('backend exit rejects outstanding requests without leaking stderr', async () => {
   const client = new BackendClient(process.execPath, ['-e', `process.stderr.write('fake-private-key');process.exit(2);`]);
   let event; client.on('event', payload => { event = payload; });
-  await assert.rejects(client.request('wait'), /后端/);
+  await assert.rejects(client.request('wait'), /后端.*启动.*2/);
   assert.equal(JSON.stringify(event).includes('fake-private-key'), false);
+});
+test('last RPC frame is consumed before reporting an unexpected runtime exit', async () => {
+  const source = 'process.stdin.once("data", () => process.stdout.write(JSON.stringify({id: "1", result: "ok"}) + "\\n", () => process.exit(7)))';
+  const client = new BackendClient(process.execPath, ['-e', source]);
+  const exit = new Promise(resolve => client.once('event', resolve));
+  assert.equal(await client.request('echo'), 'ok');
+  assert.match((await exit).message, /后端.*退出.*7/);
 });

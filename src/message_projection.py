@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 
+from .feedback import receipt_header
 
 ANTHROPIC_THINKING_SOURCE = '_thinkflow_anthropic_thinking_source'
 ANTHROPIC_THINKING_BLOCKS = ('thinking', 'redacted_thinking')
 OPENAI_REASONING_SOURCE = '_thinkflow_openai_reasoning_source'
-_LOCAL_KEYS = ('_thinkflow_reads', '_thinkflow_writes', ANTHROPIC_THINKING_SOURCE, OPENAI_REASONING_SOURCE)
+_LOCAL_KEYS = ('_thinkflow_reads', '_thinkflow_writes', '_thinkflow_actions', '_thinkflow_runtime',
+               ANTHROPIC_THINKING_SOURCE, OPENAI_REASONING_SOURCE)
 
 
 def project_reasoning(messages: list[dict], current_source: str | None) -> list[dict]:
@@ -44,9 +46,8 @@ def project_messages(messages: list[dict], target_format: str, *, anthropic_sour
                 native_id = result.get('tool_use_id') or result.get('tool_call_id')
                 text = result.get('content')
                 if native_id and isinstance(text, str):
-                    header = text.partition('\n')[0]
-                    if header.startswith('[THINKFLOW RECEIPT ') and any(
-                            f'tool="{name}" status="success"' in header for name in ('read', 'grep')):
+                    header = receipt_header(text)
+                    if header.get('status') == 'success' and header.get('tool') in ('read', 'grep'):
                         delivered_reads.add(native_id)
         message = strip_feedback_spans(original)
         content = message.get('content')
@@ -72,9 +73,8 @@ def project_messages(messages: list[dict], target_format: str, *, anthropic_sour
                          'content': content}
                 # Native ThinkFlow results carry their actual status in the first
                 # receipt line; retain the entire error body as well as its flag.
-                header = content.partition('\n')[0]
-                if header.startswith('[THINKFLOW RECEIPT '):
-                    block['is_error'] = 'status="success"' not in header
+                if header := receipt_header(content):
+                    block['is_error'] = header.get('status') != 'success'
                 if projected and projected[-1].get('role') == 'user' and isinstance(projected[-1].get('content'), list) and all(
                         item.get('type') == 'tool_result' for item in projected[-1]['content']):
                     projected[-1] = {**projected[-1], 'content': [*projected[-1]['content'], block]}

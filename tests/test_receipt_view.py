@@ -20,9 +20,14 @@ class ReceiptViewTests(unittest.IsolatedAsyncioTestCase):
         first = await self.show("requests",query="studio")
         self.assertEqual(len(first["hits"]),12)
         self.assertTrue(first["more"])
+        self.assertIsNone(first["prev"])
+        second = await self.show("requests",query="studio",offset=first["next"])
+        self.assertEqual(second["prev"], 0)
+        self.assertEqual(second["hits"][0]["ref"], "request:128")
         self.assertEqual(first["hits"][0]["ref"],"request:140")
         tail = await self.show("requests",query="studio",offset=132)
         self.assertFalse(tail["more"])
+        self.assertIsNone(tail["next"])
         self.assertEqual(tail["hits"][-1]["ref"],"request:1")
         self.assertEqual((await self.show("requests",query="PRIVATE"))["hits"],[])
         request = await self.show("request:1",query="𠮷")
@@ -58,7 +63,10 @@ class ReceiptViewTests(unittest.IsolatedAsyncioTestCase):
         first = await self.show("#one")
         self.assertEqual(first["page"]["text"], body[:8000])
         self.assertEqual(first["outputs"], [{"name":"stdout","chars":len(body)}])
-        self.assertEqual((await self.show("receipt:1",offset=8000))["page"]["text"], body[8000:16000])
+        self.assertIsNone(first["page"]["prev"])
+        second = (await self.show("receipt:1",offset=first["page"]["next"]))["page"]
+        self.assertEqual(second["text"], body[8000:16000])
+        self.assertEqual(second["prev"], 0)
         result = await self.show("receipt:1:stdout",query="case [A]")
         page = result["page"]
         self.assertEqual(page["match"], body.index("case [A]"))
@@ -67,6 +75,7 @@ class ReceiptViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["page"]["match"], body.rindex("case [A]"))
         empty = (await self.show("one",query="case .*"))["page"]
         self.assertEqual((empty["text"], empty["match"]), ("",-1))
+        self.assertEqual((empty["prev"], empty["next"]), (0, None))
         for params in (dict(offset=True),dict(offset=len(body)+1),dict(query="a"*2049),dict(output="unknown")):
             with self.assertRaises(ValueError):
                 await self.show("one",**params)

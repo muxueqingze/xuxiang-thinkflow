@@ -27,7 +27,10 @@ class FeedbackTests(unittest.TestCase):
         for number, body in (('1', 'FULL_FIRST_RESULT'), ('2', 'FULL_SECOND_RESULT')):
             ctx.record(Command(number, 'read', path=number),
                        ExecutionResult(True, tool='read', content=body), flow='blocking')
-        restored = ContextManager.from_dict(ctx.to_dict())
+        saved = ctx.to_dict()
+        saved["pending_auto_result_id"] = "2"  # v1 also saved a single last-result pointer.
+        restored = ContextManager.from_dict(saved)
+        self.assertIs(restored.pending_auto_result, restored.pending_auto_results[-1])
         message = restored.build_auto_result_message()
         self.assertEqual(message.count('FULL_FIRST_RESULT'), 1)
         self.assertEqual(message.count('FULL_SECOND_RESULT'), 1)
@@ -35,6 +38,8 @@ class FeedbackTests(unittest.TestCase):
         for record in restored.pending_auto_results:
             restored.mark_injected(record.id)
         self.assertIsNone(restored.build_auto_result_message())
+        self.assertIsNone(restored.pending_auto_result)
+        self.assertIsNone(ContextManager.from_dict(restored.to_dict()).pending_auto_result)
 
     def test_blocking_output_is_complete_and_present_once(self):
         output = 'UNIQUE-BEGIN\n' + 'x' * 11000 + '\nUNIQUE-END'
@@ -183,7 +188,7 @@ class RuntimeEfficiencyTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, stream=WriteBarrierSSE([
                     {'delta': {'reasoning_content': reasoning}},
                     {'delta': {'tool_calls': [{'index': 0, 'id': 'check', 'function': {
-                        'name': 'bash', 'arguments': json.dumps({'cmd': 'python check.py'})}}]}},
+                        'name': 'bash', 'arguments': json.dumps({'cmd': f'"{sys.executable}" -B check.py'})}}]}},
                     {'delta': {}, 'finish_reason': 'tool_calls'},
                 ]))
             return httpx.Response(200, stream=SlowSSE([{'delta': {'content': 'Done, check passed.'}, 'finish_reason': 'stop'}]))
@@ -268,7 +273,7 @@ class RuntimeEfficiencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('café \U0001f642', result.stdout)
         self.assertEqual(result.stderr.splitlines(), ['诊断'])
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['a.py', 'b.py'])
-        self.assertIn('exit_code: 0', self.agent._native_result_text(result))
+        self.assertIn('exit_code: 0', self.agent._format_tool_result(result))
 
     async def test_python_failure_returns_traceback_and_respects_execution_policy(self):
         invalid = await self.agent._execute_traditional_result('python', {'code': 123}, tool_id='invalid')
@@ -279,7 +284,7 @@ class RuntimeEfficiencyTests(unittest.IsolatedAsyncioTestCase):
             {'code': "raise ValueError('ACTUAL_FAILURE')"}, tool_id='failure')
         self.assertFalse(failure.success)
         self.assertNotEqual(failure.exit_code, 0)
-        self.assertEqual(self.agent._native_result_text(failure).count('ACTUAL_FAILURE'), 1)
+        self.assertEqual(self.agent._format_tool_result(failure).count('ACTUAL_FAILURE'), 1)
         self.agent.config.security.read_only = True
         denied = await self.agent._execute_traditional_result('python',
             {'code': "from pathlib import Path; Path('should-not-exist').touch()"}, tool_id='denied')

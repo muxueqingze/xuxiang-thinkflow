@@ -109,6 +109,14 @@ async function verify() {
   assert.equal(await staged.getAttribute('data-fixture-identity'), 'staged');
   assert.equal(await page.locator('#git-file-list .git-file-details[open]').count(), 3);
 
+  await second.locator('summary').click();
+  fs.appendFileSync(path.join(workspace, 'second.txt'), 'edited while folded\n');
+  fs.appendFileSync(path.join(workspace, 'tracked.txt'), 'refresh observed\n');
+  await page.locator('#refresh-git').click();
+  await line(unstaged, '+refresh observed');
+  await second.locator('summary').click();
+  await line(second, '+edited while folded');
+
   await untracked.locator('summary').click();
   assert.equal(await (await line(untracked, '+untracked line')).getAttribute('data-new-line'), '1');
   assert.equal(await page.locator('#git-file-list .git-file-details[open]').count(), 4);

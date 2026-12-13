@@ -1,7 +1,6 @@
 'use strict';
 let activeComposerPopover = '', contextHideTimer, contextPinned = false, modelPickerBusy = false, closingComposerPopover = false;
 const compactNumber = value => value >= 1000 ? `${(value/1000).toFixed(value >= 10000 ? 0 : 1)}k` : String(value);
-const modelEndpointKey = () => `models:${state.config.provider}:${state.config.base_url}`;
 function closeComposerPopover(focusPrompt = false) {
   if (activeComposerPopover) {
     const popup = $(activeComposerPopover); activeComposerPopover = '';
@@ -58,10 +57,7 @@ function renderComposerControls() {
 function renderThinkingPicker() {
   const thought = state.thinking, popup = $('thinking-popover'); popup.replaceChildren();
   const names = {default:'跟随模型',off:'关闭思考',none:'不推理',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'};
-  const values = thought.kind === 'anthropic'
-    ? [...new Set([0,1024,4096,8192,16384,thought.setting])].filter(value=>value===0 || value < thought.output_limit)
-    : thought.kind === 'deepseek' ? ['off','low','high','max'] : ['default','none','minimal','low','medium','high','xhigh','max'];
-  for (const value of values) {
+  for (const value of thought.choices) {
     const button = element('button','choice-row'); button.dataset.thinkingChoice = String(value); button.setAttribute('aria-pressed',String(value === thought.setting));
     button.append(element('span','',typeof value === 'number' ? value ? `${number(value)} token` : '关闭思考' : names[value]),element('span','choice-check','✓'));
     button.addEventListener('click',()=>saveQuickConfig(thought.kind === 'anthropic' ? {thinking_budget:value} : ['default','off'].includes(value) ? {thinking_mode:'disabled'} : {thinking_mode:'enabled',reasoning_effort:value})); popup.append(button);
@@ -82,10 +78,6 @@ function renderModelPicker() {
   $('model-picker-custom').hidden = !query || names.includes(query);
   $('model-picker-custom').textContent = `使用「${query}」`;
   $('refresh-model-picker').disabled = modelPickerBusy;
-}
-function rememberCatalog(result) {
-  const names = result.models.map(item => typeof item === 'string' ? item : item.id || item.name);
-  writeLocal(modelEndpointKey(),names);
 }
 function initializeComposerControls() {
   const pairs = [['policy-popover','policy-button'],['model-popover','settings-top'],['context-popover','context-label'],['thinking-popover','thinking-button']];
@@ -114,7 +106,7 @@ function initializeComposerControls() {
   $('refresh-model-picker').addEventListener('click', async () => {
     if (modelPickerBusy) return;
     modelPickerBusy = true; $('refresh-model-picker').disabled = true; $('model-picker-feedback').textContent = '正在获取模型列表…';
-    try { const result = await api.request('model_catalog'); rememberCatalog(result); $('model-picker-feedback').textContent = result.models.length ? '' : '端点未返回模型，可直接输入名称。'; renderModelPicker(); }
+    try { await fetchModelCatalog(); $('model-picker-feedback').textContent = ''; renderModelPicker(); }
     catch (error) { $('model-picker-feedback').textContent = error.message; }
     finally { modelPickerBusy = false; $('refresh-model-picker').disabled = false; positionComposerPopover('model-popover','settings-top'); }
   });

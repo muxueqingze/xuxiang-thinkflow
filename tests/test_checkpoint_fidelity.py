@@ -105,6 +105,18 @@ class CheckpointFidelityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checkpoint['messages'][-1]['content'][0]['text'], 'Edited by the host.')
         self.assertEqual(source.messages[-1]['content'][0]['text'], 'Local reply.')
 
+    async def test_snapshot_owns_attachment_paths_and_usage_across_branches(self):
+        source, restored = self.sdk(), self.sdk()
+        await source.run('Edit notes.', attachment_paths=['notes.txt'], user_request='Review.')
+        checkpoint = source.to_snapshot()
+        restored.load_snapshot(checkpoint)
+        entry = checkpoint['conversation']['requests'][0]
+        entry['attachment_paths'].append('later.txt')
+        checkpoint['usage']['runs'][0]['elapsed'] = -101
+        for agent in (source, restored):
+            self.assertEqual(agent.conversation.requests[0]['attachment_paths'], ['notes.txt'])
+            self.assertGreaterEqual(agent.usage.runs[0].elapsed, 0)
+
     async def test_restart_while_waiting_for_first_response_keeps_admitted_input(self):
         service = await self.desktop()
         path = self.workspace / 'notes.txt'

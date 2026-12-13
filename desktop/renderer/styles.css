@@ -449,8 +449,7 @@ kbd {
   align-items: center;
   white-space: nowrap;
 }
-.connection-dot,
-.status-dot {
+.connection-dot {
   width: 6px;
   height: 6px;
   background: var(--muted);
@@ -556,21 +555,6 @@ kbd {
   color: var(--muted);
   font-size: 12px;
   min-height: 32px;
-}
-.status-label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.status-label.running .status-dot {
-  animation: breathe 1.4s ease-in-out infinite;
-  background: var(--green);
-}
-.status-label.approval .status-dot {
-  background: var(--amber);
-}
-.status-label.error .status-dot {
-  background: var(--danger);
 }
 .messages-scroll {
   flex: 1;

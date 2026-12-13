@@ -6,7 +6,17 @@ from collections.abc import Iterable
 from typing import TextIO
 
 
+RECALL_PAGE_CHARS = 8000
+RECALL_MAX_CHARS = 200_000
 _CHUNK_SIZE = 64 * 1024
+
+
+def primary_output(refs, prefix="") -> str:
+    """Prefer diagnostics, then the original tool output. Inputs require an explicit name."""
+    for channel in ("error", "stdout", "stderr", "result_content"):
+        if prefix + channel in refs:
+            return prefix + channel
+    return ""
 
 
 def _skip(source: TextIO, count: int):
@@ -43,23 +53,26 @@ def output_page(source: TextIO, total: int, offset: int, query: str) -> dict:
     if query:
         match = _find(source, query, offset)
         if match < 0:
-            return dict(start=offset, end=offset, total=total, text="", match=-1)
+            return dict(start=offset, end=offset, total=total, text="", match=-1, prev=0, next=None)
         start = max(0, match - 200)
         source.seek(0)
     _skip(source, start)
-    text = source.read(min(8000, total - start))
+    text = source.read(min(RECALL_PAGE_CHARS, total - start))
     if match is not None and start > 0:
         boundary = text.find("\n", 0, match - start) + 1
         start += boundary
         text = text[boundary:]
-    return dict(start=start, end=start + len(text), total=total, text=text, match=match)
+    end = start + len(text)
+    return dict(start=start, end=end, total=total, text=text, match=match,
+                prev=max(0, start - RECALL_PAGE_CHARS) if start else None,
+                next=end if end < total else None)
 
 
 def _check_range(offset, limit, query):
     if type(offset) is not int or offset < 0:
         raise ValueError("offset must be a non-negative character offset")
-    if type(limit) is not int or not 1 <= limit <= 200_000:
-        raise ValueError("limit must be between 1 and 200000 characters")
+    if type(limit) is not int or not 1 <= limit <= RECALL_MAX_CHARS:
+        raise ValueError(f"limit must be between 1 and {RECALL_MAX_CHARS} characters")
     if query is not None and (not isinstance(query, str) or not query):
         raise ValueError("query must be a non-empty literal string")
 

@@ -29,7 +29,8 @@ function normalizeConfig(input, runtime = null) {
   config.thinking_mode = input.thinking_mode ?? 'disabled';
   config.thinking_budget = input.thinking_budget ?? 0;
   config.reasoning_effort = input.reasoning_effort ?? 'high';
-  config.stream_options_include_usage = input.stream_options_include_usage !== false;
+  config.stream_options_include_usage = input.stream_options_include_usage ?? DEFAULTS.stream_options_include_usage;
+  if (typeof config.stream_options_include_usage !== 'boolean') throw new Error('用量统计设置须为布尔值');
   config.enable_native_tools = input.enable_native_tools ?? false;
   if (typeof config.enable_native_tools !== 'boolean') throw new Error('原生工具设置须为布尔值');
   config.use_builtin_system_prompt = input.use_builtin_system_prompt ?? true;
@@ -53,6 +54,7 @@ function normalizeConfig(input, runtime = null) {
       config[key] = null;
       continue;
     }
+    if (!['number', 'string'].includes(typeof input[key])) throw new Error('运行限制数值无效');
     const value = Number(input[key]);
     if (!Number.isFinite(value) || (key !== 'max_run_seconds' && !Number.isInteger(value))
         || value < (key === 'max_run_seconds' ? 0 : 1) || value > max) throw new Error('运行限制数值无效');
@@ -84,7 +86,7 @@ class SettingsStore {
     const runtime = Object.hasOwn(input, 'runtime_config')
       ? validateRuntimeConfig(input.runtime_config)
       : { ...runtimeConfig(this.current.config), ...runtimeConfig(input) };
-    const config = normalizeConfig(input, runtime);
+    const config = normalizeConfig({ ...this.current.config, ...input }, runtime);
     let encrypted_key = this.current.encrypted_key;
     let api_key;
     if (input.clear_api_key === true) { encrypted_key = ''; api_key = ''; }

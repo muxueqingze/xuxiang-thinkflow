@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import stat
 
 
 DEFAULT_CONTEXT_FILENAMES = ("AGENTS.md", "context.md")
@@ -28,19 +29,30 @@ def default_skill_roots() -> list[str]:
     return [str(thinkflow_home() / "skills")]
 
 
+def workspace_ancestors(current: Path):
+    """Workspace instructions and skill discovery stop at the same checkout boundary."""
+    for parent in (current, *current.parents):
+        yield parent
+        if (parent / ".git").exists():
+            break
+
+
 def collect_context_files(cwd: str, extra_paths: list[str] | None = None) -> list[Path]:
     files: list[Path] = []
-    seen: set[str] = set()
+    seen: set[tuple[int, int]] = set()
 
     def add(path: Path):
         try:
             resolved = path.expanduser().resolve()
+            info = resolved.stat()
         except OSError:
             return
-        key = str(resolved).lower()
-        if key in seen or not resolved.is_file():
+        # WSL can see a case-insensitive Windows volume and a case-sensitive
+        # Linux checkout in the same session. Deduplicate files, not spellings.
+        identity = (info.st_dev, info.st_ino)
+        if identity in seen or not stat.S_ISREG(info.st_mode):
             return
-        seen.add(key)
+        seen.add(identity)
         files.append(resolved)
 
     home = thinkflow_home()
@@ -48,11 +60,9 @@ def collect_context_files(cwd: str, extra_paths: list[str] | None = None) -> lis
         add(home / name)
 
     current = Path(cwd).expanduser().resolve()
-    for parent in [current, *current.parents]:
+    for parent in workspace_ancestors(current):
         for name in WORKSPACE_CONTEXT_FILENAMES:
             add(parent / name)
-        if (parent / ".git").exists():
-            break
 
     for raw in extra_paths or []:
         path = Path(raw).expanduser()
@@ -64,21 +74,27 @@ def collect_context_files(cwd: str, extra_paths: list[str] | None = None) -> lis
 
 
 def build_context_prompt(cwd: str, extra_paths: list[str] | None = None, max_chars: int = 80_000) -> str:
+    if max_chars <= 0:
+        return ""
+    paths = collect_context_files(cwd, extra_paths=extra_paths)
     parts: list[str] = []
     remaining = max_chars
-    for path in collect_context_files(cwd, extra_paths=extra_paths):
-        if remaining <= 0:
-            break
+    for index, path in enumerate(paths):
         try:
-            body = path.read_text(encoding="utf-8", errors="replace")
+            with path.open(encoding="utf-8", errors="replace") as source:
+                body = source.read(remaining + 1)
         except OSError:
             continue
-        header = f"\n\n# Context file: {path}\n"
-        chunk = header + body.strip() + "\n"
-        if len(chunk) > remaining:
-            chunk = chunk[:remaining] + "\n[THINKFLOW CONTEXT TRUNCATED]\n"
-        parts.append(chunk)
+        chunk = f"\n\n# Context file: {path}\n{body.strip()}\n"
+        clipped = len(body) > remaining or len(chunk) > remaining
+        parts.append(chunk[:remaining])
         remaining -= len(chunk)
+        more = len(paths) - index - 1
+        if clipped or (not remaining and more):
+            parts.append("\n[THINKFLOW CONTEXT TRUNCATED]\n")
+            if more:
+                parts.append(f"另有 {more} 份上下文未注入，下一份为 {paths[index + 1]}。\n")
+            break
     if not parts:
         return ""
     return "# ThinkFlow injected context\n" + "".join(parts).strip() + "\n"

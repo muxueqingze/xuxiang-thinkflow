@@ -6,28 +6,26 @@ ThinkFlow Parser — 流式命令块解析器
 """
 
 import re
-from collections import deque
+from collections import OrderedDict
 from dataclasses import dataclass
-from enum import Enum
+from html import escape
+from io import StringIO
 from typing import Callable, Optional
+
+from .recall import RECALL_MAX_CHARS, RECALL_PAGE_CHARS
 
 
 # 支持的工具类型。append/touch/copy 属于可预测的确定性流式工具。
-JSON_TOOLS = ("update_plan", "grep", "glob", "list_files", "check")
-TOOLS = ("read", "write", "append", "mkdir", "touch", "copy", "bash", "edit", "python", "recall", *JSON_TOOLS)
+SEARCH_TOOLS = ("grep", "glob", "list_files")
+JSON_TOOLS = ("update_plan", *SEARCH_TOOLS, "check")
+FILE_WRITES = ("write", "append", "mkdir", "touch", "copy", "edit")
+TOOLS = ("read", *FILE_WRITES, "bash", "python", "recall", *JSON_TOOLS)
 
 # 最大缓冲区大小（防止格式错误导致无限增长）
 MAX_BUFFER_SIZE = 2 * 1024 * 1024  # 2MB
 
 # id 去重窗口：戳记单调递增，只需防近期重复，长会话不让集合无限增长。
 MAX_SEEN_IDS = 512
-
-
-class ParseState(Enum):
-    """解析器状态"""
-    IDLE = "idle"              # 扫描正常文本，寻找命令开始标签
-    IN_TAG = "in_tag"          # 读取开标签属性
-    IN_CONTENT = "in_content"  # 读取命令正文，等待结束标签
 
 
 @dataclass
@@ -93,25 +91,28 @@ class ParseError:
                                      position=self.position, position_scope=self.position_scope)
 
 
-def build_open_tag_re(allow_legacy_tags: bool = True) -> re.Pattern:
-    """Build command open-tag regex.
-
-    Canonical executable tags are namespaced with ``tf-`` (``<tf-write>``).
-    Legacy tags are still available for migration tests, but the agent runtime
-    defaults to canonical-only mode to avoid executing XML examples by accident.
-    """
-    prefix = r'(?P<prefix>tf-)'
-    if allow_legacy_tags:
-        prefix = r'(?P<prefix>tf-)?'
-    return re.compile(
-        r'<' + prefix + r'(?P<tool>' + '|'.join(TOOLS) + r')\s+'
-        r'(?P<attrs>[^>]*?)(?P<self_close>/?)>',
-        re.DOTALL,
-    )
+def escape_attribute(value) -> str:
+    """Double-quoted command attributes use only entities accepted by parse_attributes."""
+    return escape(str(value), quote=False).replace('"', "&quot;")
 
 
-# Backward-compatible regex for helper modules/tests that import OPEN_TAG_RE.
-OPEN_TAG_RE = build_open_tag_re(allow_legacy_tags=True)
+def find_tag_end(text: str, start: int) -> int:
+    """Locate a closing > outside quoted attributes in both execution and display."""
+    quote, escaped = "", False
+    for index in range(start, len(text)):
+        ch = text[index]
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif quote:
+            if ch == quote:
+                quote = ""
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == ">":
+            return index
+    return -1
 
 
 EDIT_DIVIDER_RE = re.compile(r'</old>\s*<new>')
@@ -146,6 +147,12 @@ def command_tag_prefixes(allow_legacy_tags: bool, plugin_tools: tuple[str, ...])
     return prefixes
 
 
+def command_tag_pattern(prefixes):
+    """An incomplete prefix can end at a chunk boundary, including a split />."""
+    names = "|".join(re.escape(prefix[1:]) for prefix in prefixes)
+    return re.compile(r"<(?P<name>" + names + r")(?=\s|/?>|/?$)")
+
+
 class StreamingParser:
     """
     流式命令块解析器。
@@ -163,28 +170,42 @@ class StreamingParser:
 
     def __init__(self, allow_legacy_tags: bool = True, *, check_receipt: Callable[[str], bool] | None = None,
                  plugin_tools: tuple[str, ...] = (), reasoning: bool = False):
-        self.buffer: str = ""
+        self.buffer = ""
         self._reasoning = reasoning
         self._line_start = True
         self._check_names = ("<tf-check", "<check") if allow_legacy_tags else ("<tf-check",)
         self.errors: list[ParseError] = []
-        self._seen_ids: set[str] = set()
-        self._seen_ids_order: deque[str] = deque()
+        self._seen_ids: OrderedDict[str, None] = OrderedDict()
         self._check_receipt = check_receipt
         self.allow_legacy_tags = allow_legacy_tags
         self.tools = (*TOOLS, *plugin_tools)
         self.json_tools = (*JSON_TOOLS, *plugin_tools)
         self.tag_prefixes = command_tag_prefixes(allow_legacy_tags, plugin_tools)
-        self.tag_start_re = re.compile('(?:' + '|'.join(map(re.escape, self.tag_prefixes)) + r')(?=[\s/>]|$)')
+        self.tag_start_re = command_tag_pattern(self.tag_prefixes)
+
+    @property
+    def buffer(self) -> str:
+        return self._incoming.getvalue()
+
+    @buffer.setter
+    def buffer(self, value: str):
+        self._incoming = StringIO()
+        self._incoming.write(value)
+        self._waiting_for = ""
+
+    def _wait_for(self, delimiter):
+        self._waiting_for = delimiter
+        self._overlap = self.buffer[-len(delimiter):]
+        self._checking = self.buffer.startswith(self._check_names)
 
     @property
     def pending_check(self) -> bool:
         """Once a condition opens, other channels may not overtake its verdict."""
-        return self.buffer.startswith(self._check_names)
+        return self._checking if self._waiting_for else self.buffer.startswith(self._check_names)
 
     def possible_check(self, suffix: str = "") -> bool:
         """A partial name is still ambiguous, e.g. <tf-c may start copy."""
-        if not self.buffer or len(self.buffer) >= len("<tf-check"):
+        if not 0 < self._incoming.tell() < len("<tf-check"):
             return False
         fragment = self.buffer + suffix[:len("<tf-check")]
         return any(name.startswith(fragment) and name != fragment for name in self._check_names)
@@ -202,10 +223,8 @@ class StreamingParser:
 
         不完整的命令块会保留在缓冲区，等待后续输入。
         """
-        self.buffer += text
-
-        # 防止缓冲区无限增长
-        if len(self.buffer) > MAX_BUFFER_SIZE:
+        self._incoming.write(text)
+        if self._incoming.tell() > MAX_BUFFER_SIZE:
             self.errors.append(ParseError(
                 message=f"缓冲区超过上限 {MAX_BUFFER_SIZE}，可能有未闭合标签。清空缓冲区。",
                 raw=self.buffer[:200],
@@ -214,6 +233,14 @@ class StreamingParser:
             self.buffer = ""
             return []
 
+        if self._waiting_for:
+            # Do not copy the accumulated file for each token. Inspect only the
+            # delta and the suffix which could complete a split closing tag.
+            window = self._overlap + text
+            if self._waiting_for not in window:
+                self._overlap = window[-len(self._waiting_for):]
+                return []
+            self._waiting_for = ""
         commands: list[Command] = []
 
         while True:
@@ -231,6 +258,7 @@ class StreamingParser:
         返回 None 表示干净。返回 ParseError 表示有残缺命令。
         """
         self._line_start = True
+        self._waiting_for = ""
         if not self.buffer.strip():
             self.buffer = ""
             return None
@@ -273,7 +301,6 @@ class StreamingParser:
 
         if start > 0:
             self._consume_prose(start)
-            start = 0
 
         if self.buffer in self.tag_prefixes:
             return None  # The tool name may still be growing across chunks.
@@ -281,7 +308,7 @@ class StreamingParser:
             # A complete command may start a reasoning line or follow a real
             # command. A tag embedded in prose may just describe a future action.
             self.errors.append(ParseError(
-                message="思考行内的标签未执行。讨论写法用反引号，实际操作请从新行开头或回复正文发出。条件成立才执行时，先检查再写入。",
+                message="思考行内的标签未执行。讨论写法用反引号，条件成立才执行时先检查再写入。",
                 kind="inline_thought",
             ))
             self.buffer = ""
@@ -295,38 +322,22 @@ class StreamingParser:
             self.buffer = ""
             return None
 
-        parsed = self._parse_open_tag(start)
+        parsed = self._parse_open_tag(0)
         if parsed is None:
-            self.buffer = self.buffer[start:]
+            self._wait_for(">")
             return None
-
         tool, prefix, attrs_str, self_closing, tag_end = parsed
-
-        if self_closing:
-            full = self.buffer[start:tag_end]
-            cmd = self._build_command(tool, attrs_str, None, full)
-            self.buffer = self.buffer[tag_end:]
-            if cmd:
-                return cmd
-            return None
-
-        close_tag = f"</{prefix}{tool}>"
-        close_pos = self.buffer.find(close_tag, tag_end)
-
-        if close_pos == -1:
-            self.buffer = self.buffer[start:]
-            return None
-
-        content = self.buffer[tag_end:close_pos]
-        end = close_pos + len(close_tag)
-        full = self.buffer[start:end]
-
-        cmd = self._build_command(tool, attrs_str, content, full)
-        self.buffer = self.buffer[end:]
-
-        if cmd:
-            return cmd
-        return None
+        content, end = None, tag_end
+        if not self_closing:
+            close_tag = f"</{prefix}{tool}>"
+            close_pos = self.buffer.find(close_tag, tag_end)
+            if close_pos < 0:
+                self._wait_for(close_tag)
+                return None
+            content = self.buffer[tag_end:close_pos]
+            end = close_pos + len(close_tag)
+        raw, self.buffer = self.buffer[:end], self.buffer[end:]
+        return self._build_command(tool, attrs_str, content, raw)
 
     def _find_open_start(self) -> Optional[int]:
         """Find the first executable ThinkFlow tag candidate in the buffer."""
@@ -342,17 +353,13 @@ class StreamingParser:
 
     def _keep_possible_tag_tail(self) -> None:
         start = self.buffer.rfind("<")
-        if start < 0 or not self._is_potential_tag_prefix(self.buffer[start:]):
+        tail = self.buffer[start:]
+        if start < 0 or not any(prefix.startswith(tail) for prefix in self.tag_prefixes):
             start = len(self.buffer)
         self._consume_prose(start)
 
-    def _is_potential_tag_prefix(self, tail: str) -> bool:
-        if not tail or tail == "<":
-            return True
-        return any(prefix.startswith(tail) for prefix in self.tag_prefixes)
-
     def _parse_open_tag(self, start: int) -> Optional[tuple[str, str, str, bool, int]]:
-        tag_end = self._find_unquoted_gt(start)
+        tag_end = find_tag_end(self.buffer, start + 1)
         if tag_end < 0:
             return None
         tag = self.buffer[start:tag_end + 1]
@@ -377,33 +384,12 @@ class StreamingParser:
             return None
         return tool, prefix, attrs_str.strip(), self_closing, tag_end + 1
 
-    def _find_unquoted_gt(self, start: int) -> int:
-        quote = ""
-        escaped = False
-        for index in range(start + 1, len(self.buffer)):
-            ch = self.buffer[index]
-            if escaped:
-                escaped = False
-                continue
-            if ch == "\\":
-                escaped = True
-                continue
-            if quote:
-                if ch == quote:
-                    quote = ""
-                continue
-            if ch in ('"', "'"):
-                quote = ch
-                continue
-            if ch == ">":
-                return index
-        return -1
     def _build_command(
         self, tool: str, attrs_str: str,
         content: Optional[str], raw: str
     ) -> Optional[Command]:
         """从提取的标签属性和正文构建 Command 对象。"""
-        attrs = _parse_attrs(attrs_str)
+        attrs = parse_attributes(attrs_str)
         cmd_id = attrs.get("id", "")
         if not cmd_id:
             self.errors.append(ParseError(
@@ -441,7 +427,7 @@ class StreamingParser:
         injected = int(injected_value)
 
         # 按工具类型校验必需属性
-        if tool in ("read", "write", "append", "mkdir", "touch", "copy", "edit") and not path:
+        if (tool == "read" or tool in FILE_WRITES) and not path:
             self.errors.append(ParseError(
                 message=f"<{tool} id={cmd_id}> 缺少 path 属性",
                 kind="missing_path",
@@ -457,9 +443,12 @@ class StreamingParser:
             ))
             return None
 
-        if tool == "bash" and not cmd_str:
+        if tool == "python":
+            cmd_str = _unescape_command_tags(content or "")
+        if tool in ("bash", "python") and (not cmd_str or cmd_str.isspace()):
+            required = "cmd 属性" if tool == "bash" else "标签之间的 Python 源码"
             self.errors.append(ParseError(
-                message=f"<bash id={cmd_id}> 缺少 cmd 属性",
+                message=f"<{tool} id={cmd_id}> 缺少 {required}",
                 kind="missing_cmd",
                 raw=raw[:100],
             ))
@@ -504,7 +493,8 @@ class StreamingParser:
                 return None
         if tool in ("read", "recall"):
             ranges = (("offset", "0", 0, None, "非负整数"),
-                      ("limit", "8000", 1, 200000, "1..200000之间的整数")) if tool == "recall" else (
+                      ("limit", str(RECALL_PAGE_CHARS), 1, RECALL_MAX_CHARS,
+                       f"1..{RECALL_MAX_CHARS}之间的整数")) if tool == "recall" else (
                 ("offset", None, 1, None, "从1开始的整数行号"),
                 ("limit", None, 1, None, "正整数行数"),
             )
@@ -529,9 +519,6 @@ class StreamingParser:
         # 按工具处理正文
         if tool in ("write", "append") or tool in self.json_tools:
             command.content = _unescape_command_tags(content or "")
-
-        elif tool == "python":
-            command.cmd = _unescape_command_tags(content or "")
 
         elif tool == "edit":
             if content:
@@ -563,14 +550,10 @@ class StreamingParser:
 
         # Only accepted commands own an ID. A malformed command has no effect
         # and may be corrected using the same ID on the next response.
-        if repeated:
-            return command
-        self._seen_ids.add(cmd_id)
-        self._seen_ids_order.append(cmd_id)
-        if len(self._seen_ids_order) > MAX_SEEN_IDS:
-            oldest = self._seen_ids_order.popleft()
-            self._seen_ids.discard(oldest)
-
+        if not repeated:
+            self._seen_ids[cmd_id] = None
+            if len(self._seen_ids) > MAX_SEEN_IDS:
+                self._seen_ids.popitem(last=False)
         return command
 
     def reset(self):
@@ -579,7 +562,6 @@ class StreamingParser:
         self._line_start = True
         self.errors.clear()
         self._seen_ids.clear()
-        self._seen_ids_order.clear()
 
 
 def _unescape_command_tags(text: str) -> str:
@@ -591,7 +573,7 @@ def _unescape_command_tags(text: str) -> str:
     return text.replace("<\\/tf-", "</tf-").replace("<\\/write>", "</write>").replace("<\\/edit>", "</edit>")
 
 
-def _parse_attrs(attrs: str) -> dict[str, str]:
+def parse_attributes(attrs: str) -> dict[str, str]:
     """Parse quoted XML-like attributes without treating escaped quotes as terminators."""
     result: dict[str, str] = {}
     i = 0

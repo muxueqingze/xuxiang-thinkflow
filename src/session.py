@@ -45,6 +45,24 @@ def _belongs_to(path, owner):
     return isinstance(owner, str) and os.path.normcase(owner) == os.path.normcase(path.name)
 
 
+def append_journal(path, entry, *, validate_first=None, separators=None):
+    """Append one durable JSON line, truncating a torn final write first."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        if stream.tell():
+            if validate_first:
+                stream.seek(0)
+                validate_first(stream.readline())
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                stream.seek(0)
+                stream.truncate(stream.read().rfind(b"\n") + 1)
+                stream.seek(0, os.SEEK_END)
+        stream.write((json.dumps(entry, ensure_ascii=False, separators=separators) + "\n").encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def _journal_entry(line, path, prefix):
     """Only a torn tail of our own JSONL can be discarded on the next append."""
     if not line.endswith(b'\n'):
@@ -58,6 +76,27 @@ def _journal_entry(line, path, prefix):
     if not isinstance(entry, dict) or not entry:
         raise InvalidSessionError(f"无法确认日志归属：{path}")
     return entry
+
+
+def original_receipts(snapshot):
+    """A skipped command or a later ID conflict cannot replace the executed receipt."""
+    receipts = {}
+    for record in snapshot.get("context", {}).get("records", ()):
+        if record.get("status") != "skipped":
+            receipts.setdefault(record["id"], record)
+    return receipts
+
+
+def completed_intent(snapshot, event, receipt):
+    """Close a torn completion only when its original arguments are still identifiable."""
+    if (event.get("type") != "tool_started" or not receipt or receipt.get("tool") != event.get("tool")
+            or receipt.get("status") not in ("success", "failed", "conflict")):
+        return None
+    # Older native snapshots kept the JSON identity only in the rolling ID window.
+    fingerprint = (receipt.get("native_fingerprint")
+                   or snapshot.get("command_fingerprints", {}).get(event["id"]) or receipt.get("content_hash"))
+    if fingerprint and fingerprint == event.get("input_hash"):
+        return {**event, "type": "tool_completed", "status": receipt["status"]}
 
 
 def _verified_prefix(stream, prefix):
@@ -150,20 +189,7 @@ class SessionStore:
         return event
 
     def _journal(self, event):
-        self.journal_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.journal_path.open("a+b") as stream:
-            if stream.tell():
-                stream.seek(0)
-                self._execution_entry(stream.readline())
-                stream.seek(-1, os.SEEK_END)
-                if stream.read(1) != b"\n":
-                    stream.seek(0)
-                    committed_end = stream.read().rfind(b"\n") + 1
-                    stream.truncate(committed_end)
-                    stream.seek(0, os.SEEK_END)
-            stream.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
+        append_journal(self.journal_path, event, validate_first=self._execution_entry)
 
     def _on_event(self, event):
         kind = event["type"]
@@ -210,10 +236,7 @@ class SessionStore:
         if not pending:
             return settled
         records = snapshot.setdefault("context", {}).setdefault("records", [])
-        known = {}
-        for record in records:
-            if record.get('status') != 'skipped':
-                known.setdefault(record['id'], record)
+        known = original_receipts(snapshot)
         executed = snapshot.setdefault("executed_ids", [])
         fingerprints = snapshot.setdefault("command_fingerprints", {})
         for event in pending.values():
@@ -223,11 +246,8 @@ class SessionStore:
             # A crash after snapshot replace but before journal completion already
             # has a committed receipt. Preserve that result instead of downgrading it.
             if identifier in known:
-                receipt = known[identifier]
-                if (settle_intents and receipt.get('status') in ('success', 'failed', 'conflict')
-                        and fingerprints.get(identifier) == event.get('input_hash')):
-                    # Settle the journal before compaction can discard the receipt.
-                    self._journal({**event, 'type': 'tool_completed', 'status': receipt['status']})
+                if settle_intents and (completed := completed_intent(snapshot, event, known[identifier])):
+                    self._journal(completed)
                 continue
             records.append({
                 "id": identifier, "tool": event["tool"], "status": "unknown",
@@ -259,8 +279,10 @@ class SessionStore:
     @staticmethod
     def _source_signature(path):
         stat = path.stat()
-        changes = path.with_suffix('.changes.jsonl')
-        delta_stat = changes.stat() if changes.exists() else None
+        try:
+            delta_stat = path.with_suffix('.changes.jsonl').stat()
+        except FileNotFoundError:
+            delta_stat = None
         signature = [stat.st_mtime_ns, stat.st_size,
                      delta_stat.st_mtime_ns if delta_stat else 0,
                      delta_stat.st_size if delta_stat else 0]
@@ -274,11 +296,11 @@ class SessionStore:
     @staticmethod
     def _read_index(path):
         index_path = path.with_suffix('.index')
-        if not index_path.exists():
-            return None
         try:
             with index_path.open(encoding='utf-8') as stream:
                 index = json.load(stream)
+        except FileNotFoundError:
+            return None
         except ValueError:
             index = None
         # The old index had no version or owner, but always had both fields.
@@ -340,20 +362,10 @@ class SessionStore:
 
     def _append_changes(self, changes):
         entry = {'checkpoint': self._checkpoint_id, 'snapshot': self.path.name, 'changes': changes}
-        with self.changes_path.open('a+b') as stream:
-            if stream.tell():
-                stream.seek(-1, os.SEEK_END)
-                if stream.read(1) != b'\n':
-                    stream.seek(0)
-                    committed_end = stream.read().rfind(b'\n') + 1
-                    stream.truncate(committed_end)
-                    stream.seek(0, os.SEEK_END)
-            stream.write((json.dumps(entry, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8'))
-            stream.flush()
-            os.fsync(stream.fileno())
+        append_journal(self.changes_path, entry, separators=(',', ':'))
 
-    @classmethod
-    def _write_index(cls, path, snapshot, digest, *, source=None):
+    @staticmethod
+    def _index_info(snapshot, digest):
         messages = snapshot.get('messages', []) or []
         requests = snapshot.get("conversation", {}).get("requests", [])
         preview = [{"role": "user", "content": requests[0]["text"]}] if requests else messages
@@ -366,7 +378,7 @@ class SessionStore:
                 start = text[:89] + '…' if len(text) > 90 else text
                 break
         desktop = snapshot.get('desktop', {})
-        info = {'start': start, 'messages': len(messages),
+        return {'start': start, 'messages': len(messages),
                 'archive': _is_archive(snapshot),
                 'archive_owner': snapshot.get('_history_source'),
                 'records': len((snapshot.get('context', {}) or {}).get('records', []) or []),
@@ -374,9 +386,12 @@ class SessionStore:
                 'desktop': {name: desktop[name] for name in
                             ('id', 'cwd', 'title', 'title_custom', 'pinned', 'archived', 'updated_at')
                             if name in desktop}}
-        index = {'version': 2, 'snapshot': path.name, 'source': source or cls._source_signature(path), 'info': info}
+
+    @classmethod
+    def _write_index(cls, path, snapshot, digest):
+        index = {'version': 2, 'snapshot': path.name, 'source': cls._source_signature(path),
+                 'info': cls._index_info(snapshot, digest)}
         cls._write_json_atomic(path.with_suffix('.index'), index)
-        return index
 
     def discover(self) -> list[Path]:
         """Return known session snapshots, newest first."""
@@ -430,14 +445,18 @@ class SessionStore:
                 if source != cls._source_signature(path):
                     raise StaleSessionError("会话在读取时已更新，请重新载入。")
                 digest = snapshot.get('_history_digest') or cls._snapshot_digest(snapshot)
-                index = cls._write_index(path, snapshot, digest, source=source)
+                # Listing snapshots must also work on read-only media. Only a
+                # save publishes the index alongside its exact revision.
+                info = cls._index_info(snapshot, digest)
+            else:
+                info = index["info"]
         except InvalidSessionError as exc:
             return {"path": str(path), "error": str(exc), "unrelated": True}
         except Exception as exc:
             return {"path": str(path), "error": str(exc)}
         mtime = max(source[0], source[2]) / 1_000_000_000
         return {
-            **index['info'], "path": str(path),
+            **info, "path": str(path),
             "mtime": mtime,
             "timestamp": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S") if mtime else "",
         }

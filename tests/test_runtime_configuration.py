@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.cli import main, switch_model
+from src.cli import (build_model_selection_items, build_slash_completer, handle_slash_command, main,
+                     render_models, set_sandbox_profile, switch_model, thinking_preset_value)
 from src.configuration import Configuration, redact_config
 from src.model_registry import ModelCatalog, merge_active_provider, provider_catalog
 from src.runtime import build_agent_config, create_agent, effective_config
@@ -25,6 +26,134 @@ def settings():
 class RuntimeConfigurationTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_flat_model_selection_and_refresh_do_not_change_session_identity(self):
+        agent = create_agent({'base_url':'https://flat.invalid', 'model':'a', 'api_key':'demo', 'models':['a','b']}, '', self.root)
+        self.addCleanup(lambda: asyncio.run(agent.close()))
+        p = agent.config.provider
+        self.assertEqual([x.value.model for x in build_model_selection_items(agent) if x.meta], ['a'])
+        with patch("src.cli.discover_openai_models", return_value=ModelCatalog('default', p.base_url, ['b','c'])) as fetch, \
+                patch("src.cli.renderer.console.print") as output:
+            render_models(agent, refresh=True)
+        fetch.assert_called_once()
+        self.assertEqual(p.available_models, ['b','c'])
+        self.assertIn('* a', ' '.join(str(item.args) for item in output.call_args_list))
+        self.assertEqual(p.profile_name, '')
+        chosen = next(x.value for x in build_model_selection_items(agent) if x.value.model == 'c')
+        with patch("src.cli.renderer.render_info"):
+            switch_model(agent, chosen)
+        self.assertEqual((p.model, p.profile_name), ('c',''))
+
+    def test_menu_and_typed_model_retain_the_same_live_options_and_endpoint(self):
+        from prompt_toolkit.document import Document
+        raw = settings()
+        raw['providers']['first']['models'] = ['one', 'one-b']
+        agent = create_agent(raw, '', self.root)
+        self.addCleanup(lambda: asyncio.run(agent.close()))
+        p = agent.config.provider
+        p.max_tokens = 9000
+        other = next(i for i in build_slash_completer(agent).get_completions(Document('/model tw'), None))
+        self.assertEqual(other.text, 'second/two')
+        with patch("src.cli.renderer.render_info"):
+            switch_model(agent, 'one-b')
+            self.assertEqual(p.max_tokens, 9000)
+            switch_model(agent, next(item.value for item in build_model_selection_items(agent) if item.value.model == 'one'))
+            self.assertEqual(p.max_tokens, 9000)
+            switch_model(agent, other.text)
+        self.assertEqual((p.profile_name,p.base_url,p.model),('second','https://second.invalid','two'))
+
+    def test_same_name_with_rotated_credentials_replaces_the_client(self):
+        import httpx
+
+        agent = create_agent(settings(), "", self.root, client_factory=lambda **options: httpx.AsyncClient(
+            **options, transport=httpx.MockTransport(lambda _: httpx.Response(200))))
+        self.addCleanup(lambda: asyncio.run(agent.close()))
+        previous = agent.client
+        agent.config.provider.provider_profiles[0].api_key = "replacement-key"
+        with patch("src.cli.renderer.render_info"):
+            switch_model(agent, "first/one")
+        self.assertTrue(previous.is_closed)
+        self.assertEqual(agent.client.headers["Authorization"], "Bearer replacement-key")
+        self.assertNotIn("replacement-key", agent.executor.redact_output("replacement-key"))
+
+    def test_submitted_completions_match_the_thinking_and_permission_commands(self):
+        from prompt_toolkit.document import Document
+        agent = create_agent({'provider':'anthropic', 'thinking_budget':12000, 'max_tokens':24000}, '', self.root)
+        self.addCleanup(lambda: asyncio.run(agent.close()))
+        complete = build_slash_completer(agent).get_completions
+        levels = [o.text for o in complete(Document('/thinking '), None)]
+        self.assertIn('light', levels)
+        self.assertIn('12000', levels)
+        self.assertTrue(all(thinking_preset_value(value) is not None for value in levels))
+        with patch("src.cli.renderer.render_error") as error:
+            handle_slash_command('/sandbox unknown', agent)
+        self.assertIn('read-only', error.call_args.args[0])
+
+    def test_permission_change_preserves_process_limits_and_resets_access(self):
+        agent = create_agent({'security':{'profile':'open', 'bash_timeout_seconds':42.5,
+                                         'max_bash_output_chars':5000}}, '', self.root)
+        self.addCleanup(lambda: asyncio.run(agent.close()))
+        for target in ('read-only', 'workspace-write'):
+            set_sandbox_profile(agent, target)
+            policy = agent.config.security
+            self.assertIs(agent.executor.security, policy)
+            self.assertEqual((policy.bash_timeout_seconds, policy.max_bash_output_chars), (42.5, 5000))
+            self.assertEqual(agent.executor.allowed_paths, policy.normalized_roots(str(self.root)))
+            self.assertEqual(policy.allowed_roots, [str(self.root)])
+            self.assertNotIn('*', policy.env_passthrough)
+            self.assertFalse(policy.allow_sensitive_paths)
+            self.assertEqual(policy.read_only, target == 'read-only')
+
+    def test_doctor_runs_without_settings_and_never_discovers_models(self):
+        configured = settings()
+        configured['providers']['first'].update(model='auto', model_discovery={'enabled':True})
+        configured['security'] = {'profile':'locked'}
+        for raw in ({}, configured):
+            layers = Configuration(self.root, [('user', raw)])
+            with self.subTest(empty=not raw), patch.dict(os.environ, {'THINKFLOW_HOME':str(self.root)}, clear=True), \
+                    patch('sys.argv', ['thinkflow','--cwd',str(self.root),'--doctor']), \
+                    patch('src.cli.load_configuration', return_value=layers), \
+                    patch('src.model_registry.discover_openai_models') as network, \
+                    patch('src.cli.renderer.console.print') as output, self.assertRaises(SystemExit) as stopped:
+                main()
+            self.assertEqual(stopped.exception.code, 0)
+            network.assert_not_called()
+            rendered = ' '.join(str(c.args) for c in output.call_args_list)
+            self.assertIn('ThinkFlow Doctor', rendered)
+            self.assertIn('off' if raw else 'missing', rendered)
+
+    def test_cli_appends_whole_paths_and_replaces_the_domain_allowlist(self):
+        raw = {'context':{'files':'GUIDE.md'}, 'interfaces':{'skills':{'roots':'local-skills'},
+               'web':{'allowed_domains':['*']}}}
+        argv = ['thinkflow','--cwd',str(self.root),'--print-system-prompt', '--context-file','EXTRA.md',
+                '--skill-root','shared-skills','--web-allow-domain','docs.example.org']
+        with patch.dict(os.environ, {'THINKFLOW_HOME':str(self.root)}, clear=True), patch('sys.argv',argv), \
+                patch('src.cli.load_configuration', return_value=Configuration(self.root,[('user',raw)])), \
+                patch('src.cli.resolve_system_prompt',return_value='') as resolve, patch('builtins.print'):
+            main()
+        actual = resolve.call_args.args[0]
+        self.assertEqual(actual['context']['files'], ['GUIDE.md','EXTRA.md'])
+        self.assertEqual(actual['interfaces']['skills']['roots'], ['local-skills','shared-skills'])
+        self.assertEqual(actual['interfaces']['web']['allowed_domains'], ['docs.example.org'])
+
+    def test_auto_models_respect_each_profiles_own_preference_and_list_discovers_once(self):
+        pair = ['glm-5.2','kimi-k2']
+        raw = settings()
+        raw['providers']['first'].update(model='auto', models=pair, model_preference=['kimi-k2'],
+                                        model_discovery={'enabled':True})
+        raw['providers']['second'].update(model='auto', models=pair, model_preference='kimi-k2')
+        raw['providers']['third'].update(model='auto', models=pair)
+        cfg = build_agent_config(raw, '', self.root).provider
+        self.assertEqual([p.model for p in cfg.provider_profiles], ['kimi-k2','kimi-k2','glm-5.2'])
+        self.assertEqual(cfg.model, 'kimi-k2')
+        with patch.dict(os.environ, {'THINKFLOW_HOME':str(self.root)}, clear=True), \
+                patch('sys.argv', ['thinkflow','--cwd',str(self.root),'--list-models']), \
+                patch('src.cli.load_configuration', return_value=Configuration(self.root,[('user',raw)])), \
+                patch('src.model_registry.discover_openai_models', return_value=ModelCatalog('first','https://first.invalid',pair)) as lookup, \
+                patch('src.cli.renderer.console.print') as output:
+            main()
+        lookup.assert_called_once()
+        self.assertIn('* kimi-k2', ' '.join(str(x.args) for x in output.call_args_list))
 
     def test_credentials_across_configuration_sources(self):
         for global_key in ("", "key-global"):
@@ -67,6 +196,37 @@ class RuntimeConfigurationTests(unittest.TestCase):
                     provider_catalog(config, name)
                     self.assertEqual(discover.call_args.kwargs["api_key"], expected)
                     self.assertEqual(discover.call_args.kwargs["base_url"], f"https://{name}.invalid")
+
+    def test_selecting_a_sandbox_resets_previous_explicit_grants(self):
+        source = {"security": {"profile": "open", "allowed_roots": None, "allow_sensitive_paths": True,
+                               "bash_policy": "unrestricted", "approval_mode": "approve_all",
+                               "env_passthrough": ["*"], "read_only": False, "bash_timeout_seconds": 9}}
+        layers = Configuration(self.root, [("old template", source)])
+        for flags in (["--sandbox", "read-only"], ["--set", "security.profile=read-only"]):
+            argv = ["thinkflow", "--cwd", str(self.root), "--doctor", *flags]
+            with self.subTest(flags=flags), patch("sys.argv", argv), \
+                    patch("src.cli.load_configuration", return_value=layers), \
+                    patch("src.cli.render_doctor", return_value=0) as inspect:
+                with self.assertRaisesRegex(SystemExit, "0"):
+                    main()
+                config = inspect.call_args.args[0]
+                policy = build_agent_config(config, "", str(self.root)).security
+                self.assertTrue(policy.read_only)
+                self.assertEqual(policy.bash_policy, "off")
+                self.assertEqual(policy.approval_mode, "request_all")
+                self.assertEqual(policy.allowed_roots, [str(self.root)])
+                self.assertFalse(policy.allow_sensitive_paths)
+                self.assertNotIn("*", policy.env_passthrough)
+                self.assertEqual(policy.bash_timeout_seconds, 9)
+
+    def test_doctor_reports_invalid_security_settings_as_configuration_errors(self):
+        for value in ('security.write_roots=out', 'security.approval_mode=unknown', 'security=oops'):
+            with self.subTest(value=value), patch("sys.argv", ["thinkflow", "--doctor", "--set", value]), \
+                    patch("src.cli.renderer.render_error") as report, \
+                    patch("src.cli.load_configuration", return_value=Configuration(self.root, [])):
+                with self.assertRaisesRegex(SystemExit, "1"):
+                    main()
+                self.assertIn("security", report.call_args.args[0])
 
     def test_cli_keys_and_model_ids_through_real_switch(self):
         raw = settings()

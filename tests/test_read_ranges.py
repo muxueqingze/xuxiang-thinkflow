@@ -319,8 +319,8 @@ class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
         client = httpx.AsyncClient(base_url=provider.base_url, transport=httpx.MockTransport(receive))
         config = AgentConfig(cwd=str(store.cwd), provider=provider, max_read_chars=max_read_chars,
                              security=SecurityPolicy(allowed_roots=[str(self.root)]))
-        with patch.object(AgentLoop, '_new_http_client', return_value=client):
-            agent = AgentLoop(config, event_sink=lambda event: None)
+        agent = AgentLoop(config, event_sink=lambda event: None)
+        agent.client = client
         store.bind(agent)
         try:
             yield agent, requests

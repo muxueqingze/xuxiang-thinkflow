@@ -97,6 +97,29 @@ class WriteConditions(DecisionFixture):
                 self.assertNotIn(SUCCESS, json.dumps(self.bodies[-1]))
                 self.assertEqual(invoked, [])
 
+    async def test_write_roots_apply_on_both_wires_and_to_declared_targets(self):
+        calls = []
+        async def publish(args):
+            calls.append(args)
+            return "published"
+        for name in ("text", "write", "publish"):
+            call = native_write(None)
+            fn = call["choices"][0]["delta"]["tool_calls"][0]["function"]
+            if name == "publish":
+                fn.update(name=name, arguments=json.dumps({"output": "result.txt"}))
+            script = [WRITE + SUCCESS] if name == "text" else Stream(
+                call, choice({"content": SUCCESS}, "tool_calls"), "[DONE]")
+            with self.subTest(name=name):
+                a = await self.setup_agent(script, [FIXED], enable_native_tools=True,
+                                           security={"write_roots": ["allowed"]})
+                a.tool_registry.register(ToolSpec("publish", "save", {"type": "object",
+                    "properties": {"output": {"type": "string"}}}, write_target="output"), publish)
+                await a.run("Publish.")
+                self.assertEqual(self.answer(), FIXED)
+                self.assertIn("write_roots", a.context.records[0].error)
+                self.assertFalse(self.out.exists() or (self.root / "result.txt").exists())
+                self.assertEqual(calls, [])
+
     async def test_changed_source_conflicts_even_if_predicate_still_true(self):
         def drift(e):
             if e["type"] == "write_condition_checked":

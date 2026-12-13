@@ -79,6 +79,53 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent._turn_count, 1)
         self.assertEqual([e["id"] for e in events if e["type"] == "tool_completed"], ["1", "2"])
 
+    async def test_run_from_host_exception_handler_still_settles_the_queue(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        def on_event(event):
+            if event["type"] == "stream_finished":
+                asyncio.get_running_loop().call_soon(release.set)
+
+        agent, _, _ = self.agent(sink=on_event)
+
+        async def execute(command):
+            started.set()
+            await release.wait()
+            return ExecutionResult(True, command.tool)
+
+        async def stream(_):
+            yield thinking('<tf-write id="1" path="a">a</tf-write>')
+            await started.wait()
+            yield stop()
+
+        agent.executor.execute = execute
+        agent._process_stream = stream
+        try:
+            raise LookupError("host chose the alternative task")
+        except LookupError:
+            await agent.run("write")
+        self.assertEqual([r.status for r in agent.context.records], ["success"])
+
+    async def test_interrupting_result_barrier_records_the_entire_accepted_delta(self):
+        agent, _, _ = self.agent()
+        started = asyncio.Event()
+
+        async def read(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        agent.executor.read = read
+        self.stream(agent, [thinking('<tf-read id="1" path="a" need_result="true" />'
+                                    '<tf-write id="2" path="b">b</tf-write>'), stop()])
+        task = asyncio.create_task(agent.run("read"))
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual([(r.id, r.status) for r in agent.context.records],
+                         [("1", "cancelled"), ("2", "skipped")])
+
     async def test_explicit_read_returns_before_dependent_write(self):
         agent, _, _ = self.agent()
         agent.executor.read = AsyncMock(return_value=ExecutionResult(success=True, tool="read", content="fact"))
@@ -90,6 +137,29 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent.context.records[0].tool, "read")
         self.assertEqual(agent.context.records[1].status, "skipped")
         self.assertEqual(agent.context.next_stamp, 3)
+
+    async def test_buffered_events_give_cancellation_a_chance_before_an_action(self):
+        agent, _, response = self.agent()
+        agent.executor.execute = AsyncMock()
+        delivered = []
+
+        async def stream(_):
+            # The provider already has every frame in memory. Neither network nor
+            # tool I/O will otherwise give the pending stop a turn.
+            asyncio.get_running_loop().call_soon(task.cancel)
+            for i in range(100):
+                delivered.append(i)
+                yield thinking('buffered\n')
+            yield thinking('<tf-write id="1" path="sample">late</tf-write>')
+            yield stop()
+
+        agent._process_stream = stream
+        task = asyncio.create_task(agent.run('Stop during the stream.'))
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertLess(len(delivered), 100)
+        agent.executor.execute.assert_not_awaited()
+        self.assertTrue(response.closed)
 
     async def test_failure_interrupts_stalled_stream_and_skips_queue(self):
         agent, _, response = self.agent()
@@ -136,10 +206,87 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertTrue(response.closed)
         self.assertEqual(executed, ["1"])
-        self.assertEqual({r.status for r in agent.context.records}, {"cancelled", "skipped"})
+        self.assertEqual([(r.id, r.status) for r in agent.context.records],
+                         [("1", "cancelled"), ("2", "skipped")])
         self.assertEqual(events[-1]["type"], "run_finished")
         self.assertTrue(events[-1]["cancelled"])
         self.assertFalse([t for t in asyncio.all_tasks() if "CommandExecutionQueue" in repr(t.get_coro())])
+
+    async def test_unknown_receipt_halts_an_information_batch_including_explicit_reads(self):
+        for explicit in ("", ' need_result="true"'):
+            with self.subTest(explicit=explicit):
+                agent, _, _ = self.agent()
+                agent.executor.read = AsyncMock(side_effect=lambda *a, **kw: ExecutionResult(
+                    success=False, tool="read", status="unknown", error="outcome not confirmed"))
+                self.stream(agent, [thinking('<tf-read id="1" path="a" />'
+                                            f'<tf-read id="2" path="b"{explicit} />'), stop()])
+                await agent.run("read")
+                self.assertEqual(agent.stopped_reason, "unconfirmed_side_effect")
+                self.assertEqual(agent.executor.read.await_count, 1)
+                self.assertEqual([r.status for r in agent.context.records], ["unknown", "skipped"])
+
+    async def test_cancelling_before_slow_stream_close_prevents_the_next_write(self):
+        agent, _, response = self.agent()
+        active = asyncio.Event()
+        release = asyncio.Event()
+        writes = []
+
+        async def execute(command):
+            writes.append(command.id)
+            active.set()
+            await release.wait()
+            return ExecutionResult(True, command.tool)
+
+        async def stream(_):
+            yield thinking('<tf-write id="1" path="a">x</tf-write><tf-write id="2" path="b">y</tf-write>')
+            await asyncio.Event().wait()
+
+        async def close():
+            release.set()
+            await asyncio.sleep(0)
+
+        agent.executor.execute = execute
+        agent._process_stream = stream
+        response.aclose = close
+        task = asyncio.create_task(agent.run("write"))
+        await active.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(writes, ["1"])
+        self.assertEqual(agent.context.records[-1].status, "skipped")
+
+    async def test_approval_arriving_after_cancellation_cannot_start_a_handler(self):
+        pending = asyncio.Event()
+        release = asyncio.Event()
+
+        async def approve(*_):
+            pending.set()
+            await release.wait()
+            return True
+
+        async def close():
+            release.set()
+            await asyncio.sleep(0)
+
+        async def stream(_):
+            yield thinking('<tf-touch id="1" path="a" />')
+            await asyncio.Event().wait()
+
+        agent, _, response = self.agent(approval=approve)
+        agent.config.security.approval_mode = "request_all"
+        handler = AsyncMock(return_value="unexpected")
+        agent.tool_registry.register(ToolSpec("touch", "Fixture", {}, kind="output", flow="delayed",
+                                               risk="high"), handler)
+        response.aclose = close
+        agent._process_stream = stream
+        task = asyncio.create_task(agent.run("touch"))
+        await pending.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        handler.assert_not_awaited()
+        self.assertEqual([r.status for r in agent.context.records], ["cancelled"])
 
     async def test_cancel_during_queue_drain_leaves_no_worker(self):
         agent, _, _ = self.agent()

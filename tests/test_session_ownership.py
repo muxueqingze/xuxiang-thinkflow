@@ -30,8 +30,8 @@ class SessionOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
         config = AgentConfig(cwd=str(self.root), provider=ProviderConfig(model='offline'))
         client = httpx.AsyncClient(transport=httpx.MockTransport(offline), trust_env=False)
-        with patch.object(AgentLoop, '_new_http_client', return_value=client):
-            agent = AgentLoop(config, event_sink=lambda _: None)
+        agent = AgentLoop(config, event_sink=lambda _: None)
+        agent.client = client
         store.bind(agent)
         self.addAsyncCleanup(agent.close)
         return agent

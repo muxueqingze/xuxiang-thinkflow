@@ -32,6 +32,23 @@ class AttributeEncodingTests(unittest.TestCase):
         command=self.parse(r'''<tf-bash id='3' cmd='echo \'quoted\'' />''')
         self.assertEqual(command.cmd,"echo 'quoted'")
 
+    def test_reconstructed_action_and_receipt_round_trip_the_same_arguments(self):
+        from xml.etree import ElementTree
+        from src import Command, ContextManager, ExecutionResult
+        from src.feedback import project_file_actions
+
+        ctx = ContextManager()
+        path = "editor's & notes.md"
+        args = 'python -c "print(\'A & B\')"'
+        ctx.record(Command("1", "write", path=path, content="body"), ExecutionResult(True))
+        ctx.record(Command("2", "bash", cwd="docs & tests", cmd=args), ExecutionResult(True, exit_code=0))
+        wire = project_file_actions([{"role": "assistant", "content": "", "_thinkflow_actions": ["receipt:1"]}],
+                                    ctx.records, lambda s: s)
+        self.assertEqual(self.parse(wire[0]["content"], split=True).path, path)
+        header = ctx.records[1].to_injection_string().splitlines()[0]
+        attrs = ElementTree.fromstring(header).attrib
+        self.assertEqual((attrs["cmd"], attrs["cwd"]), (args, "docs & tests"))
+
     def test_decoded_command_executes_through_actual_shell(self):
         executable=sys.executable.replace('&','&amp;').replace('"','&quot;')
         command=self.parse(f'<tf-bash id="1" cmd="&quot;{executable}&quot; -c &quot;print(&apos;ATTR_OK&apos;)&quot;" />')

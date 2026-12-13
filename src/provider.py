@@ -4,7 +4,8 @@ ThinkFlow Provider — API Provider 适配
 P0 支持 Anthropic 和 OpenAI 兼容格式。
 """
 
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, field, fields
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -13,7 +14,14 @@ import httpx
 
 DEEPSEEK_EFFORTS = ("low", "high", "max")
 OPENAI_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-DEEPSEEK_EFFORT_ALIASES = {"minimal": "low", "medium": "high", "xhigh": "high", "ultra": "max"}
+DEEPSEEK_EFFORT_ALIASES = {"none": "off", "minimal": "low", "medium": "high", "xhigh": "high", "ultra": "max"}
+THINKING_PRESETS = [
+    ("off", 0, "关闭手动思考预算"),
+    ("light", 1024, "轻量思考"),
+    ("medium", 4096, "中等思考"),
+    ("deep", 8192, "深度思考"),
+    ("max", 16384, "高预算思考"),
+]
 
 
 def normalize_max_tokens(value) -> Optional[int]:
@@ -40,7 +48,9 @@ def output_budget_options(config, provider_format: Optional[str] = None) -> dict
     return {"max_tokens": budget}
 
 
-def validate_prompt_cache_settings(config) -> None:
+def _validate_provider_settings(config) -> None:
+    if config.thinking_mode not in ("disabled", "enabled"):
+        raise ValueError("thinking_mode 须为 disabled 或 enabled")
     if config.prompt_cache_key is not None and not isinstance(config.prompt_cache_key, str):
         raise ValueError('prompt_cache_key must be a string or null')
     if type(config.anthropic_prompt_cache) is not bool:
@@ -81,7 +91,11 @@ class ProviderProfileConfig:
 
     def __post_init__(self):
         self.max_tokens = normalize_max_tokens(self.max_tokens)
-        validate_prompt_cache_settings(self)
+        _validate_provider_settings(self)
+
+
+# Command-line selection keeps the active object and its full profile list.
+_PROFILE_OPTIONS = tuple(f.name for f in fields(ProviderProfileConfig) if f.name not in {"name", "models"})
 
 
 @dataclass
@@ -111,7 +125,24 @@ class ProviderConfig:
 
     def __post_init__(self):
         self.max_tokens = normalize_max_tokens(self.max_tokens)
-        validate_prompt_cache_settings(self)
+        _validate_provider_settings(self)
+
+
+    def as_profile(self, name: str) -> ProviderProfileConfig:
+        return ProviderProfileConfig(name=name, models=list(self.available_models),
+                                     **{key: copy(getattr(self, key)) for key in _PROFILE_OPTIONS})
+
+    def update_catalog(self, profile: ProviderProfileConfig, models: list[str], source: str) -> None:
+        profile.models, profile.model_source = list(models), source
+        self.available_models, self.model_source = list(models), source
+
+    def select_profile(self, profile: ProviderProfileConfig, model: str) -> None:
+        _validate_provider_settings(profile)
+        self.profile_name = profile.name
+        self.available_models = list(profile.models)
+        for key in _PROFILE_OPTIONS:
+            setattr(self, key, copy(getattr(profile, key)))
+        self.model = model
 
 
 def request_path(config: ProviderConfig | dict, provider_format: Optional[str] = None) -> str:
@@ -126,114 +157,80 @@ def request_path(config: ProviderConfig | dict, provider_format: Optional[str] =
     return suffix if urlsplit(base).path.rstrip('/').endswith('/v1') else '/v1' + suffix
 
 
-class AnthropicProvider:
-    """Anthropic API 适配"""
+def request_headers(protocol: str, api_key: str) -> dict:
+    headers = {"content-type": "application/json"}
+    if protocol == "anthropic":
+        headers["anthropic-version"] = "2023-06-01"
+        if api_key:
+            headers["x-api-key"] = api_key
+    elif api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
 
-    def __init__(self, config: ProviderConfig):
-        self.config = config
-        self.client = httpx.AsyncClient(
-            base_url=config.base_url,
-            headers={
-                "x-api-key": config.api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            timeout=httpx.Timeout(300.0, connect=30.0),
-        )
 
-    async def stream_create(
-        self,
-        messages: list[dict],
-        system: str,
-        tools: Optional[list[dict]] = None,
-    ) -> httpx.Response:
-        """创建流式请求，返回 httpx Response（用于流式读取）。"""
-        body = {
-            "model": self.config.model,
-            **output_budget_options(self.config, "anthropic"),
-            **prompt_cache_options(self.config, "anthropic"),
-            "messages": messages,
-            "stream": True,
-        }
-
-        body.update(anthropic_thinking_options(self.config))
-
-        if system:
-            body["system"] = system
-
+def stream_body(config: ProviderConfig, protocol: str, messages: list[dict], system: str,
+                tools: list[dict] | None) -> dict:
+    """Assemble a request from already projected history, without mutating it."""
+    body = {
+        "model": config.model,
+        **output_budget_options(config, protocol),
+        **prompt_cache_options(config, protocol),
+        "messages": messages,
+        "stream": True,
+    }
+    if protocol == "anthropic":
+        body.update(anthropic_thinking_options(config))
         if tools:
             body["tools"] = tools
+        if system:
+            body["system"] = system
+        return body
 
-        return await self.client.send(
-            self.client.build_request(
-                "POST",
-                request_path(self.config, "anthropic"),
-                json=body,
-            ),
-            stream=True,
-        )
+    body.update(openai_thinking_options(config))
+    deepseek = is_deepseek(config)
+    if deepseek:
+        # Old snapshots and cross-provider messages may have no compatible reasoning.
+        messages = [({**m, "reasoning_content": m.get("reasoning_content", "")} if m.get("role") == "assistant" else m)
+                    for m in messages]
+    if system:
+        messages = [{"role": "system", "content": system}, *messages]
+    body["messages"] = messages
+    if config.stream_options_include_usage:
+        body["stream_options"] = {"include_usage": True}
+    if tools and config.enable_native_tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
+    elif deepseek:
+        body["tool_choice"] = "none"
+    return body
 
-    async def close(self):
-        await self.client.aclose()
 
-
-class OpenAIProvider:
-    """OpenAI 兼容 API 适配（也适用于 fake-z 等代理）"""
+class _StreamProvider:
+    protocol: str
 
     def __init__(self, config: ProviderConfig):
         self.config = config
         self.client = httpx.AsyncClient(
-            base_url=config.base_url,
-            headers={
-                "Authorization": f"Bearer {config.api_key}",
-                "content-type": "application/json",
-            },
+            base_url=config.base_url, headers=request_headers(self.protocol, config.api_key),
             timeout=httpx.Timeout(300.0, connect=30.0),
         )
 
-    async def stream_create(
-        self,
-        messages: list[dict],
-        system: str,
-        tools: Optional[list[dict]] = None,
-    ) -> httpx.Response:
-        """创建流式请求。"""
-        # OpenAI 格式：system 放 messages 开头
-        full_messages = []
-        if system:
-            full_messages.append({"role": "system", "content": system})
-        full_messages.extend(messages)
-
-        body = {
-            "model": self.config.model,
-            **output_budget_options(self.config, "openai"),
-            **prompt_cache_options(self.config, "openai"),
-            "messages": full_messages,
-            "stream": True,
-        }
-
-        body.update(openai_thinking_options(self.config))
-
-        if self.config.stream_options_include_usage:
-            body["stream_options"] = {"include_usage": True}
-
-        if tools and self.config.enable_native_tools:
-            body["tools"] = tools
-            body["tool_choice"] = "auto"
-        elif is_deepseek(self.config):
-            body["tool_choice"] = "none"
-
-        return await self.client.send(
-            self.client.build_request(
-                "POST",
-                request_path(self.config, "openai"),
-                json=body,
-            ),
-            stream=True,
-        )
+    async def stream_create(self, messages: list[dict], system: str,
+                            tools: list[dict] | None = None) -> httpx.Response:
+        body = stream_body(self.config, self.protocol, messages, system, tools)
+        request = self.client.build_request("POST", request_path(self.config, self.protocol), json=body)
+        return await self.client.send(request, stream=True)
 
     async def close(self):
         await self.client.aclose()
+
+
+class AnthropicProvider(_StreamProvider):
+    protocol = "anthropic"
+
+
+class OpenAIProvider(_StreamProvider):
+    protocol = "openai"
 
 
 def create_provider(config: ProviderConfig):
@@ -261,6 +258,17 @@ def thinking_kind(config: ProviderConfig) -> str:
     return "deepseek" if is_deepseek(config) else "openai"
 
 
+def thinking_choices(config: ProviderConfig) -> list[str | int]:
+    """Values selectable for this endpoint, including a custom active budget."""
+    kind = thinking_kind(config)
+    if kind == "anthropic":
+        choices = [n for _, n, _ in THINKING_PRESETS if not n or config.max_tokens and n < config.max_tokens]
+        if config.thinking_budget not in choices:
+            choices.append(config.thinking_budget)
+        return choices
+    return ["off", *DEEPSEEK_EFFORTS] if kind == "deepseek" else ["default", *OPENAI_EFFORTS]
+
+
 def thinking_setting(config: ProviderConfig) -> str | int:
     """Return the budget or effort that applies to the selected wire format."""
     kind = thinking_kind(config)
@@ -269,10 +277,7 @@ def thinking_setting(config: ProviderConfig) -> str | int:
     if kind == "deepseek":
         if config.thinking_mode == "disabled":
             return "off"
-        if config.thinking_mode != "enabled":
-            return config.thinking_mode
-        effort = DEEPSEEK_EFFORT_ALIASES.get(config.reasoning_effort, config.reasoning_effort)
-        return "off" if effort == "none" else effort
+        return DEEPSEEK_EFFORT_ALIASES.get(config.reasoning_effort, config.reasoning_effort)
     return config.reasoning_effort if config.thinking_mode == "enabled" else "default"
 
 
@@ -307,7 +312,7 @@ def openai_thinking_options(config: ProviderConfig) -> dict:
     effort = config.reasoning_effort
     if mode == "enabled" and is_deepseek(config):
         effort = DEEPSEEK_EFFORT_ALIASES.get(effort, effort)
-        if effort == "none":
+        if effort == "off":
             mode = "disabled"
     if _is_deepseek_endpoint(config):
         options = {"thinking": {"type": mode}}

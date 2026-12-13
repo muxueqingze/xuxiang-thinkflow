@@ -1,16 +1,23 @@
 """Bounded, read-only workspace browsing and immutable prompt attachments."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 
+from .changes import content_revision
 from .security import SecurityPolicy
 
 MAX_FILE_BYTES = 128 * 1024
 IGNORED_DIRS = {'.git', 'node_modules', '__pycache__', '.venv', 'venv', '.thinkflow'}
+
+
+def valid_attachments(attachments):
+    return (isinstance(attachments, list) and len(attachments) <= 8
+            and all(isinstance(item, dict) and set(item) == {'path', 'revision'}
+                    and isinstance(item['path'], str) and isinstance(item['revision'], str)
+                    for item in attachments))
 
 
 class WorkspaceView:
@@ -88,17 +95,15 @@ class WorkspaceView:
         if self.policy.redact_text(content) != content:
             raise ValueError('文件可能含有凭据，已阻止预览与附加。')
         return {'path': self._relative(target), 'content': content,
-                'revision': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
+                'revision': content_revision(raw), 'bytes': len(raw),
                 'truncated': False, 'language': target.suffix.lstrip('.')}
 
     def prepare_attachments(self, attachments):
-        if not isinstance(attachments, list) or len(attachments) > 8:
-            raise ValueError('每个任务最多附加8个文件。')
+        if not valid_attachments(attachments):
+            raise ValueError('附件须为最多 8 个 path/revision 对象。')
         frozen, total, seen = [], 0, set()
         for item in attachments:
-            if (not isinstance(item, dict) or set(item) != {'path', 'revision'}
-                    or not isinstance(item['revision'], str)
-                    or not re.fullmatch(r'[a-f0-9]{64}', item['revision'])):
+            if not re.fullmatch(r'[a-f0-9]{64}', item['revision']):
                 raise ValueError('附件格式无效，请重新选择文件。')
             file = self.read_file(item['path'])
             if file['path'] in seen:

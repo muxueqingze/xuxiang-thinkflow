@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .model_registry import extract_model_ids, openai_models_path
-from .provider import request_path
+from .provider import request_headers, request_path
 
 
 def _settings(config):
@@ -16,15 +16,7 @@ def _settings(config):
     url = urlsplit(base)
     if url.scheme not in ('https', 'http') or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise ValueError('请先保存有效的模型端点。')
-    headers = {'Content-Type': 'application/json'}
-    key = config.get('api_key', '')
-    if config.get('provider') == 'anthropic':
-        headers.update({'anthropic-version': '2023-06-01'})
-        if key:
-            headers['x-api-key'] = key
-    elif key:
-        headers['Authorization'] = 'Bearer ' + key
-    return base, headers
+    return base, request_headers(config.get('provider', 'openai'), config.get('api_key', ''))
 
 
 async def _request(config, method, path, body=None):
@@ -58,10 +50,7 @@ async def _request(config, method, path, body=None):
 
 async def catalog(config):
     base, _ = _settings(config)
-    if config.get('provider') == 'anthropic':
-        path = '/models' if urlsplit(base).path.endswith('/v1') else '/v1/models'
-    else:
-        path = openai_models_path(base)
+    path = openai_models_path(base)
     started = time.monotonic()
     payload = await _request(config, 'GET', path)
     models = extract_model_ids(payload)

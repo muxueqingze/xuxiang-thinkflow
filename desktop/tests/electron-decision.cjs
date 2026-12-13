@@ -7,7 +7,7 @@ const path = require('node:path');
 const http = require('node:http');
 
 async function main() {
-  const target = process.argv[2];
+  const target = process.argv.slice(2).find(arg => arg !== '--long-history');
   const root = path.resolve(__dirname, '../temp');
   fs.mkdirSync(root, { recursive: true });
   const work = fs.mkdtempSync(path.join(root, 'decision-'));
@@ -148,6 +148,11 @@ async function main() {
     const after = await page.evaluate(()=>window.thinkflow.request('get_state'));
     assert.deepEqual(after.ledger.slice(-2).map(r=>r.status),['success','failed']);
     await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(1230,810));
+    await page.locator('#open-files').click();
+    await page.locator('#files-list [data-path="build.log"]').click();
+    const expectPreview = text => page.waitForFunction(
+      value => document.querySelector('#preview-file-content').textContent === value, text);
+    await expectPreview('INFO in fixture\nexternal line');
     await page.locator('#open-changes').click();
     await page.locator('#source-agent').click();
     await page.locator('[data-change-id="'+added[0].id+'"]').click();
@@ -159,6 +164,8 @@ async function main() {
     await page.locator('#revert-dialog').waitFor({state:'hidden',timeout:5000});
     assert.equal(fs.readFileSync(path.join(cwd,'build.log'),'utf8'),'external line\nINFO in fixture');
     assert.ok((await changes()).some(x=>x.undo_of===added[0].id));
+    await page.locator('#open-files').click();
+    await expectPreview('external line\nINFO in fixture');
     const trace = Array.from({length:620}, (_, i) =>
       `${String(i+1).padStart(4,'0')}    分镜 ${Math.floor(i/17)+1}    帧 ${i%17+1}    ${[3,397].includes(i) ? '素材 未对齐' : '时间轴核对通过'}`).join('\r\n');
     fs.writeFileSync(path.join(cwd,'trace.txt'),trace);
@@ -171,6 +178,9 @@ async function main() {
     await row.locator('.ledger-output').click();
     await page.locator('#receipt-next').click();
     await page.waitForFunction(()=>document.querySelector('#receipt-range').textContent.includes('8,001'));
+    await page.locator('#receipt-prev').click();
+    await page.waitForFunction(()=>document.querySelector('#receipt-prev').disabled);
+    assert.ok((await page.locator('#receipt-text').textContent()).includes('0001'));
     await page.locator('#receipt-query').fill('素材 未对齐');
     await page.locator('#receipt-find').click();
     await page.waitForFunction(()=>document.querySelector('#receipt-text mark')?.textContent==='素材 未对齐');
@@ -197,7 +207,7 @@ async function main() {
     await page.locator('#receipt-dialog').waitFor({state:'visible'});
     assert.match(await page.locator('#receipt-title').textContent(),/失败/);
     assert.equal(await page.locator('#receipt-part').inputValue(),'error');
-    assert.match(await page.locator('#receipt-text').textContent(),/oldText/);
+    assert.match(await page.locator('#receipt-text').textContent(),/第 2 处未找到 old_text/);
     assert.match(await page.locator('#receipt-description').textContent(),/请求 6/);
     await page.locator('#receipt-close').click();
     await page.locator('#more-menu summary').click();
@@ -256,6 +266,8 @@ async function main() {
       await jump.press('Enter');
       await next.locator('.request-nav').getByText('下一页').click();
       await next.waitForFunction(()=>document.querySelector('.request-hit strong')?.textContent==='请求 50');
+      await next.locator('.request-nav').getByText('上一页').click();
+      await next.waitForFunction(()=>document.querySelector('.request-hit strong')?.textContent==='请求 62');
       await jump.fill('request:8');
       await jump.press('Enter');
       const related = next.locator('#receipt-related');

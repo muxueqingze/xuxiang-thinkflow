@@ -74,6 +74,8 @@ class PluginPackageTests(unittest.IsolatedAsyncioTestCase):
 
             agent.tool_registry.register(ToolSpec('custom', dynamic, {}, pass_call_id=True, available=availability), handler)
             self.assertEqual(await agent.tool_registry.execute('custom', {}, call_id='abc'), 'abc')
+            availability.assert_called_once_with()
+            availability.reset_mock()  # The following projections must not inspect excluded tools.
             agent.build_request_body(agent.build_system_prompt())
             dynamic.assert_not_called()
             availability.assert_not_called()

@@ -2,8 +2,9 @@
 
 import json
 import time
-from copy import deepcopy
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import dataclass, field, fields
+
+from .session_delta import snapshot_tree
 
 
 def _token_count(*values) -> int | None:
@@ -129,10 +130,14 @@ class TurnUsage:
 
     def to_dict(self) -> dict:
         # Only raw_usage contains mutable (and sometimes nested) mappings.
-        data = {item.name: getattr(self, item.name) for item in fields(self)}
-        data["raw_usage"] = deepcopy(self.raw_usage)
+        values = vars(self)
+        data = {name: values[name] for name in _TURN_FIELDS}
+        data["raw_usage"] = snapshot_tree(self.raw_usage)
         data["total_tokens"] = self.total_tokens
         return data
+
+
+_TURN_FIELDS = tuple(item.name for item in fields(TurnUsage))
 
 
 @dataclass
@@ -197,9 +202,7 @@ class SessionUsage:
 
     @property
     def estimated_avoided_prompt_tokens(self) -> int:
-        if not self.api_calls or not self.estimated_saved_api_calls:
-            return 0
-        return int(self.total_prompt_tokens / self.api_calls * self.estimated_saved_api_calls)
+        return self.totals()["estimated_avoided_prompt_tokens"]
 
     @property
     def elapsed(self) -> float:
@@ -236,7 +239,12 @@ class SessionUsage:
         successful = [t for t in tracked if t.successful_responses]
         reported = sum(t.usage_reported for t in successful)
         partial = sum(t.usage_present and not t.usage_reported for t in successful)
+        # Reports and checkpoint totals share these reductions even when
+        # the provider omits some counters or the session spans many runs.
         attempts = self.api_calls
+        saved = self.estimated_saved_api_calls
+        prompt, completion = self.total_prompt_tokens, self.total_completion_tokens
+        effective = self.total_effective_input
         unknown = attempts - reported - partial
         legacy = len(self.turns) - len(tracked)
         cache_writes = [t.cache_write_tokens for t in self.turns if t.cache_write_tokens is not None]
@@ -258,8 +266,8 @@ class SessionUsage:
             "legacy_turns": legacy,
             "input_reported": any(t.input_reported or t.prompt_tokens > 0 for t in self.turns),
             "output_reported": any(t.output_reported or t.completion_tokens > 0 for t in self.turns),
-            "prompt_tokens": self.total_prompt_tokens,
-            "completion_tokens": self.total_completion_tokens,
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
             "reasoning_tokens": self.total_reasoning_tokens,
             "text_tokens": self.total_text_tokens,
             "cached_tokens": self.total_cached_tokens,
@@ -271,20 +279,23 @@ class SessionUsage:
             "cache_input_tokens": known_input_tokens,
             "cache_coverage": cache_denominator / known_input_tokens if known_input_tokens else None,
             "cache_write_tokens": sum(cache_writes) if cache_writes else None,
-            "non_cached_input_tokens": self.total_effective_input,
-            "effective_input": self.total_effective_input,
-            "total_tokens": self.total_tokens,
+            "non_cached_input_tokens": effective,
+            "effective_input": effective,
+            "total_tokens": prompt + completion,
             "total_commands": self.total_commands,
-            "estimated_saved_api_calls": self.estimated_saved_api_calls,
-            "estimated_avoided_prompt_tokens": self.estimated_avoided_prompt_tokens,
+            "estimated_saved_api_calls": saved,
+            "estimated_avoided_prompt_tokens": int(prompt / attempts * saved) if attempts and saved else 0,
         }
 
-    def summary(self) -> str:
+    def _display_usage(self):
         totals = self.totals()
-        complete = totals["usage_complete"]
         prompt = totals["prompt_tokens"] if totals["input_reported"] else None
         output = totals["completion_tokens"] if totals["output_reported"] else None
-        tokens = totals["total_tokens"] if totals["input_reported"] or totals["output_reported"] else None
+        tokens = totals["total_tokens"] if prompt is not None or output is not None else None
+        return totals, totals["usage_complete"], prompt, output, tokens
+
+    def summary(self) -> str:
+        totals, complete, prompt, output, tokens = self._display_usage()
         legacy = totals["legacy_turns"]
         lines = [
             f"{'='*60}",
@@ -292,16 +303,16 @@ class SessionUsage:
             f"{'='*60}",
             f"逻辑轮: {totals['logical_turns']}  HTTP 尝试: {totals['api_calls']}  成功响应: {totals['successful_responses']}",
             f"用量完整: {totals['reported_turns']}  部分: {totals['partial_usage_requests']}  缺失: {totals['unknown_usage_requests']}",
-            f"ThinkFlow 命令: {self.total_commands}  传统 tool_call: {sum(t.tool_calls_traditional for t in self.turns)}",
-            f"估算避免往返（一工具一往返）: {self.estimated_saved_api_calls}",
+            f"ThinkFlow 命令: {totals['total_commands']}  传统 tool_call: {sum(t.tool_calls_traditional for t in self.turns)}",
+            f"估算避免往返（一工具一往返）: {totals['estimated_saved_api_calls']}",
             f"{'累计耗时（含旧记录）' if self._legacy_elapsed else '活跃耗时'}: {self.elapsed:.1f}s",
             "",
             f"输入: {_display_tokens(prompt, complete)}",
-            f"  已报缓存读取: {_display_tokens(self.total_cached_tokens if totals['cache_read_reported'] else None, False)}",
+            f"  已报缓存读取: {_display_tokens(totals['cached_tokens'] if totals['cache_read_reported'] else None, False)}",
             f"  已报缓存写入: {_display_tokens(totals['cache_write_tokens'], False)}",
             f"  已知非缓存输入: {_display_tokens(totals['non_cached_input_tokens'], False)}",
             f"输出: {_display_tokens(output, complete)}",
-            f"  已报推理: {_display_tokens(self.total_reasoning_tokens or None, False)}",
+            f"  已报推理: {_display_tokens(totals['reasoning_tokens'] or None, False)}",
             f"总计: {_display_tokens(tokens, complete)}",
         ]
         if legacy:
@@ -310,13 +321,9 @@ class SessionUsage:
         return "\n".join(lines)
 
     def compact_summary(self) -> str:
-        totals = self.totals()
-        complete = totals["usage_complete"]
-        prompt = self.total_prompt_tokens if totals["input_reported"] else None
-        output = self.total_completion_tokens if totals["output_reported"] else None
-        tokens = self.total_tokens if prompt is not None or output is not None else None
+        totals, complete, prompt, output, tokens = self._display_usage()
         return (
-            f"{self.label:20s} | turns={len(self.turns)} | calls={self.api_calls} | cmds={self.total_commands} | "
+            f"{self.label:20s} | turns={len(self.turns)} | calls={totals['api_calls']} | cmds={totals['total_commands']} | "
             f"in={_display_tokens(prompt, complete)} | out={_display_tokens(output, complete)} | "
             f"total={_display_tokens(tokens, complete)} | {self.elapsed:.1f}s"
         )
@@ -341,7 +348,7 @@ class SessionUsage:
         return "\n".join(lines)
 
     def to_dict(self) -> dict:
-        runs = [asdict(run) for run in self.runs]
+        runs = [dict(start_time=r.start_time, end_time=r.end_time, elapsed=r.elapsed) for r in self.runs]
         if self._run_clock is not None:
             runs[-1]["elapsed"] = time.perf_counter() - self._run_clock
         return {
@@ -362,11 +369,10 @@ class SessionUsage:
             label=str(data.get("label", "") or ""),
             runs=[RunUsage(**item) for item in data.get("runs", [])],
         )
-        allowed = {item.name for item in fields(TurnUsage)}
         for item in data.get("turns", []) or []:
             if not isinstance(item, dict):
                 continue
-            turn = TurnUsage(**{key: value for key, value in item.items() if key in allowed})
+            turn = TurnUsage(**{key: value for key, value in item.items() if key in _TURN_FIELDS})
             # Older partial responses subtracted reasoning from an absent total.
             turn.text_tokens = max(0, turn.text_tokens)
             if turn.http_attempts is None and turn.usage_reported:

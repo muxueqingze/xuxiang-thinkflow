@@ -46,7 +46,15 @@ async function main(){
   await new Promise(r=>server.listen(0,'127.0.0.1',r));await launch();await choose();
   await page.locator('#settings-side').click();await page.locator('[name=model]').fill('fixture-model');await page.locator('[name=base_url]').fill(`http://127.0.0.1:${server.address().port}`);await page.locator('#settings-nav-tools').click();await page.locator('[name=enable_native_tools]').check();await page.locator('#save-settings').click();await page.waitForFunction(()=>!document.getElementById('settings-dialog').open);
   await page.locator('#settings-side').click();await page.locator('#model-probe').click();await page.waitForFunction(()=>document.getElementById('model-probe-result').textContent.includes('连接测试通过'));
-  await page.locator('#model-catalog').click();await page.locator('.model-option').waitFor();assert.equal(await page.locator('.model-option').first().textContent(),'fixture-model');await page.locator('#close-settings').click();checks.push('Saved endpoint connection probe and model catalog');
+  await page.locator('#model-catalog').click();await page.locator('.model-option').waitFor();assert.equal(await page.locator('.model-option').first().textContent(),'fixture-model');
+  await page.locator('[name=provider]').selectOption('anthropic');
+  assert.equal(await page.locator('#thinking-budget-field').isVisible(),true);
+  await page.locator('#deepseek-preset').click();
+  assert.equal(await page.locator('#thinking-budget-field').isVisible(),false);
+  assert.equal(await page.locator('#thinking-settings-fields').isVisible(),true);
+  assert.equal(await page.locator('.model-option').count(),0);
+  await page.locator('#close-settings').click();assert.equal((await state()).config.model,'fixture-model');
+  checks.push('Saved connection probe and catalog, unsaved provider changes refresh controls and clear stale choices');
   await page.locator('#attach-file').click();await page.locator('.file-entry[data-path="notes.txt"]').click();await page.locator('#preview-file-content').waitFor();assert.match(await page.locator('#preview-file-content').textContent(),/原有说明/);await page.locator('#attach-preview-file').click();await page.locator('#attachment-chips').waitFor();
   await submit('更新说明，使用附加文件的原版本。');await until(()=>requests.length>=2,'write and plan requests');await idle();assert.equal(fs.readFileSync(path.join(workspace,'notes.txt'),'utf8'),'更新后的说明\n');
   const completed=await state();assert.equal(completed.task_plan.steps[0].status,'completed');assert.equal(completed.ledger.find(x=>x.id==='1').status,'success');checks.push('File preview, revision-bound attachment, streaming write and evidence-backed plan');

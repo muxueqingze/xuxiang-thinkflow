@@ -8,7 +8,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .recall import output_page, recall_text
+from .recall import RECALL_PAGE_CHARS, output_page, recall_text
 
 
 def _filename(ref: str) -> str:
@@ -96,7 +96,11 @@ class OutputStore:
             self.entries[ref] = {"chars": len(text), "bytes": len(payload)}
             return ref
         writer = self.open_stream()
-        writer.write(text)
+        try:
+            writer.write(text)
+        except OSError:
+            writer.discard()
+            raise
         return writer.finish()
 
     def path_for(self, ref: str) -> Path:
@@ -105,7 +109,7 @@ class OutputStore:
             raise ValueError(f"Unknown output reference: {ref}")
         return self._root / filename
 
-    def recall(self, ref: str, offset: int = 0, limit: int = 8000, *, display_ref=None, query=None) -> str:
+    def recall(self, ref: str, offset: int = 0, limit: int = RECALL_PAGE_CHARS, *, display_ref=None, query=None) -> str:
         path = self.path_for(ref)
         total = self.entries[ref]["chars"]
         with path.open("r", encoding="utf-8", newline="") as source:

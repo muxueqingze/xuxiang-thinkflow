@@ -74,14 +74,17 @@ async function openRecentWorkspace(backend, navigation, directory) {
   return openWorkspace(backend, navigation, entry.path);
 }
 
-async function restoreWorkspace(backend, navigation) {
+async function restoreWorkspace(backend, navigation, cleanError) {
   const warnings = [];
   for (const entry of navigation.restoreCandidates()) {
     try {
       if (!fs.statSync(entry.path).isDirectory()) throw new Error('不是目录');
     } catch { warnings.push('上次工作区已不存在或无法访问，已跳过。'); continue; }
     try { return { state: await openWorkspace(backend, navigation, entry.path), warning: warnings.join(' ') }; }
-    catch { warnings.push('上次工作区无法恢复，原会话仍保留在本机。'); }
+    catch (error) {
+      const reason = cleanError ? cleanError(error).slice(0, 200) : '原会话仍保留在本机。';
+      warnings.push(`上次工作区「${path.basename(entry.path)}」无法恢复。${reason}`);
+    }
   }
   return { state: null, warning: [...new Set(warnings)].join(' ') };
 }

@@ -62,7 +62,7 @@ class TuiState:
         if len(self.output_text) > MAX_OUTPUT_CHARS:
             self.output_text = self.output_text[-MAX_OUTPUT_CHARS:]
             trim_at = self.output_text.find("\n")
-            if trim_at >= 0:
+            if 0 <= trim_at < len(self.output_text) - 1:
                 self.output_text = self.output_text[trim_at + 1 :]
         buffer = self.output.buffer
         buffer.set_document(
@@ -112,16 +112,6 @@ async def run_tui(
         wrap_lines=True,
     )
     state.output = output
-
-    old_console = renderer.console
-    renderer.console = Console(
-        file=TuiWriter(state),
-        force_terminal=False,
-        color_system=None,
-        highlight=False,
-        theme=renderer.THEME,
-        width=120,
-    )
 
     input_field = TextArea(
         height=Dimension(min=1, max=5),
@@ -186,13 +176,23 @@ async def run_tui(
     )
     state.app = app
 
+    old_console = renderer.console
+    renderer.console = Console(
+        file=TuiWriter(state),
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+        theme=renderer.THEME,
+        width=120,
+    )
+
     try:
         renderer.render_banner(agent.config.provider.model)
         await app.run_async()
     finally:
-        await controller.close()
+        # The alternate screen is gone. Cancellation and final save messages
+        # must go to the user's terminal even if closing the controller fails.
+        renderer.console = old_console
         if state.output_flush_handle is not None:
             state.output_flush_handle.cancel()
-            state.output_flush_handle = None
-        state.flush_output()
-        renderer.console = old_console
+        await controller.close()

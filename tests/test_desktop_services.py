@@ -83,9 +83,11 @@ class WorkspaceServicesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rename from 原 文件.txt", rename)
         self.assertIn("rename to -新 文件.txt", rename)
         self.assertNotIn("rename from outside.txt", await diff("移入.txt", True))
-        self.assertIn("+staged", await diff("双状态.txt", True))
-        self.assertIn("+working", await diff("双状态.txt"))
-        self.assertIn("+untracked", await diff("-未跟踪.txt"))
+        with patch("src.workspace_git._status", side_effect=AssertionError("full workspace rescan")):
+            self.assertIn("+staged", await diff("双状态.txt", True))
+            self.assertIn("+working", await diff("双状态.txt"))
+            self.assertIn("+untracked", await diff("-未跟踪.txt"))
+            self.assertEqual("", await diff("移入.txt"))
         self.assertEqual(before, (index.read_bytes(), index.stat().st_mtime_ns))
         for path in ("../outside.txt", str(outside), "../子 目录/双状态.txt"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "当前工作区"):

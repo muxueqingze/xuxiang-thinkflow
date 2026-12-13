@@ -64,6 +64,9 @@ def cli_workflow(folder, case, key, name, *, installed=None):
                            "--set", "max_run_turns=12", "--set", "max_run_seconds=240"]
                 if number > 1:
                     command.append("--resume")
+                if case == "catalog-scoped":
+                    target = PROJECTS[case].write_target(number)
+                    command.extend(["--set", "security.write_roots=" + json.dumps([target])])
             elif name == "pi":
                 i = command.index("--no-session")
                 command[i:i+1] = ["--session-dir", str(sessions), "--session-id", identity]
@@ -118,10 +121,17 @@ def cli_workflow(folder, case, key, name, *, installed=None):
 
 def paired(folder, key, cases=("handoff", "holdout", "transfer")):
     for case in cases:
-        if case not in ("handoff", "holdout", "transfer", "season", "maintenance", "shipment", "reel"):
+        if case == "catalog-scoped":
+            # Independent controls. The ordinary catalog comparison has no host-supplied paths.
+            workflow(folder / "sdk-catalog-scoped-glm", case, ["glm"] * stage_count(case),
+                     {"glm": key}, ROOT, compact=False)
+            if installed := os.environ.get("TF_WORKFLOW_CLI"):
+                cli_workflow(folder / "thinkflow-catalog-scoped-glm", case, key, "thinkflow", installed=installed)
+            continue
+        if case not in ("handoff", "holdout", "transfer", "season", "maintenance", "shipment", "reel", "catalog"):
             raise ValueError(case)
         order = ("thinkflow", "pi") if case == "holdout" else ("pi", "thinkflow")
-        if case in ("shipment", "reel"):
+        if case in ("shipment", "reel", "catalog"):
             order += ("opencode",)
         for harness in order:
             task = folder / f"{harness}-{case}-glm"
