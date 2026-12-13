@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import json
 
-from .feedback import receipt_header
+from .feedback import project_receipt_echo, receipt_header
 
 ANTHROPIC_THINKING_SOURCE = '_thinkflow_anthropic_thinking_source'
 ANTHROPIC_THINKING_BLOCKS = ('thinking', 'redacted_thinking')
 OPENAI_REASONING_SOURCE = '_thinkflow_openai_reasoning_source'
-_LOCAL_KEYS = ('_thinkflow_reads', '_thinkflow_writes', '_thinkflow_actions', '_thinkflow_runtime',
+_LOCAL_KEYS = ('_thinkflow_reads', '_thinkflow_writes', '_thinkflow_actions', '_thinkflow_runtime', '_thinkflow_rejected',
                ANTHROPIC_THINKING_SOURCE, OPENAI_REASONING_SOURCE)
 
 
@@ -16,6 +16,7 @@ def project_reasoning(messages: list[dict], current_source: str | None) -> list[
     """Filter before deduplication so hidden reasoning can never stand in for a tool result."""
     projected = []
     for message in messages:
+        message = project_receipt_echo(message)
         if 'reasoning_content' in message or OPENAI_REASONING_SOURCE in message:
             message = message.copy()
             origin = message.pop(OPENAI_REASONING_SOURCE, None)

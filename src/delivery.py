@@ -1,16 +1,20 @@
-"""Optional package builds and runnable artifact checks for a single agent run."""
+"""Output receipts, package builds and runnable artifact checks for a single agent run."""
 
 from __future__ import annotations
 
+import asyncio
+import csv
+import io
 import json
 import os
 import re
 import shlex
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .changes import content_revision, read_optional_bytes
+from .changes import MISSING_REVISION, content_revision, read_optional_bytes
 from .context_budget import clip_excerpt
 from .executor import ExecutionResult
 from .parser import FILE_WRITES
@@ -32,13 +36,19 @@ _LITERAL_WORD = (r'(?:"[^"%!\r\n]*"|[\w@:/.,+\\=\-]+)' if os.name == "nt" else
 _DIRECT_INVOCATION = re.compile(rf"[ \t]*{_LITERAL_WORD}(?:[ \t]+{_LITERAL_WORD})*[ \t]*")
 
 
-def executed_script(cmd: str, cwd: str) -> Path | None:
-    """Recognize a successful direct invocation. Compound shell commands need a separate run."""
+def direct_arguments(cmd):
     if not _DIRECT_INVOCATION.fullmatch(cmd):
-        return None
+        return ()
     args = shlex.split(cmd, posix=os.name != "nt")
     if os.name == "nt":
         args = [arg.removeprefix('"').removesuffix('"') for arg in args]
+    return tuple(args)
+
+
+def executed_script(cmd: str, cwd: str) -> Path | None:
+    """Recognize a successful direct invocation. Compound shell commands need a separate run."""
+    if not (args := direct_arguments(cmd)):
+        return None
     executable = Path(args[0])
     runner = os.path.normcase(executable.name).removesuffix(".exe")
     if re.fullmatch(r"python3\.[0-9]+", runner):
@@ -147,9 +157,67 @@ async def verify_delivery(project_dir: Path, run: Callable[[str, Path], Awaitabl
     return result
 
 
+def _addressed_cell(data, delimiter, reply, key, replacement):
+    """Only a literal field and one user-identified first-column key can witness a value."""
+    label = reply.description.casefold()
+    if re.search(r'旧|原来|原始|最初|上次|之前|前的|\b(?:old|previous|original|prior|before)\b', label):
+        return
+    mentioned = set(re.findall(r'[a-zA-Z0-9]+(?:[-_.][a-zA-Z0-9]+)*', reply.request))
+    if key not in mentioned:
+        return
+    try:
+        text = data.decode("utf-8-sig")
+        position = text.find(replacement)
+        if (position <= 0 or text[position - 1] != "\n"
+                or text.find(replacement, position + 1) != -1):
+            return  # The key may be a foreign key in a different row.
+        edited_line = text.count("\n", 0, position) + 1
+        rows = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+        header = next(rows, [])
+        columns = [i for i, name in enumerate(header) if name and
+                   (label.removeprefix("the ").removeprefix("current ") == name.casefold()
+                    or label.endswith("的" + name.casefold()))]
+        if len(columns) != 1:
+            return
+        value = None
+        for row in rows:
+            if not row or row[0] not in mentioned:
+                continue
+            if row[0] != key or rows.line_num != edited_line or value is not None or len(row) != len(header):
+                return
+            value = row[columns[0]].strip()
+        return value or None
+    except (UnicodeDecodeError, csv.Error):
+        return  # An ambiguous table supplies no extra evidence.
+
+
+@dataclass(frozen=True)
+class _CheckedInputs:
+    command_id: str
+    batch: dict[str, str] | None
+    versions: dict[str, str]
+
+
 class DeliveryChecks:
-    def __init__(self):
-        self.revisions: dict[Path, str] = {}
+    def __init__(self, scope):
+        self.scope = scope
+        self.revisions = scope.revisions
+        self.recent: dict[Path, str] = {}
+        self.required: set[str] = set()
+        self.commands: dict[tuple, str] = {}
+        self.review: dict[Path, str] = {}
+        self.review_from = 0
+        self.tested = {}
+        self.check_evidence = set()
+        self.used_diagnostic = False
+        self.generator_ran = False
+        self.cohort: dict[str, str] | None = None
+        self.supplied: set[str] = set()
+        self.requested_fixes = {}
+        self.batch = None
+        self.gaps = frozenset()
+        self.gap_kind = ""
+        self.pending_text: list[str] = []
         self.changed_paths: set[Path] = set()
         self.failures: dict[Path, VerificationResult] = {}
         self.scripts: dict[Path, str] = {}
@@ -157,6 +225,299 @@ class DeliveryChecks:
         self.prompted_scripts: dict[Path, str] = {}
         self.response_effects: set[str] = set()
         self.prompted_without_progress = False
+        self.cell = None
+
+    @property
+    def verify_files(self):
+        return bool(self.revisions or self.scope.frozen or self.required or self.batch or self.cohort)
+
+    async def prepare(self, executor, workspace, emit, *, read):
+        """Resolve user-selected guides locally at admission, without granting read coverage."""
+        scope = self.scope
+        # This only compares receipts. Never execute a string extracted from a request.
+        self.commands = {argv: cmd for cmd in scope.commands if (argv := direct_arguments(cmd))
+                         and (len(argv) > 1 or argv[0] == "pytest" or "/" in argv[0])}
+        if read:
+            for path in sorted(scope.guides | workspace.keys()):
+                try:
+                    _, text, _ = await asyncio.to_thread(executor.inspect_text, path)
+                except (OSError, ValueError) as exc:
+                    emit("delivery_guide", source=path, status="unavailable", reason=type(exc).__name__)
+                    continue
+                limit = workspace.get(path)
+                if limit and len(text) > limit and path not in scope.guides:
+                    text = text[:limit].rpartition("\n")[0]
+                count = scope.observe_guide(path, text)
+                emit("delivery_guide", source=path, status="checked", reservations=count)
+        if not executor.security.read_only:
+            scope.frozen = {p: v for p, v in scope.frozen.items() if scope.conflict(p)}
+            self.required = {p for p in scope.creations if not scope.conflict(p) and executor.permitted_target(p)}
+            self.batch = scope.batch
+
+    async def include_batch(self, executor, records):
+        """Use an explicit output folder or infer direction from receipts, never word order."""
+        refs, declared = self.batch
+        inputs = defaultdict(set)
+        outputs = set()
+        for record in records:
+            if record.request_ref not in refs or record.status != 'success':
+                continue
+            if not record.path or (record.glob and not record.resolved_read):
+                continue
+            if record.tool in ('read', 'copy'):
+                source = Path(executor.write_key(record.resolved_read or record.path))
+                inputs[source.name].add(source.parent)
+            if record.tool in FILE_WRITES and record.output_revision:
+                path = record.dest if record.tool == 'copy' else record.path
+                outputs.add(Path(executor.write_key(path)))
+        pairs = defaultdict(set)
+        for dest in outputs:
+            for source in inputs[dest.name] - {dest.parent}:
+                if len(declared) < 2 or {source, dest.parent} <= declared:
+                    pairs[source, dest.parent].add(dest.name)
+        if len(declared) == 2 and self.scope.output_folder:
+            destination = self.scope.output_folder
+            source, = declared - {destination}
+            pairs = {(source, destination): {name for name, parents in inputs.items() if source in parents}}
+        elif not pairs and len(declared) == 2:
+            # A destination template alone cannot establish direction.
+            for name, parents in inputs.items():
+                for root in parents & declared:
+                    other, = declared - {root}
+                    if executor.permitted_target(str(other)) and not other.exists():
+                        pairs[root, other].add(name)
+        if len(pairs) != 1:
+            return
+        (source, destination), examples = next(iter(pairs.items()))
+        if len(examples) < 2 and not {source, destination} <= declared:
+            return
+        suffixes = {Path(name).suffix for name in examples}
+        targets = await executor.paired_targets(source, destination, suffixes)
+        if not suffixes and len({Path(name).suffix for name in targets}) > 1:
+            return  # No file evidence to disambiguate a mixed input directory.
+        self.cohort = {p: origin for p, origin in targets.items() if not self.scope.conflict(p)}
+        self.batch = None
+
+    def _table_observer(self, records):
+        """Use the bytes already checked for delivery, without another read or a new edit grant."""
+        reply = self.scope.reply
+        if not reply or not reply.request or len(self.revisions) != 1:
+            return
+        path, revision = next(iter(self.revisions.items()))
+        delimiter = {".csv": ",", ".tsv": "\t"}.get(path.suffix.lower())
+        if not delimiter:
+            return
+        target = self.scope.key(str(path))
+        edit = next((r for r in reversed(records) if r.tool in FILE_WRITES and r.status == "success"
+                     and self.scope.key(r.dest if r.tool == "copy" else r.path) == target), None)
+        if (not edit or edit.tool != "edit" or edit.output_revision != revision
+                or edit.payload_clipped or not edit.old_text or not edit.new_text
+                or re.search(r'[\r\n]', edit.old_text + edit.new_text)):
+            return
+        key, sep, _ = edit.old_text.partition(delimiter)
+        if not sep or not edit.new_text.startswith(key + sep):
+            return
+
+        def observe(verified_path, data):
+            if verified_path == target:
+                self.cell = _addressed_cell(data, delimiter, reply, key, edit.new_text)
+        return observe
+
+    async def changed_outputs(self, executor, records, *, prerequisites):
+        """Report missing artifacts before project checks. Digest only the completed set."""
+        if not prerequisites:
+            # Only newly created files outside an explicit final-only folder
+            # may be transient. Never delete a file or infer ownership from its name.
+            extras = {self.scope.key(str(p)): MISSING_REVISION for p in self.scope.created
+                      if self.scope.output_folder and not p.is_relative_to(self.scope.output_folder)
+                      and self.scope.key(str(p)) not in self.required}
+            self.cell = None
+            changes = await executor.changed_outputs({**self.revisions, **extras, **self.scope.frozen},
+                                                      sorted(self.required.union(self.cohort or ())),
+                                                      verified=self._table_observer(records))
+            for change in changes:
+                if change["status"] == "changed" and executor.write_key(change["path"]) in extras:
+                    change["status"] = "extra"
+            return changes
+        if self.batch:
+            await self.include_batch(executor, records)
+        if self.cohort:
+            changes = await executor.changed_outputs(self.scope.frozen, sorted(self.cohort))
+            if changes:
+                self.gap_kind = "batch"
+                # Normalized Windows comparison keys lose the spelling of a
+                # missing filename. Preserve its source spelling in feedback.
+                for change in changes:
+                    if change["status"] == "missing" and (original := self.cohort.get(executor.write_key(change["path"]))):
+                        change["path"] = Path(change["path"]).with_name(Path(original).name).as_posix()
+                return changes
+        return await executor.changed_outputs({}, sorted(self.required))
+
+    def accept_repair(self, index, next_receipt):
+        """A repeated repair needs fewer gaps. Record where the last correction started."""
+        key = (index, self.gap_kind)
+        if key in self.requested_fixes and not self.gaps < self.requested_fixes[key][0]:
+            return False
+        self.requested_fixes[key] = (self.gaps, next_receipt)
+        return True
+
+    def next_inputs(self, context, *, advancing, budget):
+        """After a text-only stall, supply a page of actual inputs. Advance only on delivered outputs."""
+        if self.gap_kind != "batch" or self.supplied & self.gaps:
+            return
+        if advancing:
+            if not self.supplied:
+                return  # Normally the model chooses its own input group.
+        elif self.requested_fixes.get(("files", "batch")) != (self.gaps, context.next_receipt_ref):
+            return
+
+        seen = {Path(self.scope.key(r.resolved_read or r.path)) for r in context.records
+                if r.request_ref in self.scope.batch[0] and r.tool == "read" and r.path and r.status == "success"}
+        # A script can produce a batch without issuing individual write commands.
+        # Only an explicitly named output folder can substitute disk evidence.
+        delivered = self.revisions.keys()
+        if self.scope.output_folder:
+            delivered = {Path(p) for p in self.cohort} - {Path(self.scope.key(p)) for p in self.gaps}
+        for gap in sorted(self.gaps)[:8]:
+            dest = Path(self.scope.key(gap))
+            origin = Path(self.cohort[str(dest)])
+            if origin in seen:
+                continue
+            if (not origin.is_relative_to(self.scope.root)
+                    or not any(p.parent == origin.parent and dest.with_name(p.name) in delivered for p in seen)):
+                return
+            try:
+                budget -= origin.stat(follow_symlinks=False).st_size
+            except OSError:
+                return  # A disappearing input is no longer a safe candidate.
+            if budget < 0:
+                return
+            yield gap, origin.relative_to(self.scope.root).as_posix()
+
+    def announce_changes(self, changes, next_receipt):
+        """Offer revalidation only for announced, previously written files."""
+        if not self.commands or any(c["status"] != "changed" for c in changes):
+            return False
+        self.review = {Path(self.scope.key(c["path"])): c["current"] for c in changes}
+        self.review_from = next_receipt
+        self.requested_fixes.pop(("commands", ""), None)
+        return True
+
+    def requested_check(self, argv, cwd):
+        return argv in self.commands and Path(self.scope.key(cwd or ".")) == self.scope.root
+
+    async def before_check(self, executor, arguments):
+        argv = direct_arguments(arguments.get("cmd") or "")
+        if self.requested_check(argv, arguments.get("cwd")):
+            state = await asyncio.to_thread(executor.batch_versions, self.scope.batch[1]) if self.scope.batch else None
+            # Only the exact versions announced to the model may be accepted on recheck.
+            paths = self.revisions if self.generator_ran else self.review
+            versions = {}
+            if paths:
+                captured = state if state is not None else await asyncio.to_thread(
+                    executor.capture_revisions, list(map(str, paths)))
+                versions = {self.scope.key(p): v for p, v in captured.items() if Path(p) in paths}
+            return argv, state, versions
+
+    def checked(self, call_id, inputs):
+        argv, state, versions = inputs
+        self.tested[argv] = _CheckedInputs(call_id, state, versions)
+        if self.review and all(versions.get(str(p)) == v for p, v in self.review.items()):
+            # Delivery evidence only. The executor's read grants remain unchanged.
+            self.revisions.update(self.review)
+            self.review.clear()
+
+    async def command_gaps(self, executor, context, refs, affects_workspace):
+        """Only a direct run after the last observed change to the project counts."""
+        observed = {}
+        versions = {}
+        work = set()
+        diagnostics = set()
+        changed_at = process_at = -1
+        for index, item in enumerate(context.records):
+            if item.request_ref not in refs:
+                continue
+            if item.status == "success" and item.output_revision and item.path:
+                target = item.dest if item.tool == "copy" else item.resolved_read or item.path
+                key = self.scope.key(target)
+                if key in versions and versions[key] != item.output_revision:
+                    changed_at = index
+                versions[key] = item.output_revision
+                if item.tool in FILE_WRITES:
+                    work.add((key, item.output_revision))
+            if item.tool == "bash" and item.status != "skipped":
+                argv = direct_arguments(item.cmd or "")
+                if not argv and item.payload_clipped:
+                    argv = next((args for args, cmd in self.commands.items() if item.matches_shell(cmd)), ())
+                if self.requested_check(argv, item.path):
+                    if self.review_from and int(item.evidence_ref.removeprefix("receipt:")) < self.review_from:
+                        continue
+                    observed[argv] = (index, item)
+                    tested = self.tested.get(argv)
+                    if tested and tested.command_id == item.id:
+                        # A later read of the exact pre-test version is not a new edit.
+                        for path, revision in tested.versions.items():
+                            if versions.get(path, revision) != revision:
+                                changed_at = index
+                            versions[path] = revision
+                    if item.exit_code and not item.denied:
+                        work.add(("failed", argv, item.exit_code))
+                    continue
+            # A project investigation can yield new evidence before the first test.
+            # Compare stored output content, not command IDs or progress messages.
+            if ((self.scope.guides or self.scope.batch) and item.status == "success"
+                    and item.tool in ("read", "grep", "python", "bash") and item.stdout):
+                if output := context.output_index.get(item.output_refs.get("stdout")):
+                    diagnostics.add(output)
+            # A failing generator can already have changed files. Keep denials
+            # until superseded, but never carry earlier success across a change.
+            if affects_workspace(item.tool) and (item.status == "success" or
+                                                 (item.exit_code is not None and not item.denied)):
+                if item.tool in ("python", "bash"):
+                    process_at = index
+                else:
+                    changed_at = index
+        missing = {}
+        denied = False
+        compare = {}
+        for argv, cmd in sorted(self.commands.items()):
+            position, result = observed.get(argv, (-1, None))
+            if result and (result.status != "success" or result.exit_code != 0):
+                missing[argv] = f"{cmd} ({result.evidence_ref}, exit_code={result.exit_code})"
+                denied |= result.exit_code == 126 and result.denied is not False
+            elif not result or position < changed_at:
+                missing[argv] = cmd
+            elif position < process_at:
+                missing[argv] = cmd
+                tested = self.tested.get(argv)
+                if tested and tested.command_id == result.id and tested.batch is not None:
+                    compare[argv] = tested.batch
+        if compare:
+            current = await asyncio.to_thread(executor.batch_versions, self.scope.batch[1])
+            for argv, before in compare.items():
+                if current == before:
+                    del missing[argv]
+        key = ("commands", "")
+        if work - self.check_evidence:
+            self.used_diagnostic = False
+            self.requested_fixes.pop(key, None)
+        elif key in self.requested_fixes and not self.used_diagnostic and diagnostics - self.check_evidence:
+            # One investigation can help the next repair. Changing stdout alone
+            # cannot keep the same outstanding test alive indefinitely.
+            self.used_diagnostic = True
+            self.requested_fixes.pop(key)
+        self.check_evidence.update(work, diagnostics)
+        self.gaps = frozenset(missing)
+        return list(missing.values()), denied
+
+    def reply_gap(self, answer):
+        requirement = self.scope.reply
+        count = len(self.cohort) if self.cohort is not None else None
+        value = (answer or "").strip()
+        if not requirement.accepts(value, count):
+            return f"只回复{requirement.description}。不要附带解释，也不要重放已完成的操作。"
+        if self.cell is not None and self.cell != value:
+            return f"答复与已核对表格中指定编号的字段不符。只回复{requirement.description}，不要重复修改文件。"
 
     @property
     def awaiting_response(self) -> bool:
@@ -174,10 +535,30 @@ class DeliveryChecks:
         return True
 
     def observe(self, name: str, arguments: dict, result: ExecutionResult, *, cwd: str, builds: bool, scripts: bool):
+        if (self.commands and self.revisions and not result.denied
+                and (name == "python" or (name == "bash" and not self.requested_check(
+                    direct_arguments(arguments.get("cmd") or ""), arguments.get("cwd"))))):
+            self.generator_ran = True
         if not result.success:
             return
-        if name in FILE_WRITES:
-            path = Path(result.path).resolve()  # Executor returns the actual destination, including for copy.
+        if result.revision and result.path:
+            path = Path(result.path)
+            if path in self.revisions and self.revisions[path] != result.revision:
+                self.review.pop(path, None)
+                self.requested_fixes.pop(("versions", "changed"), None)
+        if name in ("read", "check") and self.revisions and result.revision:
+            # A generator may have deliberately transformed a file. A fresh
+            # full read or a passing check witnesses the new version.
+            path = Path(result.path)
+            if path in self.revisions:
+                self.revisions[path] = result.revision
+                if path in self.recent:
+                    self.recent[path] = result.revision
+        elif name in FILE_WRITES and (result.revision or builds):
+            path = Path(result.path)  # The executor returns the absolute destination, including for copy.
+            if result.created and self.scope.output_folder and not path.is_relative_to(self.scope.output_folder):
+                self.scope.created.add(path)
+            self.recent[path] = result.revision
             if self.revisions.get(path) != result.revision:
                 self.revisions[path] = result.revision
                 if builds:
@@ -191,7 +572,9 @@ class DeliveryChecks:
             base = Path(cwd) / arguments["cwd"] if "cwd" in arguments else cwd
             path = executed_script(arguments["cmd"], base)
             if path in self.scripts:
-                self.verified_scripts[path] = self.scripts.pop(path)
+                # A generator can invalidate an earlier run. The replacement
+                # version must be the one tested and delivered.
+                self.revisions[path] = self.verified_scripts[path] = self.scripts.pop(path)
 
     def changed_scripts(self) -> dict[Path, str]:
         """Another generator or package build may have changed an already tested file."""

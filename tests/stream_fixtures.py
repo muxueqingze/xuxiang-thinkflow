@@ -6,6 +6,17 @@ import json
 import httpx
 
 
+def steering(*prompts):
+    """Supply queued corrections at successive boundaries, then keep the inbox empty."""
+    pending = iter(prompts)
+
+    async def poll():
+        text = next(pending, None)
+        return [{"prompt": text}] if text else []
+
+    return poll
+
+
 def scripted_client(requests, replies):
     """Capture each serialized request and return its stream or explicit HTTP response."""
     responses = iter(replies)

@@ -19,13 +19,14 @@ def pi_workflow(folder, case, key):
 
 def _installed_reply(path):
     # Read the installed client's saved response, without terminal chrome.
+    from src.feedback import project_receipt_echo
     from src.session import SessionStore, transcript_text
     from src.text_filter import visible_response
     saved = SessionStore(str(path)).load(settle_intents=False)
-    last = saved["messages"][-1]
+    last = project_receipt_echo(saved["messages"][-1])
     requests = saved["conversation"]["requests"]
     records = [r for r in saved["context"]["records"] if r.get("request_ref") == requests[-1]["ref"]]
-    text = transcript_text(last["content"]) if last["role"] == "assistant" else ""
+    text = transcript_text(last["content"]) if last["role"] == "assistant" and not last.get("_thinkflow_rejected") else ""
     raw = dict(answer=visible_response(text, allow_legacy_tags=False),
                reason=saved.get("unfinished", {}).get("reason", "stop"),
                tools=[r["tool"] for r in records], tool_errors=sum(r["status"] != "success" for r in records))
@@ -128,7 +129,7 @@ def paired(folder, key, cases=("handoff", "holdout", "transfer")):
             if installed := os.environ.get("TF_WORKFLOW_CLI"):
                 cli_workflow(folder / "thinkflow-catalog-scoped-glm", case, key, "thinkflow", installed=installed)
             continue
-        if case not in ("handoff", "holdout", "transfer", "season", "maintenance", "shipment", "reel", "catalog"):
+        if case not in ("handoff", "holdout", "transfer", "season", "rollout", "maintenance", "shipment", "reel", "catalog"):
             raise ValueError(case)
         order = ("thinkflow", "pi") if case == "holdout" else ("pi", "thinkflow")
         if case in ("shipment", "reel", "catalog"):

@@ -13,13 +13,17 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .context_budget import clip_excerpt
-from .parser import SEARCH_TOOLS, Command, escape_attribute
+from .parser import SEARCH_TOOLS, Command, CommandFields, escape_attribute
 from .recall import RECALL_PAGE_CHARS, primary_output, recall_index
 from .receipt_index import ReceiptIndex, ReceiptLink
 from .executor import ExecutionResult
 
 
 LEDGER_HEADER = "[THINKFLOW COMMAND LEDGER — 上一轮可审计工具记录]"
+RESULT_HEADER = "[THINKFLOW RESULT — 你请求了命令执行结果，思考被打断]"
+BATCH_HEADER = "[THINKFLOW RESULTS — 本批工具结果]"
+ERROR_HEADER = "[THINKFLOW ERROR — 命令执行失败，思考被打断]"
+OBSERVATION_HEADERS = (LEDGER_HEADER, RESULT_HEADER, BATCH_HEADER, ERROR_HEADER)
 CURSOR_LABEL = "当前 ThinkFlow 起始戳记："
 _RESULT_FIELDS = ("stdout", "stderr", "error", "result_content")
 _PAYLOAD_FIELDS = (*_RESULT_FIELDS, "content", "old_text", "new_text", "cmd")
@@ -33,17 +37,8 @@ _RECEIPT_FIELDS = {
 
 
 @dataclass
-class CommandRecord:
+class CommandRecord(CommandFields):
     """已执行命令的完整记录"""
-    id: str
-    tool: str
-    path: Optional[str] = None
-    dest: Optional[str] = None
-    cmd: Optional[str] = None
-    content: Optional[str] = None       # write 的正文
-    old_text: Optional[str] = None      # edit 的旧文本
-    new_text: Optional[str] = None      # edit 的新文本
-    need_result: bool = False
     flow: str = "delayed"
     risk: str = "low"
     content_hash: str = ""
@@ -74,6 +69,13 @@ class CommandRecord:
     native_fingerprint: str = ""  # Native JSON can have fields outside the text Command.
     glob: str | None = None
     request_ref: str = ""  # The instruction in force when this operation settled.
+    output_revision: str = ""  # Complete bytes written, read or checked by this tool.
+    resolved_read: str = ""  # For a unique glob, keep the actual source separate from the requested directory.
+    denied: bool | None = None  # Older 126 receipts did not distinguish refusal from a child exit.
+
+    def matches_shell(self, text: str) -> bool:
+        """A compacted process receipt still has the original command and cwd fingerprint."""
+        return self.content_hash == _command_hash(Command(self.id, "bash", cmd=text, cwd=self.path))
 
     @property
     def replay_truncated(self) -> bool:
@@ -201,7 +203,14 @@ class CommandRecord:
 
     def to_dict(self) -> dict:
         # These are the only mutable fields. File payloads are immutable strings.
-        return {**vars(self), "output_refs": self.output_refs.copy(), "output_sizes": self.output_sizes.copy()}
+        data = {**vars(self), "output_refs": self.output_refs.copy(), "output_sizes": self.output_sizes.copy()}
+        if not self.output_revision:
+            del data["output_revision"]
+        if not self.resolved_read:
+            del data["resolved_read"]
+        if self.denied is None:
+            del data["denied"]
+        return data
 
 
 class ContextManager:
@@ -276,6 +285,8 @@ class ContextManager:
             tool=command.tool,
             evidence_ref=evidence_ref,
             request_ref=self.current_request,
+            output_revision=result.revision,
+            resolved_read=result.path if command.tool == "read" and command.glob and result.success else "",
             path=command.cwd or command.path,
             dest=command.dest,
             cmd=self.redact_output(command.cmd) if command.cmd else command.cmd,
@@ -295,6 +306,7 @@ class ContextManager:
             injected=0,
             status=result.status_str,
             error=result.error,
+            denied=result.denied if result.exit_code == 126 else None,
             bytes_written=result.bytes_written,
             stdout=preview,
             result_content=result.content if process_output else None,
@@ -506,7 +518,7 @@ class ContextManager:
             return None
         rec = self._last_failure
         return (
-            f"[THINKFLOW ERROR — 命令执行失败，思考被打断]\n"
+            f"{ERROR_HEADER}\n"
             f"以下命令执行失败：\n\n"
             f'{rec.to_injection_string(max_content_chars=0)}\n\n'
             f"请根据错误信息调整你的后续操作。"
@@ -517,10 +529,10 @@ class ContextManager:
         """Render the exact receipt batch the caller will acknowledge after delivery."""
         if requested:
             pending = [self._last_need_result] if self._last_need_result else []
-            header = "[THINKFLOW RESULT — 你请求了命令执行结果，思考被打断]\n以下命令的执行结果：\n"
+            header = f"{RESULT_HEADER}\n以下命令的执行结果：\n"
         else:
             pending = self.pending_auto_results
-            header = "[THINKFLOW RESULTS — 本批工具结果]\n根据以下结果继续。若要求修改文件，先完成实际操作，再给出答复。\n"
+            header = f"{BATCH_HEADER}\n根据以下结果继续。若要求修改文件，先完成实际操作，再给出答复。\n"
         if not pending:
             return None, pending
         lines = [header]
@@ -691,7 +703,7 @@ def _command_hash(command: Command) -> str:
         command.path or "",
         command.dest or "",
         command.cmd or "",
-        command.content or "",
+        "{}" if command.tool == "list_files" and command.content is None else command.content or "",
         command.old_text or "",
         command.new_text or "",
     ]

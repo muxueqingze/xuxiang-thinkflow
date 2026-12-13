@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from .parser import FILE_WRITES, SEARCH_TOOLS, StreamingParser, Command, TOOLS
+from .parser import FILE_WRITES, SEARCH_TOOLS, StreamingParser, Command, TOOLS, decode_json
 from .executor import Executor, ExecutionResult, ExecutionCancelled
 from .context import ContextManager, _command_hash
 from .recall import RECALL_PAGE_CHARS
@@ -49,6 +49,7 @@ from .interfaces import ExternalInterfaces, InterfaceConfig
 from .skills import SkillConfig, SkillManager
 from .plugins import load_plugins
 from .delivery import DeliveryChecks, package_projects, verify_delivery
+from .delivery_scope import DeliveryScope
 from .feedback import (index_file_actions, native_receipt, project_file_actions, project_read_results,
                        restore_file_actions, with_observation)
 from .message_projection import (
@@ -71,7 +72,6 @@ from .tool_registry import (
 from .usage_tracker import SessionUsage, TurnUsage
 from .events import RuntimeEvents, RuntimeView
 from .reply_delivery import ReplyDelivery
-from .file_checks import decode_file_arguments
 
 import httpx
 
@@ -147,14 +147,14 @@ class AgentConfig:
     allow_legacy_tool_tags: bool = False
     max_retries: int = 2
     retry_backoff_seconds: float = 1.0
-    max_auto_continues: Optional[int] = 8  # None disables the continuation budget; 0 disables continuation.
+    max_auto_continues: Optional[int] = 64  # None disables the continuation budget; 0 disables continuation.
     delivery_verify: bool = False
     require_final_response: bool = field(default=False, kw_only=True)  # Raw hosts may finish on receipts.
     auto_verify_runnable_artifacts: bool = False
     max_delivery_fix_attempts: int = 3
-    max_run_turns: Optional[int] = 40  # None disables the turn budget.
-    max_run_seconds: Optional[float] = 1800.0  # None disables the wall-clock budget.
-    max_consecutive_failures: Optional[int] = None
+    max_run_turns: Optional[int] = 128  # None disables the turn budget.
+    max_run_seconds: Optional[float] = 7200.0  # None disables the wall-clock budget.
+    max_consecutive_failures: Optional[int] = 8
 
     def __post_init__(self):
         for name in RUN_LIMIT_FIELDS:
@@ -221,6 +221,9 @@ class AgentLoop:
         )
         self.set_output_secrets([config.provider.api_key, *(p.api_key for p in config.provider.provider_profiles)])
         self.file_checks = self.executor.file_checks
+        self._scope = DeliveryScope(self.executor.write_key)
+        self._paused_scope: DeliveryScope | None = None
+        self.workspace_guides: dict[str, int] = {}
         self._write_conditions: dict[str, list[dict]] = {}
         self._admitted_ref: str | None = None
         self._workspace_notice: dict | None = None
@@ -291,8 +294,9 @@ class AgentLoop:
         self._stale_edit_path: str | None = None
         self._plan_continuation_progress: set[str | tuple] | None = None
         self._plan_checkpoint = 0
+        self._plan_gap = ""
         self._completion_gap = self._pending_final_feedback = ""
-        self._delivery = DeliveryChecks()
+        self._delivery = DeliveryChecks(self._scope)
 
     def bind_output_store(self, directory):
         self.outputs.bind(directory)
@@ -303,6 +307,8 @@ class AgentLoop:
     def reset_session(self):
         if self._run_active:
             raise RuntimeError("Cannot reset a running session")
+        self._scope = DeliveryScope(self.executor.write_key)
+        self._paused_scope = None
         self._reset_run_state()
         self._workspace_notice = None
         self._unfinished = None
@@ -456,9 +462,9 @@ class AgentLoop:
             return await asyncio.to_thread(target.recall, ref, **options)
         return target.recall(ref, **options)
 
-    def _json_arguments(self, name: str, raw: str) -> dict:
-        checked = name in ("check", "edit", *SEARCH_TOOLS) and not self.tool_registry.is_override(name)
-        data = decode_file_arguments(raw) if checked else json.loads(raw)
+    @staticmethod
+    def _json_arguments(raw: str) -> dict:
+        data = decode_json(raw)
         if not isinstance(data, dict):
             raise ValueError("tool input must be a JSON object")
         if "\\u" in raw:
@@ -480,7 +486,13 @@ class AgentLoop:
     def _text_arguments(self, command: Command) -> dict:
         name = command.tool
         if name in self.parser.json_tools:
-            args = self._json_arguments(name, command.content)
+            search = name in SEARCH_TOOLS and not self.tool_registry.is_override(name)
+            if search and name == "list_files" and command.content is None:
+                args = {}
+            else:
+                args = self._json_arguments(command.content)
+            if search and command.path is not None:
+                args.setdefault("path", command.path)
             for key in ("path", "dest"):
                 declared = getattr(command, key)
                 if declared is not None and declared != args.get(key):
@@ -518,16 +530,18 @@ class AgentLoop:
     async def _execute_registered(self, command: Command, arguments: dict, *, native: bool) -> ExecutionResult:
         name, call_id = command.tool, command.id
         spec = self.tool_registry.registration(name)
+        field = self.tool_registry.write_target(name)
+        target = arguments.get(field) if field else None
+        if field and (not isinstance(target, str) or not target):
+            return ExecutionResult(False, name, error=f"Invalid write target: {field}")
         denial = (self._access_error(name, native=native) or self.tool_registry.availability_error(name)
+                  or self._scope.conflict(target)
                   or await self._authorize_tool(command, arguments))
         if denial:
-            return ExecutionResult(False, name, path=command.path or "", error=denial,
-                                   exit_code=126 if name == "bash" else None)
-        field = self.tool_registry.write_target(name)
-        if self._write_conditions and field:
-            target = arguments.get(field)
-            if not isinstance(target, str) or not target:
-                return ExecutionResult(False, name, error=f"Invalid write target: {field}")
+            if target:
+                self._delivery.required.discard(self.executor.write_key(target))
+            return ExecutionResult.refusal(name, denial, command.path or "")
+        if self._write_conditions and target:
             checks = self._conditions_for(target)
             if checks:
                 with self.file_checks.scope():
@@ -547,24 +561,32 @@ class AgentLoop:
 
     async def _invoke_registered(self, name: str, arguments: dict, call_id: str,
                                  spec: ToolSpec | None, *, native: bool) -> ExecutionResult:
-        if self.file_checks.active and self.tool_registry.affects_workspace(name):
+        effect = self.tool_registry.affects_workspace(name)
+        external = name not in FILE_WRITES or self.tool_registry.is_override(name)
+        if self.file_checks.active and effect:
             try:
                 await asyncio.to_thread(self.file_checks.verify)
             except (ValueError, OSError) as exc:
                 return ExecutionResult(False, name, status="conflict", error=str(exc))
+        if effect and external:
+            paths = self._scope.protected() - self._scope.frozen.keys()
+            if paths:
+                self._scope.frozen.update(await asyncio.to_thread(self.executor.capture_revisions, paths))
+        # A generator may have replaced many of our own outputs. Only an
+        # approved, freshly requested project check can attest to those bytes.
+        check = None
+        if name == "bash" and self._delivery.commands and not self.tool_registry.is_override(name):
+            check = await self._delivery.before_check(self.executor, arguments)
         self._check_cancellation()
         # Approval and file checks may have yielded to a host reconfiguration.
         if self.tool_registry.registration(name) is not spec:
             return ExecutionResult(False, name, status="conflict", error=f"Tool registration changed: {name}")
         if denial := self._access_error(name, native=native):
-            return ExecutionResult(False, name, error=denial)
+            return ExecutionResult.refusal(name, denial)
         # The executor checks built-in destinations under the write lock. For
         # extensions, check the declared destination before handing over control.
-        extension_target = spec.write_target and (name not in FILE_WRITES or self.tool_registry.is_override(name))
-        target = arguments.get(spec.write_target) if extension_target else None
-        if extension_target and self.config.security.write_roots is not None:
-            if not isinstance(target, str) or not target:
-                return ExecutionResult(False, name, error=f"Invalid write target: {spec.write_target}")
+        target = arguments[spec.write_target] if external and spec.write_target else None
+        if target and self.config.security.write_roots is not None:
             try:
                 self.executor.resolve_write_target(target)
             except (ValueError, OSError) as exc:
@@ -578,15 +600,17 @@ class AgentLoop:
             if token is not None:
                 self._model_read_id.reset(token)
         if isinstance(result, ExecutionResult):
+            if check and result.success and result.exit_code == 0:
+                self._delivery.checked(call_id, check)
             if name == "edit" and result.stale_edit:
                 self._stale_edit_path = arguments["path"]
-            if self.config.delivery_verify or self.config.auto_verify_runnable_artifacts:
+            if not self.tool_registry.is_override(name):
                 self._delivery.observe(name, arguments, result, cwd=self.executor.cwd,
                                        builds=self.config.delivery_verify, scripts=self.config.auto_verify_runnable_artifacts)
         else:
             result = ExecutionResult(success=result.success, tool=name,
                                      content=str(result) if result.success else '', error=result.error)
-        if isinstance(target, str):
+        if target:
             result.path = target
         return result
 
@@ -857,6 +881,35 @@ class AgentLoop:
     def _anthropic_provider_tools(self) -> list[dict]:
         return self.tool_registry.anthropic_tools(names=self._enabled_native_tool_names())
 
+    def _record_request(self, prompt, text, attachments, *, continuation=False):
+        history = self.conversation
+        interrupted = self._unfinished or self._paused_scope
+        question = bool(not continuation and interrupted and self._scope.question(text))
+        if question:
+            # Answer a status query independently. Keep the interrupted work
+            # available for an explicit resumption, including across a restart.
+            self._paused_scope = self._paused_scope or self._scope
+            self._scope = self._paused_scope.for_question(history)
+            self._delivery = DeliveryChecks(self._scope)
+            continuation = True
+        elif self._scope.resumes(text, history, interrupted) and (not continuation or self._paused_scope):
+            if self._paused_scope:
+                self._scope = self._paused_scope
+                self._delivery = DeliveryChecks(self._scope)
+                self._paused_scope = None
+            self._scope.restore_assignment(history)
+            refs = set(history.active_refs or [history.current_ref])
+            if any(r.request_ref in refs and r.tool == "update_plan" and r.status == "success"
+                   for r in self.context.records):
+                self._plan_continuation_progress = set()
+            continuation = True
+        elif not continuation:
+            self._paused_scope = None
+        self._admitted_ref = history.record_request(
+            len(self.messages), text, prompt, continuation=continuation, attachment_paths=attachments)
+        self._scope.admit(text, continuation=continuation, ref=self._admitted_ref)
+        self.messages.append({"role": "user", "content": prompt})
+
     async def run(self, user_input: str, *, user_request: Optional[str] = None, attachment_paths=(),
                   check_completion: CompletionCheck | Sequence[CompletionCheck] | None = None,
                   write_conditions: dict[str, list[dict[str, str]]] | None = None):
@@ -883,10 +936,7 @@ class AgentLoop:
             # Delayed receipts describe the previous request. Freeze them before
             # the new instruction so its inputs and acceptance stay unambiguous.
             self._append_pending_injection()
-            self._admitted_ref = self.conversation.record_request(
-                len(self.messages), user_input if user_request is None else user_request,
-                user_input, attachment_paths=attachment_paths)
-            self.messages.append({"role": "user", "content": user_input})
+            self._record_request(user_input, user_input if user_request is None else user_request, attachment_paths)
             try:
                 async with budget:
                     try:
@@ -919,6 +969,7 @@ class AgentLoop:
             self._write_conditions = {}
             self._admitted_ref = None
             self._answer_parts.clear()
+            self._reject_pending()
             self._unfinished = None
             if self.stopped_reason != 'completed' or self.last_error:
                 self.last_answer = None
@@ -934,14 +985,14 @@ class AgentLoop:
         """Incorporate user input only after a whole batch or an awaited host check."""
         if not self.steering_source or not (incoming := await self.steering_source()):
             return False
+        self._reject_pending()
         self._reset_request_state()
+        self.stopped_reason = "completed"
         self._append_pending_injection()
         for item in incoming:
             text = item['prompt']
-            self._admitted_ref = self.conversation.record_request(
-                len(self.messages), item.get('user_request', text), text, continuation=True,
-                attachment_paths=item.get('attachment_paths', ()))
-            self.messages.append({'role': 'user', 'content': text})
+            self._record_request(text, item.get('user_request', text), item.get('attachment_paths', ()),
+                                 continuation=True)
         self.events.emit('steering_applied', messages=incoming)
         return True
 
@@ -956,7 +1007,6 @@ class AgentLoop:
     async def _run_turns(self, checks, deadline):
         clock = asyncio.get_running_loop().time
         failures = 0
-        requested_fixes = set()
         while self.config.max_run_turns is None or self._completed_run_turns < self.config.max_run_turns:
             # Synchronous hosts can consume the remaining budget without yielding.
             if deadline is not None and clock() >= deadline:
@@ -985,23 +1035,23 @@ class AgentLoop:
                 return
             if self._plan_continuation_progress is not None and any(
                     step['status'] == 'blocked' for step in self.task_plan['steps']):
+                self._publish_pending()
                 self.stopped_reason = 'awaiting_input'
                 return
 
             # A build is a new operation. A user correction already waiting at
             # the model boundary takes precedence over starting that operation.
-            if self.config.delivery_verify or self.config.auto_verify_runnable_artifacts:
+            if not self._plan_gap and (self.config.delivery_verify or self.config.auto_verify_runnable_artifacts):
                 decision = await self._check_delivery(turns_left=turns_left)
                 if decision is False:
                     return
                 if decision is True:
+                    self._reject_pending()
                     if self._admitted_ref:
                         checks = ()
                     continue
 
-            # Recheck earlier deliverables after each repair. User input arriving
-            # during a slow build takes priority over an obsolete repair request.
-            for index, check in enumerate(checks):
+            for index, check in self._acceptance_checks(checks):
                 missing = check()
                 if isawaitable(missing):
                     missing = await missing
@@ -1017,21 +1067,131 @@ class AgentLoop:
                 if missing:
                     break
             else:
+                self._publish_pending()
                 return
-            if not checks:
+            if self._admitted_ref:
                 continue
             self.last_answer = None
-            if index in requested_fixes or not self._can_continue():
-                self.stopped_reason = 'incomplete_response'
+            self._reject_pending()
+            if not await self._can_repair(index, turns_left):
+                if self.stopped_reason == 'completed':
+                    self.stopped_reason = 'incomplete_response'
+                    if not self._can_continue() and isinstance(index, str):
+                        missing = f"已达到自动续写上限 max_auto_continues={self.config.max_auto_continues}。{missing}"
                 self.last_error = missing
                 self.view.render_error(missing)
                 return
+            if self._admitted_ref:
+                checks = ()
+                continue
             if not turns_left:
                 break
             self._append_pending_injection()
             self._continue_with(f'[THINKFLOW CONTINUE] 任务验收仍缺：{missing}\n根据已有回执继续。')
-            requested_fixes.add(index)
         self.stopped_reason = "max_run_turns"
+
+    async def _can_repair(self, index, turns_left):
+        if self.stopped_reason != 'completed' or not self._can_continue():
+            return False
+        proof = self._delivery
+        advancing = proof.accept_repair(index, self.context.next_receipt_ref)
+        if (not turns_left or index != "files" or self.tool_registry.is_override("read")
+                or "read" not in self._available_tools(native=False)):
+            return advancing
+
+        supplied = set()
+        for gap, path in proof.next_inputs(self.context, advancing=advancing, budget=RECALL_PAGE_CHARS):
+            command = Command(id=f"delivery-{uuid.uuid4().hex}", tool="read", path=path)
+            result = await self._execute_command(command, channel="delivery")
+            if await self._admit_steering():
+                return True
+            if not result.success:
+                break
+            supplied.add(gap)
+        if supplied:
+            proof.supplied = supplied
+        return advancing or bool(supplied)
+
+    def _acceptance_checks(self, checks):
+        """Identify missing inputs to a project check before running it, then verify final bytes."""
+        proof = self._delivery
+        proof.gaps, proof.gap_kind = frozenset(), ""
+        if proof.batch or proof.cohort or proof.required:
+            yield "files", lambda: self._verify_outputs(prerequisites=True)
+        if proof.commands:
+            yield "commands", self._verify_commands
+        if self._plan_gap:
+            # A stalled plan can get concrete missing evidence once. It cannot
+            # run an obsolete host callback or declare its own steps complete.
+            self.stopped_reason = "incomplete_plan"
+            yield "plan", lambda: self._plan_gap
+            return
+        yield from enumerate(checks)
+        if proof.revisions or self._scope.frozen or (checks and proof.verify_files):
+            yield "versions", self._verify_outputs
+        if self._scope.reply:
+            yield "reply", lambda: proof.reply_gap(self.last_answer)
+
+    async def _verify_commands(self):
+        refs = set(self.conversation.active_refs or [self.conversation.current_ref])
+        missing, denied = await self._delivery.command_gaps(
+            self.executor, self.context, refs, self.tool_registry.affects_workspace)
+        if missing:
+            if denied or "bash" not in self._available_tools(native=False):
+                self.stopped_reason = "delivery_verification_failed"
+                return "当前权限未允许指定的验收命令。" + "、".join(missing)
+            return "工作目录缺少最后一次修改后的成功验收回执。" + "、".join(missing)
+
+    async def _verify_outputs(self, *, prerequisites=False):
+        proof = self._delivery
+        try:
+            changes = await proof.changed_outputs(self.executor, self.context.records, prerequisites=prerequisites)
+        except (OSError, ValueError) as exc:
+            self.stopped_reason = "delivery_verification_failed"
+            return "无法核对批量交付的来源目录：" + str(exc)
+        if changes:
+            status = [{"path": item["path"], "status": item["status"]} for item in changes]
+            self.events.emit("workspace_changed", changes=status)
+            proof.gaps = frozenset(item["path"] for item in changes)
+            detail = json.dumps(status[:8], ensure_ascii=False, separators=(',', ':'))
+            if any(self.executor.write_key(item["path"]) in self._scope.frozen for item in changes):
+                self.stopped_reason = "delivery_verification_failed"
+                return "要求保留的文件在运行期间发生变化或无法核实，未自动回滚。请核对现场。" + detail
+            if any(item["status"] == "unverified" for item in changes):
+                self.stopped_reason = "delivery_verification_failed"
+                return "无法核对交付文件的当前版本，请检查读取权限和文件状态。" + detail
+            if any(item["status"] == "extra" for item in changes):
+                proof.gap_kind = "extra"
+                return "限定交付目录外仍有本次新建的文件，尚未满足交付要求。保留已有文件和他人的改动。" + detail
+            if all(item["status"] == "missing" for item in changes):
+                proof.gap_kind = proof.gap_kind or "missing"
+                coverage = ""
+                if proof.cohort:
+                    total = len(proof.cohort)
+                    matched = total - len(changes) if proof.gap_kind == "batch" else total
+                    coverage = f"同名文件已落盘 {matched}/{total} 份。"
+                return coverage + f"仍缺 {len(changes)} 份文件。保留已交付文件，继续处理当前缺项：" + detail
+            proof.gap_kind = "changed"
+            if not prerequisites and proof.announce_changes(changes, self.context.next_receipt_ref):
+                return (f"有 {len(changes)} 份已写文件发生变化。保留他人修改，先核对现状。"
+                        "若这些改动符合预期，请在当前版本上重新执行指定验收，或重读文件后修正。" + detail)
+            return "交付文件缺失、发生变化或无法核实。先核对现状，保留他人修改，再据实交付。" + detail
+
+    def _publish_pending(self):
+        if self._delivery.pending_text:
+            self.view.render_text_chunk("".join(self._delivery.pending_text))
+            self.view.flush_text()
+            self._delivery.pending_text.clear()
+
+    def _reject_pending(self):
+        if self._delivery.pending_text:
+            # Keep the attempted answer for provider correction, but not as
+            # a delivered claim in the restored transcript or future summary.
+            for message in reversed(self.messages):
+                if message["role"] == "assistant":
+                    message["_thinkflow_rejected"] = True
+                    break
+            self._delivery.pending_text.clear()
 
     def _attachment_view(self, messages):
         config = self.config.compaction
@@ -1082,10 +1242,21 @@ class AgentLoop:
         self._replayed_unknown_effect = False
         self.events.turn = self._turn_count + 1
         self.context.current_request = self.conversation.current_ref
+        self._delivery.recent.clear()
         self.events.emit("turn_started", request_ref=self._admitted_ref)
         try:
             with self.file_checks.scope():
-                return await self._run_one_turn_impl(recovering)
+                more = await self._run_one_turn_impl(recovering)
+            # Progress belongs to this turn. Keep length continuations together,
+            # and never publish an intermediate claim contradicted by the disk.
+            proof = self._delivery
+            if more and proof.pending_text and self.usage.turns[-1].abort_reason != AbortReason.LENGTH:
+                if (self._last_turn_failed or self._scope.reply
+                        or await self.executor.changed_outputs({**proof.recent, **self._scope.frozen})):
+                    self._reject_pending()
+                else:
+                    self._publish_pending()
+            return more
         finally:
             self.context.clear_flags()
             if self.usage.turns[-1].abort_reason != AbortReason.LENGTH:
@@ -1096,6 +1267,10 @@ class AgentLoop:
 
     async def _prepare_turn(self, admitted, turn_usage, reasoning_source):
         """Resolve pending observations and freeze only the projection selected for sending."""
+        if admitted:
+            await self._delivery.prepare(
+                self.executor, self.workspace_guides, self.events.emit,
+                read=not self.tool_registry.is_override("read") and self.tool_registry.is_available("read"))
         compact_stats = self.compact(force=False)
         # Deduplicate against the history that will actually reach the provider.
         # Pending receipt payloads survive compact_history until this injection.
@@ -1220,7 +1395,10 @@ class AgentLoop:
     def _deliver_text(self, text: str):
         # Preserve whitespace across length continuations, including partial words.
         self._answer_parts.append(text)
-        self.view.render_text_chunk(text)
+        if self._run_active and (self._delivery.verify_files or self._scope.reply or self._delivery.commands):
+            self._delivery.pending_text.append(text)
+        else:
+            self.view.render_text_chunk(text)
 
     async def _dispatch_channel(self, turn, text, *, thinking=False):
         if not text:
@@ -1235,16 +1413,29 @@ class AgentLoop:
             ends = self.text_command_gate.command_ends
             if not thinking:
                 reply.feed(ends[0])
+                if reply.echo == "premature_result":
+                    return
             reply.hold(reply.end if thinking else ends[0], rejected=bool(turn.native))
             if turn.native:
                 # Later text intents cannot overtake a native batch.
                 turn.deferred.extend(commands)
             else:
+                # Queries can be adjacent in one provider frame. Stop at prose
+                # that would claim a result before any observation was delivered.
+                for i, command in enumerate(commands):
+                    query = self.tool_registry.information_only(command.tool)
+                    if i and (query or reply.awaiting_input) and not thinking:
+                        reply.feed(ends[i])
+                        if reply.echo == "premature_result":
+                            commands = commands[:i]
+                            break
+                    if query:
+                        reply.query_end = reply.end if thinking else ends[i]
                 count = await turn.queue.dispatch(commands)
                 turn.commands += count
                 # Preamble alone is not delivery. An update to the plan may still
                 # follow a final answer or a question for the user.
-                if self.config.require_final_response:
+                if self.config.require_final_response or self._scope.reply:
                     for i in reversed(range(count)):
                         if commands[i].tool != "update_plan":
                             turn.answer_start = reply.end if thinking else ends[i]
@@ -1256,7 +1447,7 @@ class AgentLoop:
                         reply.flush()
                     self.view.flush_text()
                     turn.reason = AbortReason.TOOL_FAILED if turn.queue.batch.failed else AbortReason.NEED_RESULT
-        if len(parser.errors) > previous:
+        if len(parser.errors) > previous and not reply.echo:
             # A rejected tag may share a delta with an unearned success claim.
             reply.hold(reply.end if thinking else reply.filter.settled_end, rejected=True)
             error = parser.errors[-1]
@@ -1285,8 +1476,24 @@ class AgentLoop:
                 await stream.aclose()
             finally:
                 await response.aclose()
-                turn.reply.finish(interrupted=turn.reason not in (AbortReason.END_TURN, AbortReason.TOOL_USE))
+                turn.reply.finish(interrupted=turn.reason not in (AbortReason.END_TURN, AbortReason.TOOL_USE),
+                                  is_example=lambda sample: self._example_echo(sample, turn.commands))
                 self.events.emit("stream_finished", reason=turn.reason, finish_reason=turn.finish)
+
+    def _example_echo(self, sample: str, commands: int) -> bool:
+        # An explicitly requested string, or one obtained from the workspace,
+        # is data. Only an unsupported standalone sample in a tool task is suspect.
+        inputs = self.conversation.active_inputs
+        if any(sample in text for text in inputs.values()):
+            return False
+        used = bool(commands)
+        for record in reversed(self.context.records):
+            if record.request_ref not in inputs:
+                break
+            used = True
+            if record.status == "success" and sample in record.stdout:
+                return False
+        return used
 
     async def _process_events(self, turn, stream):
         reply = turn.reply
@@ -1297,7 +1504,7 @@ class AgentLoop:
                 self.events.emit("provider_protocol_error", kind="interrupted_check")
                 turn.reason = AbortReason.TOOL_FAILED
                 break
-            if not turn.native_effect and turn.queue.confirmed:
+            if not turn.native_effect and not reply.awaiting_input and turn.queue.confirmed:
                 reply.confirm()
             if not turn.native and (
                     (kind == EventType.TEXT_DELTA and self.parser.pending_check)
@@ -1316,8 +1523,15 @@ class AgentLoop:
                     if self.config.verbose:
                         self.view.render_thinking_snapshot(delta)
                 else:
+                    # A single frame can contain a claim and the native action it
+                    # depends on. Keep text commands in order, but hold the claim.
+                    if event.with_calls:
+                        turn.native_effect = True
+                        reply.hold(reply.end)
                     delta = reply.append(event.text, literal=event.literal)
                 if event.literal:
+                    if reply.echo:
+                        break
                     continue
                 gate = turn.thinking_gate if thinking else self.text_command_gate
                 commands_text = gate.feed(delta)
@@ -1355,9 +1569,12 @@ class AgentLoop:
         if reply.echo:
             self.events.emit("provider_protocol_error", kind=reply.echo)
             reply.hold(0)
-            if turn.commands and not turn.native and turn.reason == AbortReason.NONE:
+            if turn.commands and not turn.native and turn.reason in (AbortReason.NONE, AbortReason.END_TURN):
                 # Settle real actions normally. A fabricated tail never delivers work.
-                reply.discard(turn.blocks)
+                if reply.echo == "premature_result":
+                    reply.trim(reply.query_end, turn.blocks)
+                else:
+                    reply.discard(turn.blocks)
                 turn.reason = AbortReason.END_TURN
             elif turn.reason in (AbortReason.NONE, AbortReason.TOOL_USE):
                 turn.error = "请勿代写系统回执或运行状态。只根据已确认的回执继续未完成的工作，不要重做已成功的操作。"
@@ -1388,12 +1605,15 @@ class AgentLoop:
     def _settle_stream(self, turn):
         reply = turn.reply
         self.finish_text_tool_stream()
+        if reply.echo == "example_echo":
+            self.events.emit("provider_protocol_error", kind=reply.echo)
+            reply.discard(turn.blocks)
         if turn.queue.batch.failed and turn.reason not in (AbortReason.ERROR, AbortReason.LENGTH):
             turn.reason = AbortReason.TOOL_FAILED
 
         # We may close the stream halfway through the next tag when a queued
         # command fails. That partial tag cannot diagnose the model's syntax.
-        if turn.reason == AbortReason.TOOL_FAILED and self.context.last_failure is not None:
+        if reply.echo == "premature_result" or (turn.reason == AbortReason.TOOL_FAILED and self.context.last_failure is not None):
             self.parser.buffer = self.text_parser.buffer = ""
             turn.error = ""
 
@@ -1439,12 +1659,16 @@ class AgentLoop:
                  and has_unexecuted_markup(plain_text))):
             turn.error = '供应商返回了未执行的 DSML 工具调用。已成功的写入按账本保留，不要重放。'
             self.events.emit('provider_protocol_error', kind='deepseek_tool_markup')
-        elif (empty and not self._delivery.prompted_without_progress
+        elif (empty and not turn.reply.echo and not self._delivery.prompted_without_progress
                 and (self.config.require_final_response or is_deepseek(self.config.provider))):
             self.events.emit('provider_protocol_error', kind='empty_assistant_response')
-            if not self.config.require_final_response:
-                turn.error = ('供应商返回了结束标记，但没有正文或工具调用，本轮没有执行操作。'
-                              '请根据已有结果继续未完成工作，使用当前提供的工具协议。')
+        elif (turn.commands and self._delivery.pending_text
+              and re.fullmatch(r'[0-9]{1,32}"\s+(?:cmd|path|dest)="[^\n]*"\s*/>', candidate)
+              and self._example_echo(candidate, turn.commands)):
+            # The stream supplied only a suffix after a real write. Never infer
+            # a tool or replay the committed write from detached attributes.
+            turn.error = '操作后出现缺少起始标签的命令属性，该片段未执行。请按回执继续，保留已完成的操作。'
+            self.events.emit('provider_protocol_error', kind='orphan_tool_attributes')
         elif re.search(r'(?m)^[ \t]*</tf-(?:' + '|'.join(self.parser.tools) + r')>', plain_text):
             turn.error = ('响应中出现了没有对应开标签的tf-*结束标签，该残片没有执行。'
                           '请根据已有回执继续实际未完成的修改或检查，使用完整tf-*命令；'
@@ -1466,6 +1690,11 @@ class AgentLoop:
             for r in self.context.records[start:])
         usage.tool_calls_traditional = len(turn.native)
         usage.abort_reason = turn.reason
+        if (empty and turn.reason == AbortReason.END_TURN and not self.config.require_final_response
+                and is_deepseek(self.config.provider)):
+            # Keep historical diagnostics without routing an empty stop through
+            # syntax recovery or enabling a different tool protocol.
+            usage.abort_reason = AbortReason.TOOL_FAILED
         response_at = len(self.messages)
 
         if turn.reason == AbortReason.TOOL_USE:
@@ -1508,16 +1737,19 @@ class AgentLoop:
             return True
         if turn.reason == AbortReason.TOOL_USE:
             return True
+        # A length continuation must keep only the post-action part of an answer.
+        if turn.answer_start:
+            text = reply.visible(raw[turn.answer_start:])
+            self._answer_parts[:] = [text]
+            if self._scope.reply:
+                self._delivery.pending_text[:] = [text] if text else []
         if turn.reason == AbortReason.LENGTH:
             return self._continue_truncated(turn.finish, pending_tools=bool(turn.native),
                 reasoning_only=bool(reasoning and not text and not turn.commands))
         if turn.reason not in (AbortReason.END_TURN, AbortReason.NEED_RESULT):
             return False
-        answer = text.strip()
-        if answer and turn.answer_start:
-            answer = reply.visible(raw[turn.answer_start:]).strip()
         return self._finish_response(records, requested=turn.reason == AbortReason.NEED_RESULT,
-                                     has_answer=bool(answer), unexecuted_tags=unexecuted_tags, empty=empty)
+                                     has_answer=bool(text.strip()), unexecuted_tags=unexecuted_tags, empty=empty)
 
     def _retry_instruction(self):
         if self._enabled_native_tool_names():
@@ -1585,9 +1817,13 @@ class AgentLoop:
             return True
         if turn_records:
             self.view.render_tool_summary(turn_records, registry=self.tool_registry)
+        self._plan_gap = ""
         if self._continue_open_plan(turn_records):
             return True
-        if (self.config.require_final_response and self.stopped_reason == 'completed'
+        if self._plan_gap:
+            return False
+        if ((self.config.require_final_response or (empty and is_deepseek(self.config.provider)))
+                and self.stopped_reason == 'completed'
                 and (unexecuted_tags or not has_answer)):
             delayed = (r for r in turn_records if r.flow == TOOL_FLOW_DELAYED)
             progress = self._delivery.request_response(self._completed_actions(delayed), empty=empty)
@@ -1598,8 +1834,12 @@ class AgentLoop:
                 self.last_error = f'{reason}，模型未交付最终答复。'
                 self.view.render_error(self.last_error)
                 return False
-            feedback = ('上次的无前缀标签没有执行。' + self._retry_instruction()
-                        if unexecuted_tags else '上一轮没有在操作后向用户交付正文答复。')
+            if empty:
+                feedback = '供应商返回了结束标记，但没有正文或工具调用，本轮没有执行操作。'
+            elif unexecuted_tags:
+                feedback = '上次的无前缀标签没有执行。' + self._retry_instruction()
+            else:
+                feedback = '上一轮没有在操作后向用户交付正文答复。'
             self._continue_with(f'[THINKFLOW CONTINUE] {feedback}对照用户请求与实际回执，'
                                 '继续遗漏的工作，完成后直接用正文交付。')
             return True
@@ -1638,9 +1878,7 @@ class AgentLoop:
         if not records:
             seen.add(('missing-command', step['id']))
         if len(seen) == self._plan_checkpoint:
-            self.stopped_reason = 'incomplete_plan'
-            self.last_error = f"计划步骤 {step['id']} 未完成，本轮没有新的执行进展。"
-            self.view.render_info(self.last_error)
+            self._plan_gap = f"计划步骤 {step['id']} 未完成，本轮没有新的执行进展。"
             return False
         if not self._can_continue():
             self.stopped_reason = 'max_auto_continues'
@@ -1868,7 +2106,7 @@ class AgentLoop:
             return ""
         return f"[THINKFLOW APPROVAL DENIED] tool={command.tool}; no side effect was executed."
 
-    def _prior_receipt(self, command: Command, fingerprint: str, tool_input: dict | None = None):
+    async def _prior_receipt(self, command: Command, fingerprint: str, tool_input: dict | None = None):
         previous = self.context.original_receipt(command.id)
         executed = command.id in self._command_fingerprints
         if not (executed or previous or command.repeated_id or command.id in self.context.skipped_ids
@@ -1890,9 +2128,21 @@ class AgentLoop:
         # historical receipt into proof of the present condition or write.
         guarded = command.tool == "check"
         if self._write_conditions and (field := self.tool_registry.write_target(command.tool)):
-            target = (vars(command) if tool_input is None else tool_input).get(field)
+            if previous and expected == fingerprint == identity:
+                target = previous.dest if field == "dest" else previous.path
+            else:
+                target = (vars(command) if tool_input is None else tool_input).get(field)
             guarded = not isinstance(target, str) or not target or bool(self._conditions_for(target))
         current = not guarded or command.id in self._turn_checks
+        if (previous and previous.status == "success" and expected == fingerprint == identity
+                and (field := self.tool_registry.write_target(command.tool))):
+            target = previous.dest if field == "dest" else previous.path
+            current = current and not self._scope.conflict(target)
+            if current and target and previous.output_revision and not self.tool_registry.is_override(command.tool):
+                path = Path(self.executor.write_key(target))
+                current = await asyncio.to_thread(self.executor.confirm_revision, str(path), previous.output_revision)
+                if current:
+                    self._delivery.revisions[path] = previous.output_revision
         if previous and current and previous.tool == command.tool and expected == fingerprint == identity:
             self.events.emit('tool_replay', id=command.id, tool=command.tool, disposition='same_input')
             if previous.status != "success":
@@ -1911,7 +2161,7 @@ class AgentLoop:
                                    bytes_written=previous.bytes_written, exit_code=previous.exit_code,
                                    status=previous.status, truncated=previous.replay_truncated,
                                    output_refs=dict(previous.output_refs), output_sizes=dict(previous.output_sizes),
-                                   read_note=previous.read_note)
+                                   read_note=previous.read_note, denied=bool(previous.denied))
         self.events.emit('tool_replay', id=command.id, tool=command.tool,
                          disposition='different_input' if expected and expected != fingerprint else 'unresolved')
         outdated = not current and previous and previous.status == 'success' and expected == fingerprint
@@ -1933,7 +2183,7 @@ class AgentLoop:
         self.context.record(command, result, flow=self.tool_registry.flow(command.tool, native=native),
                             risk=self.tool_registry.risk(command.tool), content_hash="" if native else fingerprint,
                             native_fingerprint=fingerprint if native else "")
-        if channel == "delivery" and not cancelled:
+        if channel == "delivery" and command.tool != "read" and not cancelled:
             self.context.records[-1].injected = 1
             self.context.clear_flags()
         if command.tool == "check" and result.success:
@@ -1951,7 +2201,7 @@ class AgentLoop:
             ).encode("utf-8")).hexdigest()
         else:
             fingerprint = _command_hash(command)
-        previous = self._prior_receipt(command, fingerprint, tool_input)
+        previous = await self._prior_receipt(command, fingerprint, tool_input)
         if previous is not None:
             return previous
         self._remember_command(command.id, fingerprint)
@@ -1978,6 +2228,10 @@ class AgentLoop:
                 result = ExecutionResult(False, command.tool, error=error)
             else:
                 result = await self._execute_registered(command, tool_input, native=native)
+                if (not result.success and not native and command.tool == "list_files"
+                        and command.content is None and not self.tool_registry.is_override("list_files")):
+                    params = json.dumps(tool_input, ensure_ascii=False, separators=(",", ":"))
+                    result.error = f"list_files {params} — {result.error}"
         except asyncio.CancelledError as exc:
             result = (exc.result if isinstance(exc, ExecutionCancelled) else
                       ExecutionResult(False, command.tool, path=command.path or "", status="cancelled",
@@ -2025,7 +2279,7 @@ class AgentLoop:
             raw_input = tool_data.get("input", "")
             input_error = ""
             try:
-                tool_input = self._json_arguments(tool_name, raw_input or "{}")
+                tool_input = self._json_arguments(raw_input or "{}")
             except (ValueError, TypeError) as exc:
                 tool_input = {}
                 input_error = f"Invalid tool arguments: {exc}"
@@ -2270,6 +2524,9 @@ class AgentLoop:
             "session_id": self.session_id,
             "messages": deepcopy(self.messages),
             "conversation": self.conversation.to_dict(),
+            **self._scope.snapshot(interrupted=bool(pending)),
+            **({"paused_delivery": self._paused_scope.snapshot(interrupted=True).get("delivery", {})}
+               if self._paused_scope else {}),
             **({"unfinished": dict(pending)} if pending else {}),
             "read_baselines": self.executor.snapshot_read_baselines(),
             "outputs": self.outputs.to_dict(),
@@ -2296,6 +2553,9 @@ class AgentLoop:
         if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
             raise ValueError("会话消息格式损坏。")
         conversation = ConversationContext.from_dict(data.get('conversation', {}))
+        scope = DeliveryScope(self.executor.write_key, data.get("delivery"))
+        paused = (DeliveryScope(self.executor.write_key, data["paused_delivery"])
+                  if "paused_delivery" in data else None)
         unfinished = deepcopy(data.get("unfinished"))
         if unfinished and conversation.active_refs and conversation.current_ref == unfinished['request_ref']:
             unfinished.setdefault("first_request_ref", conversation.active_refs[0])
@@ -2332,6 +2592,8 @@ class AgentLoop:
         if "client" in vars(self):
             self.client.headers.update(headers)
         self.messages, self.conversation, self.context = messages, conversation, context
+        self._scope = scope
+        self._paused_scope = paused
         # A tool-event checkpoint can precede the previous turn's cleanup.
         self.context.clear_flags()
         self.task_plan = plan

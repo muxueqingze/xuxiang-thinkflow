@@ -182,6 +182,7 @@ class IncrementalSessionTests(unittest.TestCase):
                   {'type': 'image', 'source': {'data': 'encoded-image'}},
                   {'type': 'tool_use', 'name': 'native_read'}]
         messages = [{'role': 'assistant', 'content': blocks},
+                    {'role': 'assistant', 'content': 'NOT_CONFIRMED', '_thinkflow_rejected': True},
                     {'role': 'assistant', 'content': 'Before calling',
                      'tool_calls': [{'function': {'name': 'get_file'}}]},
                     {'role': 'tool', 'content': '\x1b[31mvalue\x1b[0m\x07'
@@ -190,6 +191,7 @@ class IncrementalSessionTests(unittest.TestCase):
         with patch.object(renderer, 'console', Console(file=output, width=100)):
             render_session_transcript(messages)
         transcript = output.getvalue()
+        self.assertNotIn("NOT_CONFIRMED", transcript)
         self.assertIn('[bold]中文[/bold]\n  line two\ntool result\ntool_call: native_read', transcript)
         self.assertIn('Before calling\ntool_call: get_file', transcript)
         self.assertIn('value文字', transcript)

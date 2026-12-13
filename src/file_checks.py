@@ -9,22 +9,26 @@ import re
 import json
 
 from .changes import content_revision, read_optional_bytes
+from .parser import decode_json as decode_file_arguments
 
 
 class CheckConflict(ValueError):
     """An earlier successful check no longer describes the input on disk."""
 
 
-def decode_file_arguments(raw: str) -> dict:
-    """A duplicate key must never silently discard a predicate or replacement."""
-    def unique_fields(items):
-        data = {}
-        for key, value in items:
-            if key in data:
-                raise ValueError(f"文件工具字段重复：{key}")
-            data[key] = value
-        return data
-    return json.loads(raw, object_pairs_hook=unique_fields)
+def _json_regression(original: bytes, candidate: bytes) -> str:
+    """Protect a previously valid document. Existing non-JSON inputs remain repairable."""
+    try:
+        decode_file_arguments(candidate)
+    except (ValueError, RecursionError) as error:
+        try:
+            previous = decode_file_arguments(original)
+        except (ValueError, RecursionError):
+            return ""
+        if isinstance(previous, (dict, list)):
+            where = f"第 {error.lineno} 行第 {error.colno} 列" if isinstance(error, json.JSONDecodeError) else ""
+            return f"局部修改会破坏原有 JSON 格式，{where}请检查语法及重复字段。"
+    return ""
 
 
 class FileChecks:
@@ -50,11 +54,15 @@ class FileChecks:
         """The host inspects proposed complete file bytes synchronously before replacement."""
         self._write_validators.append(validator)
 
-    def validate_write(self, path: str, data: bytes):
+    def validate_write(self, path: str, data: bytes, *, edited: bytes | None = None):
+        target = Path(path)
+        if edited is not None and target.suffix.lower() == ".json":
+            if issue := _json_regression(edited, data):
+                raise ValueError(f"write_rejected: {target.name} 未写入。{issue}")
         for validator in self._write_validators:
-            issue = validator(Path(path), data)
+            issue = validator(target, data)
             if issue:
-                raise ValueError(f"write_rejected: {Path(path).name} 未写入。{issue}")
+                raise ValueError(f"write_rejected: {target.name} 未写入。{issue}")
 
     def describe(self):
         return "、".join(f"{k}（{self.schema['properties'][k]['description']}）" for k in self._rules)

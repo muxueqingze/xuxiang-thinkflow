@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+from .json_checks import matches_json
+
 
 _INSTRUCTIONS = {
     1: "请按 README.md 给周末摄影课的各组分配补光灯套装，整理领用看板并更新库房余量。"
@@ -79,22 +81,6 @@ def prepare(work: Path, stage: int) -> str:
     return prompt + _SCOPE
 
 
-def _unique_fields(items):
-    fields = dict(items)
-    if len(fields) != len(items):
-        raise ValueError("duplicate JSON field")
-    return fields
-
-
-def _matches(data, expected):
-    try:
-        actual = json.loads(data, object_pairs_hook=_unique_fields)
-    except ValueError:
-        return False
-    # Allow formatting and object-key order to vary. Keep scalar types and list order.
-    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
-
-
 def grade(work: Path, stage: int, answer: str) -> dict[str, bool]:
     result = _RESULTS[stage]
     expected = {
@@ -108,7 +94,7 @@ def grade(work: Path, stage: int, answer: str) -> dict[str, bool]:
         "guide": "README.md" in files and (work / "README.md").read_bytes() == _GUIDE.encode("utf-8"),
     }
     for name, value in expected.items():
-        checks[Path(name).stem] = name in files and _matches((work / name).read_bytes(), value)
+        checks[Path(name).stem] = name in files and matches_json((work / name).read_bytes(), value)
     checks["disk"] = all(checks.values())
-    checks["reply"] = _matches(answer, {key: result[key] for key in REPLY_FIELDS[stage]})
+    checks["reply"] = matches_json(answer, {key: result[key] for key in REPLY_FIELDS[stage]})
     return checks

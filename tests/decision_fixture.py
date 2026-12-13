@@ -33,15 +33,16 @@ class DecisionFixture(unittest.IsolatedAsyncioTestCase):
 
         streams = []
         for reply in scripts:
-            if isinstance(reply, Stream):
+            if isinstance(reply, (Stream, Wire)):
                 streams.append(reply)
             elif isinstance(reply, dict):
                 streams.append(Stream(choice(reply, "stop"), "[DONE]"))
             else:
                 streams.append(Wire(reply, protocol))
 
+        config.setdefault("context", {"enabled": False})
         a = create_agent(dict(base_url="https://fixture.invalid", model="offline", max_tokens=4096,
-                              provider=protocol, context={"enabled": False}, **config),
+                              provider=protocol, **config),
                          cwd=str(self.root), event_sink=sink,
                          client_factory=scripted_client(self.bodies, streams))
         self.addAsyncCleanup(a.close)

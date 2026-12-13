@@ -83,8 +83,9 @@ class CLIProcessTests(unittest.TestCase):
         env["PYTHONPATH"] = str(ROOT)
         entry = ["-m", "src.cli"]
         if interrupt:
-            entry = ["-c", "import _thread, threading; from src.cli import main; "
-                     "threading.Timer(2, _thread.interrupt_main).start(); main()"]
+            entry = ["-c", "import _thread, threading, sys; from src.cli import main; "
+                     "threading.Thread(target=lambda: sys.stdin.read(1) and _thread.interrupt_main(), "
+                     "daemon=True).start(); main()"]
         command = [sys.executable, *entry, "--prompt", "fixture task",
                    "--cwd", str(self.root), "--session", str(self.store.path),
                    "--api-key", "local-fixture", "--model", "fixture", "--provider", "openai",
@@ -92,7 +93,8 @@ class CLIProcessTests(unittest.TestCase):
                    "--no-context", "--no-system-prompt", "--sandbox", "open",
                    "--set", "max_retries=1", "--set", "retry_backoff_seconds=0",
                    "--set", "max_run_turns=2", *extra]
-        process = subprocess.Popen(command, cwd=self.root, env=env, stdout=subprocess.PIPE,
+        process = subprocess.Popen(command, cwd=self.root, env=env, stdin=subprocess.PIPE if interrupt else None,
+                                   stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, encoding="utf-8")
         self.processes.append(process)
         return process
@@ -132,7 +134,8 @@ class CLIProcessTests(unittest.TestCase):
     def test_keyboard_interrupt_exits_130(self):
         self.hold = True
         process = self.start(interrupt=True)
-        out, err = process.communicate(timeout=15)
+        self.wait_for(lambda: bool(self.requests))
+        out, err = process.communicate(input="X", timeout=15)
         self.assertEqual(process.returncode, 130, (out, err))
         self.assertEqual(len(self.requests), 1)
 

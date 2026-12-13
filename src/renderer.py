@@ -153,6 +153,15 @@ def _flush_compact_tools():
     tools.clear()
 
 
+def _show_activity(line):
+    global _activity_status
+    if console.is_terminal:
+        _activity_status = console.status(line, spinner="line")
+        _activity_status.start()
+    else:
+        console.print(line, highlight=False)
+
+
 def render_command_start(
     tool: str,
     id: str,
@@ -161,9 +170,7 @@ def render_command_start(
     *, registry=None,
 ):
     """Show an immediate activity hint when a deterministic tool starts."""
-    global _in_thinking, _activity_status
-    if _in_thinking:
-        end_thinking()
+    end_thinking()
     _stop_activity()
     if _compact_tools.get() is not None:
         return
@@ -171,12 +178,7 @@ def render_command_start(
 
     badges = _tool_badges(tool, need_result, registry=registry)
     line = f"  [tool.running]流式工具调用：{escape(tool)}[/tool.running] {badges} [tag]#{escape(id)}[/tag] [path]{escape(detail)}[/path]"
-
-    if console.is_terminal:
-        _activity_status = console.status(line, spinner="line")
-        _activity_status.start()
-    else:
-        console.print(line, highlight=False)
+    _show_activity(line)
 
 
 def render_command_exec(
@@ -189,10 +191,8 @@ def render_command_exec(
     *, registry=None,
 ):
     """渲染 ThinkFlow thinking/text 流式工具。"""
-    global _in_thinking
     _stop_activity()
-    if _in_thinking:
-        end_thinking()
+    end_thinking()
     tools = _compact_tools.get()
     if tools is not None:
         if success:
@@ -229,10 +229,8 @@ def render_tool_summary(records: list, *, registry=None):
     if _compact_tools.get() is not None:
         _flush_compact_tools()
         return
-    global _in_thinking
     _stop_activity()
-    if _in_thinking:
-        end_thinking()
+    end_thinking()
     flush_text()
 
     total = len(records)
@@ -386,8 +384,7 @@ def start_thinking():
 def render_thinking_snapshot(text: str):
     """渲染 thinking 内容 —— 暗色斜体。"""
     if text.strip():
-        if not _in_thinking:
-            start_thinking()
+        start_thinking()
         console.print(Text(text, style="think"), end="")
 
 
@@ -474,8 +471,7 @@ def render_text_chunk(text: str):
         return
     _flush_compact_tools()
     _stop_activity()
-    if _in_thinking:
-        end_thinking()
+    end_thinking()
     _text_buffer += text
     if not console.is_terminal:
         return
@@ -513,10 +509,8 @@ def flush_text():
 
 def render_tool_call(name: str, args: dict, *, registry=None):
     """渲染传统 provider tool_call。"""
-    global _in_thinking, _activity_status
     _stop_activity()
-    if _in_thinking:
-        end_thinking()
+    end_thinking()
     flush_text()
     if _compact_tools.get() is not None:
         return
@@ -524,11 +518,7 @@ def render_tool_call(name: str, args: dict, *, registry=None):
     badges = _tool_badges(name, registry=registry)
     line = Text.from_markup(f"  [tool.running]tool_call：{escape(name)}[/tool.running] {badges} ", emoji=False)
     line.append(_format_args(args))
-    if console.is_terminal:
-        _activity_status = console.status(line, spinner="line")
-        _activity_status.start()
-    else:
-        console.print(line, highlight=False)
+    _show_activity(line)
 
 
 def render_tool_result(name: str, result: str, max_lines: int = 8, *, registry=None):

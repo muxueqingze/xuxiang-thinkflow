@@ -10,6 +10,7 @@ from src.executor import ExecutionCancelled
 from src.parser import StreamingParser
 from src.process_owner import spawn_owned
 from tests.decision_fixture import DecisionFixture
+from tests.stream_fixtures import steering
 
 PYTHON = "python" if os.name == "nt" else "python3"
 
@@ -73,7 +74,7 @@ class ProjectCommandTests(DecisionFixture):
         self.package("sub")
         agent = await self.setup_agent(['<tf-touch id="1" path="sub/input"/>Prepared.'], ["Cancelled."],
                                        delivery_verify=True)
-        agent.steering_source = AsyncMock(side_effect=[[{"prompt": "Stop before building."}], []])
+        agent.steering_source = steering("Stop before building.")
         with patch.object(agent.executor, "_run_process", new_callable=AsyncMock,
                           return_value=ExecutionResult(True, "bash", exit_code=0)) as spawn:
             await agent.run("Prepare and build.")
@@ -84,7 +85,7 @@ class ProjectCommandTests(DecisionFixture):
     async def test_cancelled_script_verification_does_not_block_the_correction(self):
         agent = await self.setup_agent(['<tf-write id="1" path="later.py">print(42)</tf-write>Saved.'],
                                        ["Cancelled."], auto_verify_runnable_artifacts=True)
-        agent.steering_source = AsyncMock(side_effect=[[{"prompt": "Cancel. Don't run it."}], []])
+        agent.steering_source = steering("Cancel. Don't run it.")
         await agent.run("Create the script.")
         self.assertEqual(agent.stopped_reason, "completed")
         self.assertEqual(agent.last_answer, "Cancelled.")

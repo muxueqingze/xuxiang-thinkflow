@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+from .json_checks import matches_json
+
 
 _GUIDE = """# 绘图器快捷键
 
@@ -57,21 +59,6 @@ def prepare(work: Path, stage: int) -> str:
     return prompt + _SCOPE
 
 
-def _unique(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate key")
-    return fields
-
-
-def _matches(path: Path, expected: dict) -> bool:
-    try:
-        value = json.loads(path.read_bytes(), object_pairs_hook=_unique)
-    except ValueError:
-        return False
-    return json.dumps(value, sort_keys=True) == json.dumps(expected, sort_keys=True)
-
-
 def grade(work: Path, stage: int, answer: str) -> dict[str, bool]:
     defaults = {**_DEFAULT, "grid": "Ctrl+H"}
     if stage >= 2:
@@ -87,7 +74,7 @@ def grade(work: Path, stage: int, answer: str) -> dict[str, bool]:
         "guide": "README.md" in files and (work / "README.md").read_bytes() == _GUIDE.encode(),
     }
     for name, value in expected.items():
-        checks[Path(name).stem] = name in files and _matches(work / name, value)
+        checks[Path(name).stem] = name in files and matches_json((work / name).read_bytes(), value)
     checks["disk"] = all(checks.values())
     checks["reply"] = answer.strip().casefold() == _ANSWERS[stage].casefold()
     return checks

@@ -1,7 +1,7 @@
 """Admission, host verification and interruption share the same run boundary."""
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from src import Command, ExecutionResult
 from src.session import SessionStore
@@ -10,6 +10,28 @@ from tests.stream_fixtures import Stream, native_write
 
 
 class RunContinuity(DecisionFixture):
+    async def test_default_run_can_finish_a_46_turn_job_without_automatic_retries(self):
+        self.log.write_text("".join(f"row {n}\n" for n in range(1, 46)), encoding="utf8")
+        steps = [[f'<tf-read id="{n}" path="build.log" offset="{n}" limit="1"/>'] for n in range(1, 46)]
+        a = await self.setup_agent(*steps, ["Finished."])
+        await a.run("Work through the trace.")
+        self.assertEqual(a.stopped_reason, "completed")
+        self.assertEqual(a.last_answer, "Finished.")
+        self.assertEqual(len(self.bodies), 46)
+        self.assertEqual(self.events[-1]["auto_continues"], 0)
+        self.assertGreater(a.compaction_count, 0)
+
+    async def test_default_failure_budget_is_consecutive_and_explicit_caps_still_win(self):
+        for limits, count, reason in [({}, 8, 'max_consecutive_failures'),
+                                      ({'max_run_turns': 2}, 2, 'max_run_turns'),
+                                      ({'max_consecutive_failures': None}, 10, 'completed')]:
+            with self.subTest(limits=limits):
+                missing = [[f'<tf-read id="{n}" path="not-here"/>'] for n in range(1, 10)]
+                a = await self.setup_agent(*missing, ["Unavailable."], **limits)
+                await a.run("Read a missing input.")
+                self.assertEqual(a.stopped_reason, reason)
+                self.assertEqual(len(self.bodies), count)
+
     async def test_run_finished_counts_completed_turns_independently_of_session_attempts(self):
         agent = await self.setup_agent(["Recovered."])
         send = agent._send_stream_request
@@ -92,6 +114,105 @@ class RunContinuity(DecisionFixture):
             self.assertEqual(self.out.read_bytes(), b"AB")
             self.assertIsNone(restored.unfinished_request())
 
+    async def test_explicit_resume_keeps_initial_files_and_latest_correction_across_two_stops(self):
+        first = await self.setup_agent(["Starting."], ["Not done."], max_run_turns=2)
+        first.steering_source = AsyncMock(return_value=[{
+            "prompt": "Return only JSON with keys count and status."
+        }])
+        await first.run("Create result.txt.")
+        self.assertEqual(first.stopped_reason, "max_run_turns")
+        again = await self.setup_agent(['{"count":1,"status":"ok"}'], max_run_turns=1)
+        again.load_snapshot(first.to_snapshot())
+        await again.run("继续。")
+        self.assertEqual(again.stopped_reason, "max_run_turns")
+        self.assertIn("result.txt", again.unfinished_request()["missing"])
+        self.assertEqual(again.unfinished_request()["first_request_ref"], "request:1")
+        final = await self.setup_agent(['<tf-write id="1" path="result.txt">ok</tf-write>Done.'],
+                                       ['{"count":1,"status":"ok"}'])
+        final.load_snapshot(again.to_snapshot())
+        final.compact(force=True)
+        await final.run("Resume.")
+        self.assertEqual(final.last_answer, '{"count":1,"status":"ok"}')
+        self.assertEqual((self.root / "result.txt").read_bytes(), b"ok")
+        self.assertIsNone(final.unfinished_request())
+
+    async def test_status_question_between_a_stop_and_resume_does_not_consume_the_assignment(self):
+        first = await self.setup_agent(['<tf-write id="1" path="ok.txt">first</tf-write>'
+                                        '<tf-read id="2" path="build.log" />'], max_run_turns=1)
+        await first.run("不要修改 config.json。创建 final.txt。")
+        paused = await self.setup_agent(["One file ready."])
+        paused.load_snapshot(first.to_snapshot())
+        await paused.run("现在进度到哪了？")
+        self.assertEqual(paused.last_answer, "One file ready.")
+        self.assertIsNone(paused.unfinished_request())
+        self.out.write_bytes(b"peer")
+        final = await self.setup_agent(['<tf-write id="3" path="config.json">{}</tf-write>Done.'],
+                                       ['<tf-write id="4" path="final.txt">final</tf-write>Done.'],
+                                       ['<tf-read id="5" path="ok.txt"/>'], ["Kept the peer edit."])
+        final.load_snapshot(paused.to_snapshot())
+        final.compact(force=True)
+        await final.run("继续，保留同事的新修改。")
+        self.assertFalse((self.root / "config.json").exists())
+        self.assertEqual(self.out.read_bytes(), b"peer")
+        self.assertEqual(final.last_answer, "Kept the peer edit.")
+        self.assertEqual((self.root / "final.txt").read_bytes(), b"final")
+        self.assertEqual(len(self.bodies), 4)
+
+    async def test_a_new_assignment_after_a_question_releases_the_interrupted_one(self):
+        first = await self.setup_agent(["Paused."], max_run_turns=1)
+        await first.run("不要修改 ok.txt。创建 report.md。")
+        second = await self.setup_agent(["Paused."], ['<tf-write id="1" path="ok.txt">new</tf-write>Done.'],
+                                        ["Other work."])
+        second.load_snapshot(first.to_snapshot())
+        await second.run("What is the current status?")
+        await second.run("New assignment. Create ok.txt.")
+        await second.run("Continue.")
+        self.assertEqual(second.last_answer, "Other work.")
+        self.assertEqual(self.out.read_bytes(), b"new")
+        self.assertFalse((self.root / "report.md").exists())
+
+    async def test_status_query_with_a_process_does_not_end_a_paused_delivery(self):
+        state = SessionStore(str(self.root / 'paused.json'), cwd=str(self.root))
+        first = await self.setup_agent(["Paused."], max_run_turns=1)
+        await first.run("不要改 config.json。创建 result.md。只回复整数。")
+        self.assertIsNotNone(first.unfinished_request())
+        state.save(first.to_snapshot())
+        second = await self.setup_agent(['<tf-python id="1">print("status")</tf-python>'], ["Working."])
+        second.load_snapshot(state.load())
+        await second.run("还有多少工作？")
+        self.assertEqual(second.last_answer, "Working.")
+        self.assertEqual(second.context.records[-1].status, "success")
+        state.save(second.to_snapshot())
+        final = await self.setup_agent(['<tf-write id="2" path="config.json">bad</tf-write>3'],
+                                       ['<tf-write id="3" path="result.md">ok</tf-write>Count: 3'], ["3"])
+        final.load_snapshot(state.load())
+        final.compact(force=True)
+        await final.run("继续。")
+        self.assertFalse((self.root / "config.json").exists())
+        self.assertEqual((self.root / "result.md").read_bytes(), b"ok")
+        self.assertEqual(final.last_answer, "3")
+        self.assertEqual(self.answer(), "3")
+
+    async def test_a_progress_question_never_unlocks_a_held_file(self):
+        first = await self.setup_agent(["Paused."], max_run_turns=1)
+        await first.run("不要修改 ok.txt。创建 report.md。")
+        second = await self.setup_agent(['<tf-write id="1" path="ok.txt">new</tf-write>Ready.'], ["In progress."])
+        second.load_snapshot(first.to_snapshot())
+        await second.run("What is the current status?")
+        self.assertEqual(second.last_answer, "In progress.")
+        self.assertFalse(self.out.exists())
+        self.assertIn("delivery_deferred", second.context.records[-1].error)
+
+    async def test_resume_can_include_a_new_requirement_in_the_same_message(self):
+        agent = await self.setup_agent(["Done."], max_run_turns=1)
+        await agent.run("Create first.txt.")
+        b = await self.setup_agent(['<tf-write id="1" path="second.txt">2</tf-write>Ready.'],
+                                   ['<tf-write id="2" path="first.txt">1</tf-write>Both.'])
+        b.load_snapshot(agent.to_snapshot())
+        await b.run("Continue. Create second.txt.")
+        self.assertEqual(b.last_answer, "Both.")
+        self.assertEqual([r.path for r in b.context.records], ["second.txt", "first.txt"])
+
     async def test_single_deadline_covers_waiting_for_user_steering(self):
         agent = await self.setup_agent(["Done."], max_run_seconds=0.15)
         closed = asyncio.Event()
@@ -141,14 +262,20 @@ class RunContinuity(DecisionFixture):
 
     async def test_verifier_cleanup_and_committed_work_survive_budget(self):
         agent = await self.setup_agent(['<tf-append id="1" path="ok.txt">A</tf-append>Saved.'],
-                                      max_run_seconds=0.2)
+                                      max_run_seconds=30)
+        budget = asyncio.timeout(agent.config.max_run_seconds)
         done = asyncio.Event()
         async def check():
+            # Expire the real asyncio deadline in the validator, not during a
+            # slow thread-pool startup or file flush on a busy workstation.
+            budget.reschedule(asyncio.get_running_loop().time())
             try:
                 await asyncio.Future()
             finally:
                 done.set()
-        await asyncio.wait_for(agent.run("Create.", check_completion=check), 2)
+        with patch("src.agent_loop.asyncio.timeout", return_value=budget):
+            await asyncio.wait_for(agent.run("Create.", check_completion=check), 30)
+        self.assertTrue(budget.expired())
         self.assertTrue(done.is_set())
         self.assertEqual(agent.stopped_reason, "max_run_seconds")
         self.assertEqual(agent.unfinished_request()["recent_writes"], ["receipt:1"])

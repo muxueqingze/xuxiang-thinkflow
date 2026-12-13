@@ -978,7 +978,7 @@ def test_write_config_template_creates_starter_config_without_key():
         assert '"native_tools": []' in data
         assert '"disabled_native_tools": []' in data
         assert parsed["max_tokens"] is None
-        assert parsed["max_auto_continues"] == 8
+        assert parsed["max_auto_continues"] == 64
         assert parsed["delivery_verify"] is False
         assert parsed["auto_verify_runnable_artifacts"] is False
         assert parsed["compaction"]["max_chars"] == 200000
@@ -1149,7 +1149,7 @@ def test_create_agent_accepts_native_tool_string_or_list_config():
         assert agent.config.provider.native_tools == ["write"]
         assert agent.config.provider.disabled_native_tools == ["bash"]
         assert agent.config.provider.max_tokens is None
-        assert agent.config.max_auto_continues == 8
+        assert agent.config.max_auto_continues == 64
         assert agent.config.delivery_verify is False
         assert agent.config.auto_verify_runnable_artifacts is False
         assert agent.config.compaction.max_chars == 200000

@@ -18,7 +18,7 @@
     "enable_native_tools": false,
     "max_retries": 2,
     "retry_backoff_seconds": 1,
-    "max_auto_continues": 8,
+    "max_auto_continues": 64,
     "max_read_chars": 200000,
     "verbose": false,
     "compaction": {
@@ -79,10 +79,10 @@
         "files": [],
         "max_chars": 80000
     },
-    "max_run_turns": 40,
-    "max_run_seconds": 1800,
+    "max_run_turns": 128,
+    "max_run_seconds": 7200,
     "native_tools": [],
     "disabled_native_tools": [],
     "anthropic_prompt_cache": false,
-    "max_consecutive_failures": null
+    "max_consecutive_failures": 8
 }

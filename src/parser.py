@@ -5,6 +5,7 @@ ThinkFlow Parser — 流式命令块解析器
 状态机处理流式输入，支持不完整命令的缓冲等待。
 """
 
+import json
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -27,10 +28,16 @@ MAX_BUFFER_SIZE = 2 * 1024 * 1024  # 2MB
 # id 去重窗口：戳记单调递增，只需防近期重复，长会话不让集合无限增长。
 MAX_SEEN_IDS = 512
 
+_RANGES = {
+    "read": (("offset", None, 1, None, "从1开始的整数行号"), ("limit", None, 1, None, "正整数行数")),
+    "recall": (("offset", "0", 0, None, "非负整数"),
+               ("limit", str(RECALL_PAGE_CHARS), 1, RECALL_MAX_CHARS, f"1..{RECALL_MAX_CHARS}之间的整数")),
+}
+
 
 @dataclass
-class Command:
-    """解析出的命令"""
+class CommandFields:
+    """Ordered fields shared by the parsed operation and its durable receipt."""
     id: str
     tool: str                          # file operations, read, bash or python
     path: Optional[str] = None
@@ -40,6 +47,11 @@ class Command:
     old_text: Optional[str] = None     # edit 旧文本
     new_text: Optional[str] = None     # edit 新文本
     need_result: bool = False
+
+
+@dataclass
+class Command(CommandFields):
+    """解析出的命令"""
     injected: int = 0
     raw: str = ""                      # 原始命令块文本
     ref: Optional[str] = None
@@ -58,7 +70,7 @@ PARSER_ERROR_KINDS = frozenset({
     "invalid_id", "duplicate_id", "invalid_injected", "missing_path",
     "missing_dest", "missing_cmd", "missing_edit_sections", "missing_edit_body",
     "missing_ref", "invalid_offset", "invalid_limit", "invalid_query", "invalid_match", "mixed_tool_markup",
-    "inline_thought",
+    "inline_thought", "invalid_attributes",
 })
 
 
@@ -89,6 +101,29 @@ class ParseError:
     def diagnostic(self, *, channel, phase):
         return parser_error_metadata(self.kind, channel=channel, phase=phase,
                                      position=self.position, position_scope=self.position_scope)
+
+
+def _unique_fields(items):
+    data = {}
+    for key, value in items:
+        if key in data:
+            raise ValueError(f"JSON 字段重复：{key}")
+        data[key] = value
+    return data
+
+
+def _invalid_number(value):
+    raise ValueError(f"无效的 JSON 数字：{value}")
+
+
+_JSON = json.JSONDecoder(object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
+
+
+def decode_json(raw: str | bytes):
+    """Reject ambiguous fields before the outer frame or tool arguments can discard one."""
+    if isinstance(raw, str):
+        return _JSON.decode(raw)
+    return json.loads(raw, object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
 
 
 def escape_attribute(value) -> str:
@@ -384,172 +419,88 @@ class StreamingParser:
             return None
         return tool, prefix, attrs_str.strip(), self_closing, tag_end + 1
 
-    def _build_command(
-        self, tool: str, attrs_str: str,
-        content: Optional[str], raw: str
-    ) -> Optional[Command]:
-        """从提取的标签属性和正文构建 Command 对象。"""
-        attrs = parse_attributes(attrs_str)
-        cmd_id = attrs.get("id", "")
-        if not cmd_id:
-            self.errors.append(ParseError(
-                message=f"<{tool}> 缺少 id 属性",
-                kind="missing_id",
-                raw=raw[:100],
-            ))
-            return None
-        if not cmd_id.isascii() or not cmd_id.isdecimal() or len(cmd_id) > 32:
-            self.errors.append(ParseError(
-                message=f"<{tool}> id 必须是最多32位的十进制数字: {cmd_id}",
-                kind="invalid_id",
-                raw=raw[:100],
-            ))
-            return None
+    def _build_command(self, tool: str, attrs_str: str, content: Optional[str], raw: str) -> Optional[Command]:
+        """Validate a complete command before it can own an ID or enter the queue."""
+        def reject(kind, message, limit=100):
+            self.errors.append(ParseError(message, raw=raw[:limit], kind=kind))
 
-        # 检查 id 重复（滚动窗口，只防近期重复）
+        try:
+            attrs = parse_attributes(attrs_str)
+        except ValueError as exc:
+            return reject("invalid_attributes", f"<{tool}> {exc}", 0)
+        if "evidence_ref" in attrs:
+            return reject("invalid_attributes", f"<{tool}> evidence_ref 属于工具回执，不能作为命令执行。")
+        cmd_id = attrs.get("id")
+        if not cmd_id:
+            return reject("missing_id", f"<{tool}> 缺少 id 属性")
+        if not cmd_id.isascii() or not cmd_id.isdecimal() or len(cmd_id) > 32:
+            return reject("invalid_id", f"<{tool}> id 必须是最多32位的十进制数字: {cmd_id}")
         repeated = cmd_id in self._seen_ids
         if repeated and not (self._check_receipt and self._check_receipt(tool)):
-            self.errors.append(ParseError(
-                message=f"id={cmd_id} 重复",
-                kind="duplicate_id",
-                raw=raw[:100],
-            ))
-            return None
-        # 解析其他属性
-        path = attrs.get("path")
-        dest = attrs.get("dest")
-        cmd_str = attrs.get("cmd")
-        need_result = attrs.get("need_result") == "true"
-        injected_value = attrs.get("injected", "0") or "0"
-        if injected_value not in ("0", "1"):
-            self.errors.append(ParseError(message=f"<{tool}> injected 必须是 0 或 1", raw=raw[:100], kind="invalid_injected"))
-            return None
-        injected = int(injected_value)
+            return reject("duplicate_id", f"id={cmd_id} 重复")
+        injected = attrs.get("injected") or "0"
+        if injected not in ("0", "1"):
+            return reject("invalid_injected", f"<{tool}> injected 必须是 0 或 1")
 
-        # 按工具类型校验必需属性
-        if (tool == "read" or tool in FILE_WRITES) and not path:
-            self.errors.append(ParseError(
-                message=f"<{tool} id={cmd_id}> 缺少 path 属性",
-                kind="missing_path",
-                raw=raw[:100],
-            ))
-            return None
-
-        if tool == "copy" and not dest:
-            self.errors.append(ParseError(
-                message=f"<copy id={cmd_id}> 缺少 dest 属性",
-                kind="missing_dest",
-                raw=raw[:100],
-            ))
-            return None
-
-        if tool == "python":
-            cmd_str = _unescape_command_tags(content or "")
-        if tool in ("bash", "python") and (not cmd_str or cmd_str.isspace()):
+        label = f"<{tool} id={cmd_id}>"
+        if (tool == "read" or tool in FILE_WRITES) and not attrs.get("path"):
+            return reject("missing_path", f"{label} 缺少 path 属性")
+        if tool == "copy" and not attrs.get("dest"):
+            return reject("missing_dest", f"{label} 缺少 dest 属性")
+        cmd = _unescape_command_tags(content or "") if tool == "python" else attrs.get("cmd")
+        if tool in ("bash", "python") and (not cmd or cmd.isspace()):
             required = "cmd 属性" if tool == "bash" else "标签之间的 Python 源码"
-            self.errors.append(ParseError(
-                message=f"<{tool} id={cmd_id}> 缺少 {required}",
-                kind="missing_cmd",
-                raw=raw[:100],
-            ))
-            return None
-
-        # 构建 Command
+            return reject("missing_cmd", f"{label} 缺少 {required}")
         if "match" in attrs and (tool != "edit" or attrs["match"] != "file"):
-            self.errors.append(ParseError(message='match 仅支持 tf-edit 的 match="file"',
-                                          raw=raw[:100], kind="invalid_match"))
-            return None
-        command = Command(
-            id=cmd_id,
-            tool=tool,
-            path=path,
-            dest=dest,
-            cmd=cmd_str,
-            need_result=need_result,
-            injected=injected,
-            match=attrs.get("match"),
-            raw=raw,
-            repeated_id=repeated,
-        )
+            return reject("invalid_match", 'match 仅支持 tf-edit 的 match="file"')
 
-        if tool == "read":
-            command.glob = attrs.get("glob")
+        command = Command(id=cmd_id, tool=tool, path=attrs.get("path"), dest=attrs.get("dest"), cmd=cmd,
+                          need_result=attrs.get("need_result") == "true", injected=int(injected),
+                          match=attrs.get("match"), raw=raw, repeated_id=repeated)
         if tool in ("bash", "python"):
             command.cwd = attrs.get("cwd")
-        if tool == "python":
+        if tool in ("python", "recall"):
             command.ref = attrs.get("ref")
+        if tool == "read":
+            command.glob = attrs.get("glob")
         if tool == "recall":
-            command.ref = attrs.get("ref")
             command.query = attrs.get("query")
             if command.query == "":
-                self.errors.append(ParseError(message=f"<recall id={cmd_id}> query 不能为空",
-                                              kind="invalid_query", raw=raw[:100]))
-                return None
+                return reject("invalid_query", f"{label} query 不能为空")
             if not command.ref or not command.ref.strip():
-                self.errors.append(ParseError(
-                    message=f"<recall id={cmd_id}> 缺少 ref 属性",
-                    kind="missing_ref", raw=raw[:100],
-                ))
-                return None
-        if tool in ("read", "recall"):
-            ranges = (("offset", "0", 0, None, "非负整数"),
-                      ("limit", str(RECALL_PAGE_CHARS), 1, RECALL_MAX_CHARS,
-                       f"1..{RECALL_MAX_CHARS}之间的整数")) if tool == "recall" else (
-                ("offset", None, 1, None, "从1开始的整数行号"),
-                ("limit", None, 1, None, "正整数行数"),
-            )
-            for name, default, minimum, maximum, requirement in ranges:
-                value = attrs.get(name, default)
-                if value is None:
-                    continue
-                try:
-                    if not value.isascii() or not value.isdecimal():
-                        raise ValueError
-                    number = int(value)
-                    if number < minimum or (maximum is not None and number > maximum):
-                        raise ValueError
-                except ValueError:
-                    self.errors.append(ParseError(
-                        message=f"<{tool} id={cmd_id}> {name} 必须是{requirement}",
-                        kind=f"invalid_{name}", raw=raw[:100],
-                    ))
-                    return None
-                setattr(command, name, number)
+                return reject("missing_ref", f"{label} 缺少 ref 属性")
 
-        # 按工具处理正文
+        for name, default, minimum, maximum, requirement in _RANGES.get(tool, ()):
+            value = attrs.get(name, default)
+            if value is None:
+                continue
+            try:
+                number = int(value) if value.isascii() and value.isdecimal() else -1
+            except ValueError:  # Beyond Python's decimal conversion limit.
+                number = -1
+            if number < minimum or (maximum is not None and number > maximum):
+                return reject(f"invalid_{name}", f"{label} {name} 必须是{requirement}")
+            setattr(command, name, number)
+
         if tool in ("write", "append") or tool in self.json_tools:
-            command.content = _unescape_command_tags(content or "")
-
+            # Only an unambiguous directory query may omit the JSON body.
+            if not (tool == "list_files" and content is None and attrs.keys() <= {"id", "path", "need_result"}):
+                command.content = _unescape_command_tags(content or "")
         elif tool == "edit":
-            if content:
-                pairs = _edit_sections(content.strip(), whole_file=command.match == "file")
-                if not pairs:
-                    self.errors.append(ParseError(
-                        message=(f"edit id={cmd_id} 没有执行。先用 </old> 结束旧文本，再写 <new>。"
-                                 "同文件多处修改可顺序列出多对，整文件比较限一对。格式如下。"
-                                 '<tf-edit id="N" path="文件"><old>原文</old><new>新文</new></tf-edit>。'
-                                 "只重发未完成的修改，保留已成功的操作。"),
-                        kind="missing_edit_sections",
-                        raw=raw[:200],
-                    ))
-                    return None
-                if len(pairs) == 1:
-                    command.old_text = pairs[0]['old_text']
-                    command.new_text = pairs[0]['new_text']
-                else:
-                    command.edits = pairs
+            if not content:
+                return reject("missing_edit_body", f"{label} 缺少正文（<old>/<new>）")
+            pairs = _edit_sections(content.strip(), whole_file=command.match == "file")
+            if not pairs:
+                return reject("missing_edit_sections",
+                              f"edit id={cmd_id} 没有执行。先用 </old> 结束旧文本，再写 <new>。"
+                              "同文件多处修改可顺序列出多对，整文件比较限一对。格式如下。"
+                              '<tf-edit id="N" path="文件"><old>原文</old><new>新文</new></tf-edit>。'
+                              "只重发未完成的修改，保留已成功的操作。", 200)
+            if len(pairs) == 1:
+                command.old_text, command.new_text = pairs[0]["old_text"], pairs[0]["new_text"]
             else:
-                self.errors.append(ParseError(
-                    message=f"<edit id={cmd_id}> 缺少正文（<old>/<new>）",
-                    kind="missing_edit_body",
-                    raw=raw[:100],
-                ))
-                return None
+                command.edits = pairs
 
-        # mkdir / touch / copy / bash / recall 自闭合，无正文
-
-        # Only accepted commands own an ID. A malformed command has no effect
-        # and may be corrected using the same ID on the next response.
         if not repeated:
             self._seen_ids[cmd_id] = None
             if len(self._seen_ids) > MAX_SEEN_IDS:
@@ -582,22 +533,25 @@ def parse_attributes(attrs: str) -> dict[str, str]:
         while i < n and attrs[i].isspace():
             i += 1
         name_start = i
-        if i >= n or not (attrs[i].isalpha() or attrs[i] == "_"):
-            i += 1
-            continue
+        if i >= n:
+            break
+        if not (attrs[i].isalpha() or attrs[i] == "_"):
+            raise ValueError("属性名无效。")
         i += 1
         while i < n and (attrs[i].isalnum() or attrs[i] in "_-"):
             i += 1
         name = attrs[name_start:i]
+        if name in result:
+            raise ValueError(f"属性 {name} 重复，未执行。请只提供一个值。")
         while i < n and attrs[i].isspace():
             i += 1
         if i >= n or attrs[i] != "=":
-            continue
+            raise ValueError(f"属性 {name} 缺少等号。")
         i += 1
         while i < n and attrs[i].isspace():
             i += 1
         if i >= n or attrs[i] not in ('"', "'"):
-            continue
+            raise ValueError(f"属性 {name} 的值必须加引号。")
         quote = attrs[i]
         i += 1
         value_chars: list[str] = []
@@ -620,6 +574,8 @@ def parse_attributes(attrs: str) -> dict[str, str]:
             if ch == quote:
                 break
             value_chars.append(ch)
+        else:
+            raise ValueError(f"属性 {name} 没有闭合引号。")
         entities = {'quot': '"', 'apos': "'", 'lt': '<', 'gt': '>', 'amp': '&'}
         result[name] = re.sub(r'&(quot|apos|lt|gt|amp);',
                               lambda match: entities[match.group(1)], ''.join(value_chars))

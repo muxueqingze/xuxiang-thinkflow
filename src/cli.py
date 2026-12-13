@@ -20,6 +20,7 @@ from pathlib import Path
 from rich.text import Text
 
 from .agent_loop import AgentLoop
+from .feedback import project_receipt_echo
 from .interactive_controller import InteractiveController, add_input_bindings, clip_line, save_unbound_session, slash_parts
 from .model_registry import (
     discover_openai_models,
@@ -610,6 +611,9 @@ def render_session_transcript(messages: list[dict], max_messages: int = 24, max_
     if hidden > 0:
         renderer.console.print(f"[dim]前面 {hidden} 条较早消息已省略，可用 /status 查看完整上下文规模。[/dim]")
     for message in shown:
+        if project_receipt_echo(message).get('_thinkflow_rejected'):
+            renderer.console.print("[dim]  这次答复未通过交付核对，已保留实际操作回执。[/dim]")
+            continue
         role = _strip_terminal_controls(str(message.get("role", "") or "message"))
         content = transcript_text(message.get("content", ""))
         if message.get("tool_calls"):
@@ -1272,11 +1276,11 @@ def main():
     parser.add_argument("--max-retries", type=int, default=None,
                         help="API 临时错误最大重试次数")
     parser.add_argument("--max-auto-continues", type=int, default=None,
-                        help="finish_reason=length 时最多自动续写几轮")
+                        help="单次任务内处理截断、推进计划和补齐交付的自动续写总上限")
     parser.add_argument("--delivery-verify", action=argparse.BooleanOptionalAction,
-                        help="执行项目交付检查")
+                        help="额外构建有 build 脚本的受影响 npm 包，缺少依赖目录时先运行 npm install")
     parser.add_argument("--auto-verify-runnable-artifacts", action=argparse.BooleanOptionalAction,
-                        help="自动验证新建的可运行脚本")
+                        help="额外要求本次写入的可运行脚本有对应版本的执行回执")
     parser.add_argument("--bash-policy", choices=BASH_POLICIES, help="bash 安全策略")
     parser.add_argument("--sandbox", default=None, choices=SANDBOX_OPTIONS, help="切换沙箱权限")
     parser.add_argument("--trust-workspace", action="store_true",

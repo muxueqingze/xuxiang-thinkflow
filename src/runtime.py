@@ -9,7 +9,7 @@ from .interfaces import InterfaceConfig
 from .model_registry import PROFILE_FIELDS, as_mapping, choose_model, config_list, merge_active_provider
 from .prompts import BUILTIN_SYSTEM_PROMPT
 from .provider import ProviderConfig, ProviderProfileConfig
-from .runtime_context import build_context_prompt
+from .runtime_context import WORKSPACE_CONTEXT_FILENAMES, build_context_prompt
 from .security import SecurityPolicy, normalize_security_profile
 from .skills import SkillConfig
 
@@ -183,6 +183,11 @@ def create_agent(config: dict, system_prompt: str | None = None, cwd: str = None
                  client_factory=None) -> AgentLoop:
     agent = AgentLoop(build_agent_config(config, system_prompt, cwd), event_sink=event_sink,
                       approval_handler=approval_handler, steering_source=steering_source, client_factory=client_factory)
+    context = _context_options(config)
+    if context["enabled"] and context["max_chars"] > 0:
+        agent.workspace_guides = {agent.executor.write_key(name): context["max_chars"]
+                                  for name in WORKSPACE_CONTEXT_FILENAMES
+                                  if os.path.isfile(os.path.join(agent.executor.cwd, name))}
     if session_store is not None:
         session_store.bind(agent)
     return agent

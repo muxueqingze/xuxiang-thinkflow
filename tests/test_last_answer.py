@@ -4,6 +4,24 @@ from tests.stream_fixtures import Stream, choice
 
 
 class AnswerTests(DecisionFixture):
+    async def test_silent_deepseek_host_stops_on_an_empty_retry_or_an_earlier_budget(self):
+        for limit, count in ((0, 1), (2, 2), (None, 2)):
+            with self.subTest(limit=limit):
+                a = await self.setup_agent({}, {}, {}, {}, max_auto_continues=limit, max_run_turns=4)
+                a.config.provider.model = "deepseek-flash"
+                a.config.require_final_response = False
+                await a.run("Inspect.")
+                self.assertEqual(a.stopped_reason, "incomplete_response")
+                self.assertIsNone(a.last_answer)
+                self.assertEqual(len(self.bodies), count)
+                self.assertFalse(a.native_write_fallback)
+
+    async def test_task_answer_starts_after_its_last_action(self):
+        a = await self.setup_agent(['Checking.\n'+WRITE+'Confirmed.'])
+        await a.run("Save and confirm.")
+        self.assertEqual(self.answer(), "Checking.\nConfirmed.")
+        self.assertEqual(a.last_answer, "Confirmed.")
+
     async def test_empty_provider_response_after_progress_does_not_repeat_the_write(self):
         # GLM returned a stop frame with reasoning only after writing the next file.
         second = '<tf-write id="3" path="next.txt">next</tf-write>'

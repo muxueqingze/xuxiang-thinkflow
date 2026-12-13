@@ -13,6 +13,7 @@ from typing import AsyncIterator
 
 import httpx
 
+from .parser import decode_json
 from .usage_tracker import TurnUsage
 
 
@@ -46,6 +47,7 @@ class StreamEvent:
     finish_reason: str = ""       # provider stop/finish reason
     raw: str = ""                 # 原始数据
     literal: bool = False         # Provider markup retained for display/history only.
+    with_calls: bool = False      # The same provider delta also contains native calls.
 
 
 class CheckOrder:
@@ -151,8 +153,8 @@ def _collect_block(data, content_blocks, open_blocks, block_inputs):
         block = open_blocks.pop(index)
         if index in block_inputs:
             try:
-                block["input"] = json.loads("".join(block_inputs.pop(index)))
-            except json.JSONDecodeError:
+                block["input"] = decode_json("".join(block_inputs.pop(index)))
+            except ValueError:
                 # The raw deltas reach the native argument validator for a failed receipt.
                 block["input"] = {}
         content_blocks.append(block)
@@ -229,9 +231,12 @@ async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | 
                 pending_finish = pending_finish or "stop"
                 break
             try:
-                data = json.loads(payload)
+                data = decode_json(payload)
             except json.JSONDecodeError as exc:
                 yield StreamEvent(EventType.ERROR, error=f"SSE JSON decode error at offset {exc.pos}")
+                return
+            except ValueError:
+                yield StreamEvent(EventType.ERROR, error="SSE JSON 含重复字段或无效数值，未采用该帧。")
                 return
 
             # Once choice zero has finished, only a usage trailer remains.
@@ -286,9 +291,10 @@ async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | 
             if reasoning is not None and reasoning != "":
                 yield StreamEvent(EventType.THINKING_DELTA, thinking_text=reasoning)
             text = _fragment(delta.get("content"), tails, (0, "content"))
+            calls = delta.get("tool_calls") or ()
             if text is not None and text != "":
-                yield StreamEvent(EventType.TEXT_DELTA, text=text)
-            for call in delta.get("tool_calls") or ():
+                yield StreamEvent(EventType.TEXT_DELTA, text=text, with_calls=bool(calls))
+            for call in calls:
                 function = call.get("function") or {}
                 identifier = call.get("id", "")
                 index = call.get("index", 0)

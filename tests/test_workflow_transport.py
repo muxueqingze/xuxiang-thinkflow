@@ -33,6 +33,10 @@ class WorkflowTransport(unittest.TestCase):
             self.assertEqual((sid, count, result["answer"]), ("sample", 2, "10"))
             self.assertEqual(result["tools"], ["touch"])
             self.assertEqual(result["tool_errors"], 0)
+            rejected = store.load()
+            rejected["messages"][-1]["_thinkflow_rejected"] = True
+            store.save(rejected, history=False)
+            self.assertEqual(compare._installed_reply(store.path)[2]["answer"], "")
 
     def test_restarting_workers_keeps_one_endpoint_and_distinct_meters(self):
         received = []

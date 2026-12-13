@@ -4,13 +4,18 @@ from __future__ import annotations
 import re
 from io import StringIO
 
-from .context import CURSOR_LABEL, LEDGER_HEADER
+from .context import CURSOR_LABEL, LEDGER_HEADER, OBSERVATION_HEADERS
+from .feedback import OBSERVATION, RECEIPT_OPENINGS
+from .prompts import STREAM_PROTOCOL_PROMPT
 from .text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter, visible_response
 
 
-_OBSERVATION = re.compile(
-    re.escape(LEDGER_HEADER) + "|" + re.escape(CURSOR_LABEL) + r"[0-9]+\r?\nrequest:[0-9]+:"
-)
+_OPENINGS = OBSERVATION_HEADERS + RECEIPT_OPENINGS
+
+# Exact example bodies can be echoed as an entire reply. Derive them from
+# the existing protocol so this filter never has its own example vocabulary.
+_SAMPLES = tuple(re.findall(
+    r'(?m)^<tf-(?:write|append|python)\b[^>\n]*>([^<\n]+)</tf-', STREAM_PROTOCOL_PROMPT))
 
 
 class ReplyDelivery:
@@ -25,6 +30,11 @@ class ReplyDelivery:
         self._opening = ""
         self._started = False
         self.echo = ""
+        self.query_end = None
+
+    @property
+    def awaiting_input(self):
+        return self.query_end is not None
 
     def visible(self, source: str) -> str:
         return visible_response(source, **self._syntax)
@@ -62,10 +72,16 @@ class ReplyDelivery:
     def flush(self):
         self.write(self.filter.flush())
 
-    def finish(self, *, interrupted):
+    def finish(self, *, interrupted, is_example=None):
+        if (not interrupted and self._opening and self._opening.strip() in _SAMPLES
+                and is_example and is_example(self._opening.strip())):
+            self._opening = ""
+            self.echo = "example_echo"
+            self.cut = 0
+            return
         # Keep short ambiguous prefixes (for example "[" in a split link).
         # A cut-off harness header cannot start the next delivered answer.
-        if interrupted and self._opening.lstrip().startswith((CURSOR_LABEL, "[THINKFLOW COMMAND LEDGER")):
+        if interrupted and self._opening.lstrip().startswith((CURSOR_LABEL, "[THINKFLOW ")):
             if self.text.endswith(self._opening):
                 self.truncate(self.end - len(self._opening))
             self._opening = ""
@@ -73,14 +89,14 @@ class ReplyDelivery:
 
     def _before_observation(self, delta):
         """A model can copy a status and emit more commands in the very same delta."""
-        for match in _OBSERVATION.finditer(self._opening + delta):
+        for match in OBSERVATION.finditer(self._opening + delta):
             start = match.start() - len(self._opening)
             end = match.end() - len(self._opening)
             shown = self.visible(self.text + delta[:end])
-            if match[0] == LEDGER_HEADER:
-                if shown.lstrip() != LEDGER_HEADER:
+            if not match[0].startswith(CURSOR_LABEL):
+                if shown.lstrip() != match[0]:
                     continue
-                self.echo = "ledger_echo"
+                self.echo = "ledger_echo" if match[0] == LEDGER_HEADER else "receipt_echo"
             else:
                 # Only unquoted prose, never a file payload or Markdown example.
                 gate = MarkdownFenceCommandGate(**self._syntax)
@@ -100,13 +116,21 @@ class ReplyDelivery:
     def write(self, text: str, *, literal=False):
         if self.echo or self.rejected:
             return
+        if self.awaiting_input:
+            if text.strip():
+                self.echo = "premature_result"
+            return
         text = self._opening + text
         self._opening = ""
         if not literal:
             # Withhold only a possible split header. Ordinary prose streams now.
-            if not self._started and LEDGER_HEADER.startswith(text.lstrip()):
-                self._opening = text
-                return
+            if not self._started:
+                head = text.lstrip()
+                if (any(prefix.startswith(head) for prefix in _OPENINGS)
+                        or (len(head) < 256 and head.startswith(RECEIPT_OPENINGS) and not re.search(r'[>\]\n]', head))
+                        or any(sample.startswith(head.rstrip()) for sample in _SAMPLES)):
+                    self._opening = text
+                    return
             pos = text.rfind(CURSOR_LABEL[0])
             if pos >= 0:
                 suffix = re.sub("[0-9]+", "0", text[pos:].replace("\r", ""))
@@ -135,15 +159,18 @@ class ReplyDelivery:
         if self.cut is None:
             return
         self._pending.clear()
-        if blocks:
-            blocks[:] = self.prefix_blocks(blocks)
-        self.truncate(self.cut)
+        self.trim(self.cut, blocks)
 
-    def prefix_blocks(self, blocks):
+    def trim(self, end, blocks):
+        if blocks:
+            blocks[:] = self.prefix_blocks(blocks, end)
+        self.truncate(end)
+
+    def prefix_blocks(self, blocks, end=None):
         """Keep signatures verbatim in checkpoints while native tools are unsettled."""
-        if self.cut is None or blocks is None:
+        left = self.cut if end is None else end
+        if left is None or blocks is None:
             return blocks
-        left = self.cut
         retained = []
         for block in blocks:
             if block["type"] != "text":

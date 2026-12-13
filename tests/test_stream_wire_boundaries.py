@@ -173,6 +173,16 @@ class ProviderBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1].type, EventType.ERROR)
         self.assertIn("Unicode", events[-1].error)
 
+    async def test_duplicate_native_target_in_a_whole_event_is_not_silently_replaced(self):
+        start, end = block(0, "one", "write", path="released", content="bad")
+        payload = json.dumps(start).replace('"path":', '"path":"preview", "path":')
+        raw = b"data: " + payload.encode() + b"\n\n"
+        root, agent, _ = await self.agent(Wire(raw, end, finish("tool_use")), "anthropic")
+        self.assertFalse((root / "released").exists())
+        self.assertFalse((root / "preview").exists())
+        self.assertFalse(agent.context.records)
+        self.assertIn("SSE JSON", agent.last_error)
+
     async def test_empty_argument_placeholder_preserves_a_complete_start_block(self):
         start, end = block(0, "one", "write", path="released", content="seed")
         stream = Wire(start, {"type":"content_block_delta", "index":0,

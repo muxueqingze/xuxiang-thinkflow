@@ -14,6 +14,7 @@ from typing import Any
 
 from .context_budget import clip_excerpt, estimate_message_tokens
 from .conversation import ConversationContext
+from .feedback import project_receipt_echo
 from .message_projection import ANTHROPIC_THINKING_BLOCKS, strip_feedback_spans
 
 
@@ -399,6 +400,8 @@ def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int
     if message.get("tool_call_id"):
         parts.append(f"tool_call_id={message.get('tool_call_id')}")
 
+    if project_receipt_echo(message).get('_thinkflow_rejected'):
+        return " | ".join([*parts, "delivery=unconfirmed"])
     content = message.get("content")
     if role == "assistant" and isinstance(content, list):
         # A flattened provider block could replay to a different endpoint as

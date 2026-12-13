@@ -4,6 +4,38 @@ from tests.stream_fixtures import Stream, choice, native_write, plan, tag
 
 
 class LongPlanTests(DecisionFixture):
+    async def test_a_plan_update_does_not_publish_an_unverified_json_answer(self):
+        first = tag(1, "update_plan", plan()) + '{"id":0,"state":"done"}'
+        call = '<tf-write id="2" path="report.txt">ok</tf-write>'
+        reply = '{"id":2,"state":"saved"}'
+        last = call + tag(3, "update_plan", plan("completed", ["2"])).rstrip() + reply
+        a = await self.setup_agent([first], [last])
+        await a.run("Create report.txt. Return only JSON with keys id and state.")
+        self.assertEqual(a.last_answer, reply)
+        self.assertEqual(self.answer(), reply)
+        self.assertEqual((self.root / "report.txt").read_bytes(), b"ok")
+
+    async def test_real_delivery_gap_gets_priority_over_another_empty_plan_reminder(self):
+        agent = await self.setup_agent(
+            [tag(1, "update_plan", plan()) + "Preparing."], ["Next."], ["Next."],
+            ['<tf-write id="2" path="report.txt">ok</tf-write>' +
+             tag(3, "update_plan", plan("completed", ["2"])).rstrip() + "Saved."])
+        await agent.run("Create report.txt.")
+        self.assertEqual(agent.last_answer, "Saved.")
+        self.assertEqual((self.root / "report.txt").read_bytes(), b"ok")
+        self.assertIn("report.txt", agent.conversation.original_text("request:1"))
+        self.assertIn("missing", str(self.bodies[3]["messages"][-1]))
+        self.assertEqual([r.tool for r in agent.context.records], ["update_plan", "write", "update_plan"])
+
+    async def test_resume_keeps_a_plan_started_by_the_interrupted_assignment(self):
+        agent = await self.setup_agent([tag(1, "update_plan", plan()) + "Preparing."], max_run_turns=1)
+        await agent.run("Prepare.")
+        b = await self.setup_agent(["Next."], ["Next."])
+        b.load_snapshot(agent.to_snapshot())
+        await b.run("继续。")
+        self.assertEqual(b.stopped_reason, "incomplete_plan")
+        self.assertIsNone(b.last_answer)
+
     async def test_plain_plan_json_is_an_answer_without_an_implicit_tool_call(self):
         import json
         example = json.dumps(plan(), ensure_ascii=False)

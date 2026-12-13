@@ -24,8 +24,8 @@ from src.session import SessionStore
 from src.tui import MAX_OUTPUT_CHARS, TuiState, run_tui
 
 
-async def wait_for(predicate):
-    async with asyncio.timeout(3):
+async def wait_for(predicate, *, timeout=3):
+    async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.01)
 
@@ -302,7 +302,8 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
                         app = asyncio.create_task(runner)
                         try:
                             terminal.send_text("initial request\r")
-                            await wait_for(marker.exists)
+                            # The first marker includes cold terminal and HTTP client startup.
+                            await wait_for(marker.exists, timeout=15)
                             terminal.send_text("separate task\r")
                             terminal.send_text("/btw discard draft\r")
                             terminal.send_text(f"\x1b[200~/queue edit 2 {supplemental}\x1b[201~\r")

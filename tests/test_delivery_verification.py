@@ -13,6 +13,7 @@ import httpx
 from src.agent_loop import AgentConfig, AgentLoop
 from src.delivery import executed_script, package_projects
 from src.provider import ProviderConfig
+from tests.stream_fixtures import steering
 
 
 def native(name, ident, **arguments):
@@ -84,7 +85,7 @@ process.exitCode = data === 'B' ? 1 : 0;"""
     async def test_input_during_build_supersedes_the_old_host_check(self):
         agent, root, requests = self.scripted('<tf-touch id="1" path="file" />Done.', "Changed.", delivery_verify=True)
         self.package(root, "")
-        agent.steering_source = AsyncMock(side_effect=[[], [{"prompt": "Do this instead."}], []])
+        agent.steering_source = steering(None, "Do this instead.")
         obsolete = AsyncMock(return_value="missing original")
         with patch.object(agent.executor, "execute", wraps=agent.executor.execute) as execute:
             agent.config.security.bash_policy = "off"

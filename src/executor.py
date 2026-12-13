@@ -28,7 +28,7 @@ from .file_observations import PendingRead, ReadObservation, read_file_range
 from .file_checks import CheckConflict, FileChecks
 from .workspace_search import iter_entries
 from .changes import (
-    ChangeStore, MAX_GUARDED_FILE_BYTES, ReplacementSyncError, atomic_write_bytes, content_revision,
+    ChangeStore, MAX_GUARDED_FILE_BYTES, MISSING_REVISION, ReplacementSyncError, atomic_write_bytes, content_revision,
     disk_spelling, read_optional_bytes, reject_symbolic_path,
 )
 
@@ -71,6 +71,14 @@ class ExecutionResult:
     read_note: str = ""
     stale_edit: bool = False
     archive_error: str = ""
+    created: bool = False
+    denied: bool = False
+
+    @classmethod
+    def refusal(cls, tool, error, path=""):
+        """The process did not start. A real child can also return 126."""
+        return cls(False, tool=tool, path=path, error=error, denied=True,
+                   exit_code=126 if tool in ("python", "bash") else None)
 
     @property
     def status_str(self) -> str:
@@ -302,35 +310,117 @@ class Executor:
             return []
         return await self._file_io(self._compare_inputs, known)
 
-    def _compare_inputs(self, known: dict[str, str]) -> list[dict[str, str]]:
+    async def paired_targets(self, source, destination, suffixes):
+        """Enumerate just the observed source folder with normal ignore and read rules."""
+        stopped = threading.Event()
+
+        def collect():
+            root = self._resolve_path(str(source), "read")
+            reject_symbolic_path(root)
+            return {self.write_key(str(destination / entry.relative)): entry.path
+                    for entry in self._search_entries(root, False, stopped)
+                    if not entry.is_dir and (os.path.normcase(os.path.splitext(entry.relative)[1]) in suffixes
+                                             if suffixes else not entry.relative.startswith("."))
+                    and self._search_readable(entry.path) and not os.path.islink(entry.path)
+                    and self.permitted_target(str(destination / entry.relative))}
+
+        return await self._file_io(collect, stop=stopped)
+
+    def batch_versions(self, folders):
+        """Prove that a small flat batch is unchanged without inferring what a script does."""
+        root = self._revision_key(self.cwd)
+        if len(folders) != 2 or any(os.path.dirname(folder) != root for folder in folders):
+            return None
+        directories = set(map(str, folders))
+        remaining = MAX_GUARDED_FILE_BYTES
+        versions = {}
+        try:
+            for folder in (root, *directories):
+                reject_symbolic_path(self._resolve_path(folder, "read"))
+                with os.scandir(folder) as entries:
+                    for item in entries:
+                        if item.name.startswith(".") or len(versions) >= 4096:
+                            return None
+                        if item.is_dir(follow_symlinks=False) and self._revision_key(item.path) in directories:
+                            continue
+                        if not item.is_file(follow_symlinks=False) or item.stat().st_size > remaining:
+                            return None
+                        data = read_optional_bytes(self._resolve_path(item.path, "read"))
+                        if data is None or len(data) > remaining:
+                            return None
+                        remaining -= len(data)
+                        versions[item.path] = content_revision(data)
+        except (OSError, ValueError):
+            return None  # Incomplete inventories cannot establish equality.
+        return versions
+
+    def capture_revisions(self, targets):
+        """Observe only named regular files that an opaque operation could change."""
+        observed = {}
+        for target in targets:
+            try:
+                path = self._resolve_path(target, "read")
+                observed[path] = content_revision(read_optional_bytes(path))
+            except (OSError, ValueError):
+                continue  # No readable file baseline. Never traverse a directory or grant access.
+        return observed
+
+    async def changed_outputs(self, revisions, required=(), *, verified=None) -> list[dict[str, str]]:
+        """Check only files written in this task. Do not update the model's read coverage."""
+        known = {self._revision_key(path): "" for path in required}
+        known.update((self._revision_key(path), revision) for path, revision in revisions.items() if revision)
+        return await self._file_io(self._compare_inputs, known, True, verified) if known else []
+
+    def _compare_inputs(self, known: dict[str, str], outputs=False, verified=None) -> list[dict[str, str]]:
         remaining = MAX_GUARDED_FILE_BYTES
         changes = []
         for path, revision in known.items():
             try:
-                resolved = self._resolve_path(path, "read")
-                relative = os.path.relpath(disk_spelling(resolved), self.cwd)
-            except (PermissionError, ValueError):
-                continue  # The current workspace or read policy no longer admits this path.
+                relative = os.path.relpath(path, self.cwd)
+            except ValueError:
+                continue  # Different drive.
             if relative == os.pardir or relative.startswith(os.pardir + os.sep):
                 continue
             try:
-                reject_symbolic_path(resolved)
-                if os.stat(resolved).st_size > remaining:
+                resolved = self._resolve_path(path, "read")
+            except (PermissionError, ValueError):
+                if outputs:
+                    changes.append({"path": relative.replace(os.sep, "/"), "status": "unverified", "baseline": revision})
+                continue
+            try:
+                if not outputs or not revision:
+                    reject_symbolic_path(resolved)
+                if not revision:
+                    if stat.S_ISREG(os.stat(resolved, follow_symlinks=False).st_mode):
+                        continue
+                    status = "missing"
+                elif not outputs and os.stat(resolved).st_size > remaining:
                     status = "unverified"
                 else:
                     data = read_optional_bytes(resolved)
                     if data is None:
+                        if revision == MISSING_REVISION:
+                            continue
                         status = "missing"
                     else:
-                        remaining -= len(data)
-                        if content_revision(data) == revision:
+                        if not outputs:
+                            remaining -= len(data)
+                        current = content_revision(data)
+                        if current == revision:
+                            if verified:
+                                verified(path, data)
                             continue
                         status = "changed"
             except FileNotFoundError:
+                if revision == MISSING_REVISION:
+                    continue
                 status = "missing"
             except (OSError, ValueError):
                 status = "unverified"
+            relative = os.path.relpath(disk_spelling(resolved), self.cwd)
             changes.append({"path": relative.replace(os.sep, "/"), "status": status, "baseline": revision})
+            if outputs and status == "changed":
+                changes[-1]["current"] = current
         return changes
 
     async def execute(self, command: Command, *, bash_cwd: str | None = None) -> ExecutionResult:
@@ -382,6 +472,21 @@ class Executor:
         reject_symbolic_path(path)
         return path
 
+    def permitted_target(self, target):
+        try:
+            self.resolve_write_target(target)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def confirm_revision(self, target, revision):
+        """A historical success is reusable only under the current grants."""
+        try:
+            self.resolve_write_target(target)
+            return content_revision(read_optional_bytes(self._resolve_path(target, 'read'))) == revision
+        except (OSError, ValueError):
+            return False
+
     def write_key(self, target: str) -> str:
         """Match SDK rules using the same workspace and case rules as writes."""
         if not isinstance(target, str) or not target:
@@ -406,6 +511,18 @@ class Executor:
                 prepared.setdefault(key, []).append(dict(check))
         return prepared
 
+    def inspect_text(self, path: str) -> tuple[str, str, str]:
+        """Read for a local check only. Do not refresh the model's read baseline."""
+        resolved = self._resolve_path(path, "read")
+        raw = read_optional_bytes(resolved)
+        if raw is None:
+            raise FileNotFoundError(f"{path} 不存在。")
+        text = raw.decode("utf-8")
+        if ("\x00" in text or self.redact_output(text) != text or
+                (not self.security.allow_sensitive_paths and self.security.redact_text(text) != text)):
+            raise ValueError("check 需要未经脱敏的 UTF-8 文本。")
+        return resolved, text, content_revision(raw)
+
     async def check_file(self, arguments: dict) -> ExecutionResult:
         """Compare a complete version without granting any read/edit coverage."""
         path = arguments.get("path")
@@ -414,18 +531,10 @@ class Executor:
 
         def evaluate():
             try:
-                resolved = self._resolve_path(path, "read")
-                raw = read_optional_bytes(resolved)
-                if raw is None:
-                    raise FileNotFoundError(f"{path} 不存在。")
-                text = raw.decode("utf-8")
-                if ("\x00" in text or self.redact_output(text) != text or
-                        (not self.security.allow_sensitive_paths and self.security.redact_text(text) != text)):
-                    raise ValueError("check 需要未经脱敏的 UTF-8 文本。")
-                revision = content_revision(raw)
+                resolved, text, revision = self.inspect_text(path)
                 reason = self.file_checks.evaluate(resolved, arguments, text, revision)
                 name = next(k for k in arguments if k != "path")
-                return ExecutionResult(not reason, "check", path=path, revision=revision, error=reason,
+                return ExecutionResult(not reason, "check", path=resolved, revision=revision, error=reason,
                                        content=f"{path} {name} OK sha256={revision}" if not reason else "")
             except (OSError, ValueError, TypeError) as exc:
                 return ExecutionResult(False, "check", path=path, error=str(exc),
@@ -848,7 +957,7 @@ class Executor:
                     if len(after) > MAX_GUARDED_FILE_BYTES:
                         raise ValueError("file_too_large: guarded file operations are limited to 8 MiB")
                     if command.tool != "touch" or before is None:
-                        self.file_checks.validate_write(path, after)
+                        self.file_checks.validate_write(path, after, edited=before if command.tool == "edit" else None)
                 if self.file_checks.active:
                     self.file_checks.verify()
                 if self.change_store:
@@ -912,7 +1021,7 @@ class Executor:
                         self._grant_full_read(key, revision)
                 size = len(after or b"") - (len(before or b"") if command.tool == "append" else 0)
                 return ExecutionResult(True, tool=command.tool, path=path, bytes_written=size,
-                                       revision=revision, change_id=receipt)
+                                       revision=revision, change_id=receipt, created=before is None and after is not None)
             except Exception as error:
                 # CLI/SDK can have a committed change without a private receipt.
                 # A durable intent without final confirmation also stays unknown.
@@ -933,12 +1042,7 @@ class Executor:
         try:
             self.security.check_bash(cmd)
         except PermissionError as e:
-            return ExecutionResult(
-                success=False,
-                tool="bash",
-                error=str(e),
-                exit_code=126,
-            )
+            return ExecutionResult.refusal("bash", str(e))
 
         return await self._run_process(cmd, shell=True, tool="bash", cwd=command.cwd if cwd is None else cwd)
 
@@ -949,7 +1053,7 @@ class Executor:
         try:
             self.security.check_bash(code)
         except PermissionError as error:
-            return ExecutionResult(success=False, tool="python", error=str(error), exit_code=126)
+            return ExecutionResult.refusal("python", str(error))
         if ref is None:
             return await self._run_process(python_command("-"), shell=False, tool="python", stdin=code, cwd=cwd)
         if self.request_text is None:
@@ -991,7 +1095,7 @@ class Executor:
                 if not os.path.isdir(cwd):
                     raise NotADirectoryError(f"工作目录不存在或不是目录：{cwd}")
             except (OSError, ValueError) as exc:
-                return ExecutionResult(False, tool=tool, error=str(exc), exit_code=126)
+                return ExecutionResult.refusal(tool, str(exc))
         options = {"stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
                    "stdin": asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                    "cwd": self.cwd if cwd is None else cwd, "env": self.security.command_env() if env is None else env}

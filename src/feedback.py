@@ -1,10 +1,37 @@
 """Attach harness observations to tool results without inventing a user turn."""
 from __future__ import annotations
 import json
+import re
 
-from .parser import escape_attribute, parse_attributes
+from .context import CURSOR_LABEL, OBSERVATION_HEADERS
+from .parser import TOOLS, escape_attribute, parse_attributes
 
 _RECEIPT_PREFIX = "[THINKFLOW RECEIPT "
+_TAGS = (*(f'<{tool} ' for tool in TOOLS), _RECEIPT_PREFIX)
+RECEIPT_OPENINGS = (*_TAGS, '<tool name="')
+OBSERVATION = re.compile(
+    "|".join(map(re.escape, OBSERVATION_HEADERS))
+    + r'|(?:' + '|'.join(map(re.escape, _TAGS)) + r'|<tool name="[^"\n<>]+" )'
+    + r'id="[^"\n<>]+" evidence_ref="receipt:[0-9]+"'
+    + "|" + re.escape(CURSOR_LABEL) + r"[0-9]+\r?\nrequest:[0-9]+:"
+)
+
+
+def project_receipt_echo(message):
+    """Earlier sessions could store model-generated receipts. Retain the original and any real calls."""
+    if message.get("role") != "assistant" or message.get("tool_calls"):
+        return message
+    content = message.get("content")
+    if isinstance(content, list):
+        if any(block.get("type") == "tool_use" for block in content):
+            return message  # A native call can carry a literal protocol example.
+        text = "".join(block["text"] for block in content if block.get("type") == "text")
+    else:
+        text = content
+    if not isinstance(text, str) or not OBSERVATION.match(text.lstrip()):
+        return message
+    kept = [block for block in content if block.get("type") != "text"] if isinstance(content, list) else ""
+    return {**message, "content": kept, "_thinkflow_rejected": True}
 
 
 def native_receipt(identifier, evidence, tool, status):
@@ -17,7 +44,10 @@ def receipt_header(text: str) -> dict[str, str]:
         return {}
     end = text.find("\n")
     line = text[:end] if end >= 0 else text
-    return parse_attributes(line[len(_RECEIPT_PREFIX):-1]) if line.endswith("]") else {}
+    try:
+        return parse_attributes(line[len(_RECEIPT_PREFIX):-1]) if line.endswith("]") else {}
+    except ValueError:
+        return {}  # A malformed historical header cannot certify delivery.
 
 
 def _file_args(identifier, path, need_result, match):
