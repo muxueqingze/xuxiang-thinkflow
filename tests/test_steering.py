@@ -12,7 +12,7 @@ from src.compaction import CompactionConfig
 from src.desktop_service import DesktopService
 from src.provider import ProviderConfig
 from src.session import SessionStore
-from test_stream_state import Wire
+from tests.stream_fixtures import Wire, scripted_client
 
 
 class SteeringTests(unittest.IsolatedAsyncioTestCase):
@@ -24,13 +24,9 @@ class SteeringTests(unittest.IsolatedAsyncioTestCase):
                 return []
             for source in (None, empty):
                 agent = AgentLoop(AgentConfig(cwd=directory,
-                    provider=ProviderConfig(model='fixture', enable_native_tools=False)),
-                    event_sink=lambda _: None, steering_source=source)
-                async def request(req):
-                    bodies.append(json.loads(req.content))
-                    return httpx.Response(200, stream=Wire(['完成。']))
-                await agent.client.aclose()
-                agent.client = httpx.AsyncClient(transport=httpx.MockTransport(request), base_url='http://fixture')
+                    provider=ProviderConfig(base_url='https://fixture.invalid', model='fixture', enable_native_tools=False)),
+                    event_sink=lambda _: None, steering_source=source,
+                    client_factory=scripted_client(bodies, [Wire(['完成。'])]))
                 try:
                     await agent.run('同一要求')
                     self.assertEqual(agent.usage.totals()['api_calls'], 1)
@@ -40,9 +36,9 @@ class SteeringTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(source_calls, [True])
             source_calls.clear()
             agent = AgentLoop(AgentConfig(cwd=directory, max_run_turns=1,
-                provider=ProviderConfig(enable_native_tools=False)), event_sink=lambda _: None, steering_source=empty)
-            await agent.client.aclose()
-            agent.client = httpx.AsyncClient(transport=httpx.MockTransport(request), base_url='http://fixture')
+                provider=ProviderConfig(base_url='https://fixture.invalid', enable_native_tools=False)),
+                event_sink=lambda _: None, steering_source=empty,
+                client_factory=scripted_client(bodies, [Wire(['完成。'])]))
             try:
                 await agent.run('最后一个可用回合')
                 self.assertEqual(source_calls, [])
@@ -65,18 +61,15 @@ class SteeringTests(unittest.IsolatedAsyncioTestCase):
                                      [('write', 'success'), ('read', 'success')])
                     incoming, pending[:] = list(pending), []
                     return incoming
+                commands = ('<tf-write id="1" path="first.txt">effect</tf-write>\n'
+                            '<tf-read id="2" path="first.txt" />\n')
                 agent = AgentLoop(AgentConfig(cwd=directory, compaction=CompactionConfig(enabled=False),
-                    provider=ProviderConfig(format=protocol, model='fixture', enable_native_tools=False, max_tokens=4096)),
-                    event_sink=events.append, steering_source=source)
+                    provider=ProviderConfig(base_url='https://fixture.invalid', format=protocol, model='fixture',
+                                            enable_native_tools=False, max_tokens=4096)),
+                    event_sink=events.append, steering_source=source,
+                    client_factory=scripted_client(requests, [Wire([commands], protocol), Wire(['完成。'], protocol)]))
                 store = SessionStore(str(root / 'session.json'), cwd=directory)
                 store.bind(agent)
-                async def request(req):
-                    requests.append(json.loads(req.content))
-                    text = ('<tf-write id="1" path="first.txt">effect</tf-write>\n'
-                            '<tf-read id="2" path="first.txt" />\n' if len(requests) == 1 else '完成。')
-                    return httpx.Response(200, stream=Wire([text], protocol))
-                await agent.client.aclose()
-                agent.client = httpx.AsyncClient(transport=httpx.MockTransport(request), base_url='http://fixture')
                 try:
                     await agent.run('主要求：保留全部业务行为。')
                     self.assertEqual(len(requests), 2)

@@ -3,7 +3,8 @@ import json
 from src import Command, ExecutionResult
 from src.context import ContextManager
 from src.feedback import project_file_actions
-from test_decision_checks import DecisionFixture
+from tests.decision_fixture import DecisionFixture
+from tests.stream_fixtures import Stream, choice
 
 
 class ActionHistoryTests(DecisionFixture):
@@ -235,7 +236,6 @@ class ActionHistoryTests(DecisionFixture):
 
     async def test_native_and_extension_targets_survive_compaction_without_replay(self):
         from src import ToolSpec
-        from test_stream_completion_regression import Stream, choice
         calls = [{'index': n, 'id': f'tool_{n}', 'type': 'function',
                   'function': {'name': tool, 'arguments': json.dumps(args)}}
                  for n, (tool, args) in enumerate([

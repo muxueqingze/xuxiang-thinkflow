@@ -23,7 +23,7 @@ from src.agent_loop import AgentLoop, AgentConfig
 from src.executor import Executor
 from src.parser import Command
 from src.provider import ProviderConfig
-from test_desktop_service import FakeAgent
+from tests.desktop_fixture import FakeAgent
 
 
 class ServiceCrossReview(unittest.IsolatedAsyncioTestCase):

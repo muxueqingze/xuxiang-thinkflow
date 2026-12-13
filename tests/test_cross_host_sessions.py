@@ -12,7 +12,7 @@ from src import Command, ExecutionResult, create_agent, SessionStore
 from src.cli import handle_slash_command, select_session
 from src.desktop_service import DesktopService
 from src.session import InvalidSessionError, StaleSessionError
-from test_stream_state import Wire
+from tests.stream_fixtures import Wire
 
 
 class ClientHandoffTests(unittest.IsolatedAsyncioTestCase):

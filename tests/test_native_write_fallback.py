@@ -13,20 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.agent_loop import AgentLoop, AgentConfig
 from src.changes import ChangeStore
 from src.provider import ProviderConfig
+from tests.stream_fixtures import native, response
 
 
 WRITES = {"write", "append", "edit", "mkdir", "touch", "copy"}
-
-
-def response(content="", tools=None):
-    delta = {"tool_calls": tools} if tools is not None else {"content": content}
-    return httpx.Response(200, text="data: " + json.dumps({"choices": [{"delta": delta,
-        "finish_reason": "tool_calls" if tools is not None else "stop"}]}) + "\n\ndata: [DONE]\n\n")
-
-
-def native(identifier, tool="write", **arguments):
-    return {"index": 0, "id": identifier, "type": "function",
-        "function": {"name": tool, "arguments": json.dumps(arguments)}}
 
 
 class NativeWriteFallbackTests(unittest.IsolatedAsyncioTestCase):

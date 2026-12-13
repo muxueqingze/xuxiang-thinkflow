@@ -3,8 +3,8 @@ import json
 
 from src import Command, ToolSpec
 from src.tool_registry import TOOL_KIND_OUTPUT
-from test_decision_checks import CHECK, FIXED, SUCCESS, WRITE, DecisionFixture
-from test_stream_completion_regression import Stream, choice, native_write
+from tests.decision_fixture import CHECK, FIXED, SUCCESS, WRITE, DecisionFixture
+from tests.stream_fixtures import Stream, choice, native_write
 
 
 def required(path="ok.txt"):

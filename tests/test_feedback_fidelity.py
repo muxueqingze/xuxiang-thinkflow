@@ -9,8 +9,7 @@ import httpx
 from src.agent_loop import AgentConfig, AgentLoop
 from src.compaction import CompactionConfig
 from src.provider import ProviderConfig
-from test_efficiency_runtime import SlowSSE
-from test_stream_state import Wire
+from tests.stream_fixtures import SlowSSE, Wire, scripted_client
 
 
 class FeedbackFidelityTests(unittest.IsolatedAsyncioTestCase):
@@ -20,16 +19,12 @@ class FeedbackFidelityTests(unittest.IsolatedAsyncioTestCase):
     async def scripted(self, *replies, provider=None, steering=None, compaction=None):
         requests = []
 
-        def receive(request):
-            requests.append(json.loads(request.content))
-            return httpx.Response(200, stream=replies[len(requests) - 1])
-
         agent = AgentLoop(AgentConfig(cwd=str(self.root),
-            provider=provider or ProviderConfig(model='fixture', enable_native_tools=False),
-            compaction=compaction or CompactionConfig()), event_sink=lambda _: None, steering_source=steering)
+            provider=provider or ProviderConfig(base_url='https://fixture.invalid', model='fixture',
+                                                enable_native_tools=False),
+            compaction=compaction or CompactionConfig()), event_sink=lambda _: None, steering_source=steering,
+            client_factory=scripted_client(requests, replies))
         self.addAsyncCleanup(agent.close)
-        await agent.client.aclose()
-        agent.client = httpx.AsyncClient(base_url='http://fixture', transport=httpx.MockTransport(receive))
         return agent, requests
 
     async def test_candidate_contents_in_question_do_not_hide_which_one_was_read(self):
@@ -72,17 +67,16 @@ class FeedbackFidelityTests(unittest.IsolatedAsyncioTestCase):
         payload = 'x' * 4000 + 'READ_MIDDLE' + 'y' * 4000
         (self.root / 'input').write_bytes(payload.encode())
         for protocol in ('openai', 'anthropic'):
-            provider = ProviderConfig(model='fixture', format=protocol, max_tokens=2048)
+            provider = ProviderConfig(base_url='https://fixture.invalid', model='fixture',
+                                      format=protocol, max_tokens=2048)
             limits = CompactionConfig(max_chars=2000, keep_recent_messages=1)
-            agent, _ = await self.scripted(provider=provider, compaction=limits)
+            agent, _ = await self.scripted(httpx.Response(503, text='unavailable'), provider=provider, compaction=limits)
             agent.messages.append({'role': 'user', 'content': 'old ' * 3000})
             await agent._handle_traditional_tools([{'id': 'use1', 'name': 'read',
                 'input': json.dumps({'path': 'input'})}])
             agent.config.max_retries = 0
-            await agent.client.aclose()
-            agent.client = httpx.AsyncClient(base_url='http://fixture',
-                transport=httpx.MockTransport(lambda _: httpx.Response(503, text='unavailable')))
             await agent.run('Additional request.')
+            self.assertIn('503', agent.last_error)
             self.assertGreater(agent.compaction_count, 0)
             restored, requests = await self.scripted(Wire(['Done.'], protocol), provider=provider, compaction=limits)
             restored.load_snapshot(json.loads(json.dumps(agent.to_snapshot())))
@@ -103,7 +97,8 @@ class FeedbackFidelityTests(unittest.IsolatedAsyncioTestCase):
                          '\n<tf-read id="2" path="data.txt" />')
             agent, requests = await self.scripted(
                 SlowSSE([{'delta': {'reasoning_content': reasoning}, 'finish_reason': 'stop'}]),
-                Wire(['Done.']), provider=ProviderConfig(model='deepseek-flash', enable_native_tools=True),
+                Wire(['Done.']), provider=ProviderConfig(base_url='https://fixture.invalid',
+                                                        model='deepseek-flash', enable_native_tools=True),
                 compaction=CompactionConfig(max_input_tokens=budget))
             await agent.run('Implement the file and read data.txt.')
             sent = json.dumps(requests[1]['messages'])

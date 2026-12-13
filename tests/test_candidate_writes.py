@@ -3,7 +3,7 @@ import json
 from unittest.mock import patch
 from src import Command
 from src.changes import ChangeStore, atomic_write_bytes
-from test_decision_checks import DecisionFixture
+from tests.decision_fixture import DecisionFixture
 
 
 def valid_json(path, data):

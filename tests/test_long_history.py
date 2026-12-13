@@ -14,7 +14,7 @@ from src.cli import handle_slash_command
 from src.compaction import CompactionConfig, compact_messages
 from src.conversation import ConversationContext
 from src.executor import RECENT_FILE_LIMIT
-from test_decision_checks import DecisionFixture
+from tests.decision_fixture import DecisionFixture
 
 
 class LongHistoryTests(unittest.TestCase):

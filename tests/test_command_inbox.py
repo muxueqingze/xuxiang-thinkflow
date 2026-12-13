@@ -18,7 +18,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.desktop_service import DesktopService
 from src import desktop_service
-from test_desktop_service import FakeAgent
+from tests.desktop_fixture import FakeAgent
 
 
 class CommandInboxTests(unittest.IsolatedAsyncioTestCase):

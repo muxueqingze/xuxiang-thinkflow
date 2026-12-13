@@ -1,22 +1,15 @@
 """Run ThinkFlow tests without external test dependencies."""
 
-import os
+from pathlib import Path
 import sys
 import unittest
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-
-sys.path.insert(0, os.path.dirname(__file__))
-
-import test_core
-import test_parser
-
 
 def main():
-    test_parser.run_all()
-    test_core.run_all()
-    suite = unittest.defaultTestLoader.discover(os.path.dirname(__file__), pattern='test_*.py')
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    tests = Path(__file__).resolve().parent
+    suite = unittest.defaultTestLoader.discover(str(tests), pattern='test_*.py', top_level_dir=str(tests.parent))
     if not unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful():
         raise SystemExit(1)
     print("全部测试通过 ✓")

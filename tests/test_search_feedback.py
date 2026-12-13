@@ -8,8 +8,7 @@ import httpx
 
 from src.agent_loop import AgentConfig, AgentLoop
 from src.provider import ProviderConfig
-from test_anthropic_roundtrip import EventStream, block_events, finish
-from test_native_write_fallback import native, response
+from tests.stream_fixtures import EventStream, block_events, finish, native, response
 
 
 class SearchFeedback(unittest.IsolatedAsyncioTestCase):

@@ -5,9 +5,8 @@ from unittest.mock import patch
 from src import Command, ExecutionResult, SessionStore
 from src.agent_loop import MAX_EXECUTED_IDS
 from src.cli import handle_slash_command, select_session
-from test_decision_checks import DecisionFixture
-from test_stream_completion_regression import Stream, choice
-from test_stream_state import plan, tag
+from tests.decision_fixture import DecisionFixture
+from tests.stream_fixtures import Stream, choice, plan, tag
 
 
 class SessionBoundaryTests(DecisionFixture):

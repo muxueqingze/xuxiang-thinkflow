@@ -13,43 +13,7 @@ from src.parser import StreamingParser
 from src.provider import ProviderConfig
 from src.security import SecurityPolicy
 from src.session import SessionStore
-
-
-def plan(status='in_progress', evidence=(), **extra):
-    return {'explanation': '阶段选择', 'steps': [{'id': 's1', 'title': '生成文件',
-            'acceptance': '文件包含目标正文', 'status': status, 'evidence': list(evidence)}], **extra}
-
-
-def tag(identifier, name, arguments, attributes=''):
-    return f'<tf-{name} id="{identifier}"{attributes}>' + json.dumps(arguments, ensure_ascii=False) + f'</tf-{name}>\n'
-
-
-class Wire(httpx.AsyncByteStream):
-    def __init__(self, chunks, protocol='openai', after_chunk=None):
-        self.chunks, self.protocol, self.after_chunk = chunks, protocol, after_chunk
-
-    async def __aiter__(self):
-        def event(value):
-            return ('data: ' + json.dumps(value, ensure_ascii=False) + '\n\n').encode('utf8')
-        if self.protocol == 'anthropic':
-            yield event({'type': 'message_start', 'message': {'usage': {'input_tokens': 10}}})
-            yield event({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})
-        for index, chunk in enumerate(self.chunks):
-            value = ({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': chunk}}
-                     if self.protocol == 'anthropic' else {'choices': [{'delta': {'content': chunk}, 'finish_reason': None}]})
-            yield event(value)
-            if self.after_chunk:
-                await self.after_chunk(index)
-            else:
-                await asyncio.sleep(0)
-        if self.protocol == 'anthropic':
-            yield event({'type': 'content_block_stop', 'index': 0})
-            yield event({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 10}})
-            yield event({'type': 'message_stop'})
-        else:
-            yield event({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
-                         'usage': {'prompt_tokens': 10, 'completion_tokens': 10}})
-            yield b'data: [DONE]\n\n'
+from tests.stream_fixtures import Wire, plan, scripted_client, tag
 
 
 class StreamStateTests(unittest.IsolatedAsyncioTestCase):
@@ -133,14 +97,12 @@ class StreamStateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r.status for r in agent.context.records], ['success', 'failed', 'skipped'])
 
     async def scripted_agent(self, directory, replies, *, protocol='openai', **settings):
-        agent = AgentLoop(AgentConfig(cwd=directory, **settings, provider=ProviderConfig(
-            format=protocol, model='fixture', max_tokens=4096, enable_native_tools=False)), event_sink=lambda _: None)
         requests = []
-        async def request(req):
-            requests.append(json.loads(req.content))
-            return httpx.Response(200, stream=Wire([replies[len(requests) - 1]], protocol))
-        await agent.client.aclose()
-        agent.client = httpx.AsyncClient(transport=httpx.MockTransport(request), base_url='http://fixture')
+        streams = [Wire([text], protocol) for text in replies]
+        agent = AgentLoop(AgentConfig(cwd=directory, **settings, provider=ProviderConfig(
+            base_url='https://fixture.invalid', format=protocol, model='fixture',
+            max_tokens=4096, enable_native_tools=False)),
+            event_sink=lambda _: None, client_factory=scripted_client(requests, streams))
         self.addAsyncCleanup(agent.close)
         return agent, requests
 

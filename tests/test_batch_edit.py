@@ -6,8 +6,8 @@ from unittest.mock import patch
 from src import Command, StreamingParser
 from src.changes import ChangeStore, atomic_write_bytes
 from src.context import _command_hash, ContextManager
-from test_decision_checks import DecisionFixture, FIXED, SUCCESS
-from test_stream_completion_regression import Stream, choice
+from tests.decision_fixture import DecisionFixture, FIXED, SUCCESS
+from tests.stream_fixtures import Stream, choice
 
 
 PAIRS = [{"old_text": "blue", "new_text": "red"}, {"old_text": "red", "new_text": "blue"}]

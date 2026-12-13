@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from src import Command
 from src.executor import RECENT_FILE_LIMIT
-from test_decision_checks import DecisionFixture
+from tests.decision_fixture import DecisionFixture
 
 READ = '<tf-read id="1" path="build.log"/>'
 MARK = "[WORKSPACE CHANGES]"

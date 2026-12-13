@@ -9,15 +9,7 @@ import httpx
 from src.agent_loop import AgentConfig, AgentLoop
 from src.provider import ProviderConfig
 from src.text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter
-
-
-def choice(delta, finish=None):
-    return {'choices': [{'delta': delta, 'finish_reason': finish}]}
-
-
-def native_write(finish):
-    return choice({'tool_calls': [{'index': 0, 'id': 'write-1', 'function': {
-        'name': 'write', 'arguments': json.dumps({'path': 'result.txt', 'content': 'saved'})}}]}, finish)
+from tests.stream_fixtures import Stream, choice, native_write, scripted_client
 
 
 # Two-read field fixture contributed in ThinkFlow PR #13 (6fd53f5).
@@ -29,39 +21,16 @@ DSML_SPACED_PWD = ('<｜DSML｜\t calls ><｜ DSML ｜  invoke   name = "pwd" >'
                    '</｜DSML｜  invoke ></｜ DSML ｜  calls >')
 
 
-class Stream(httpx.AsyncByteStream):
-    def __init__(self, *frames):
-        self.frames = frames
-        self.closed = False
-
-    async def __aiter__(self):
-        for frame in self.frames:
-            if isinstance(frame, Exception):
-                raise frame
-            if isinstance(frame, asyncio.Event):
-                frame.set()
-                await asyncio.Future()
-            data = json.dumps(frame) if isinstance(frame, dict) else frame
-            yield f'data: {data}\n\n'.encode()
-
-    async def aclose(self):
-        self.closed = True
-
-
 class StreamCompletionTests(unittest.IsolatedAsyncioTestCase):
     def scripted(self, *streams, protocol='openai', max_auto_continues=0, require_final_response=True):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         requests, events = [], []
 
-        def reply(request):
-            requests.append(json.loads(request.content))
-            return httpx.Response(200, stream=streams[len(requests) - 1])
-
-        client = httpx.AsyncClient(base_url='https://fixture.invalid', transport=httpx.MockTransport(reply))
         agent = AgentLoop(AgentConfig(cwd=directory, provider=ProviderConfig(
-            model='fixture', format=protocol, max_tokens=1024), max_auto_continues=max_auto_continues,
-            max_retries=0, require_final_response=require_final_response), event_sink=events.append)
-        agent.client = client
+            base_url='https://fixture.invalid', model='fixture', format=protocol, max_tokens=1024),
+            max_auto_continues=max_auto_continues,
+            max_retries=0, require_final_response=require_final_response), event_sink=events.append,
+            client_factory=scripted_client(requests, streams))
         self.addAsyncCleanup(agent.close)
         return agent, requests, events
 

@@ -5,15 +5,12 @@ from pathlib import Path
 import tempfile
 import unittest
 
-import httpx
-
 from src.agent_loop import AgentConfig, AgentLoop
 from src.compaction import CompactionConfig, compact_messages, estimate_message_chars
 from src.conversation import ConversationContext
 from src.message_projection import OPENAI_REASONING_SOURCE, project_messages, project_reasoning
 from src.provider import ProviderConfig
-from test_stream_completion_regression import Stream, choice
-from test_stream_state import Wire
+from tests.stream_fixtures import Stream, Wire, choice, scripted_client
 
 
 class ProjectionContinuityTests(unittest.TestCase):
@@ -97,16 +94,11 @@ class ProviderContinuityTests(unittest.IsolatedAsyncioTestCase):
     async def provider(self, host, *replies, model='fixture'):
         requests = []
 
-        def receive(request):
-            requests.append(json.loads(request.content))
-            return httpx.Response(200, stream=replies[len(requests)-1])
-
         config = ProviderConfig(base_url=f'https://{host}.invalid', model=model, enable_native_tools=True,
                                 max_tokens=4096)
-        a = AgentLoop(AgentConfig(cwd=str(self.root), provider=config, max_retries=0), event_sink=lambda _: None)
+        a = AgentLoop(AgentConfig(cwd=str(self.root), provider=config, max_retries=0), event_sink=lambda _: None,
+                      client_factory=scripted_client(requests, replies))
         self.addAsyncCleanup(a.close)
-        await a.client.aclose()
-        a.client = httpx.AsyncClient(base_url=config.base_url, transport=httpx.MockTransport(receive))
         return a, requests
 
     async def test_model_or_endpoint_switch_keeps_native_results_without_private_reasoning(self):

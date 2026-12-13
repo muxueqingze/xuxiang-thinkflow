@@ -8,8 +8,7 @@ import httpx
 
 from src import create_agent, ExecutionResult
 from src.tool_registry import ToolSpec
-from test_stream_state import Wire
-from test_stream_completion_regression import choice, Stream
+from tests.stream_fixtures import Stream, Wire, choice
 
 
 EDIT = '<tf-edit id="1" path="a"><old>draft</old><new>ready</new></tf-edit>'

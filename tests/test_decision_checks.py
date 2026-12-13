@@ -1,63 +1,12 @@
 """Actual streamed commands, disk state and provider requests, with no external endpoint."""
 import json
-from pathlib import Path
-import tempfile
-import unittest
 
-import httpx
-
-from src import create_agent, Command, ExecutionResult
+from src import Command, ExecutionResult
 from src.agent_loop import MAX_EXECUTED_IDS
 from src.context import _command_hash
 from src.session import SessionStore
-from test_stream_state import Wire
-from test_stream_completion_regression import choice, Stream, native_write
-
-CHECK = '<tf-check id="1">{"path":"build.log","not_contains":"ERROR:"}</tf-check>'
-WRITE = '<tf-write id="2" path="ok.txt">passed</tf-write>'
-SUCCESS = "ARTIFACT_CREATED"
-FIXED = "Correction."
-
-
-class DecisionFixture(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name).resolve()
-        self.log = self.root / "build.log"
-        self.out = self.root / "ok.txt"
-        self.log.write_bytes(b"INFO: done\n")
-        self.events = []
-        self.bodies = []
-
-    async def setup_agent(self, *scripts, protocol="openai", on_event=None, **config):
-        self.events.clear()
-        self.bodies.clear()
-
-        def sink(event):
-            self.events.append(event)
-            if on_event:
-                on_event(event)
-
-        def receive(request):
-            self.bodies.append(json.loads(request.content))
-            reply = scripts[len(self.bodies) - 1]
-            if isinstance(reply, Stream):
-                return httpx.Response(200, stream=reply)
-            if isinstance(reply, dict):
-                data = json.dumps({"choices": [{"delta": reply, "finish_reason": "stop"}]})
-                return httpx.Response(200, text=f"data: {data}\n\ndata: [DONE]\n\n")
-            return httpx.Response(200, stream=Wire(reply, protocol))
-
-        a = create_agent(dict(base_url="https://fixture.invalid", model="offline", max_tokens=4096,
-                              provider=protocol, context={"enabled": False}, **config),
-                         cwd=str(self.root), event_sink=sink,
-                         client_factory=lambda **kwargs: httpx.AsyncClient(**kwargs, transport=httpx.MockTransport(receive)))
-        self.addAsyncCleanup(a.close)
-        return a
-
-    def answer(self):
-        return "".join(e["text"] for e in self.events if e["type"] == "text_delta")
+from tests.decision_fixture import CHECK, FIXED, SUCCESS, WRITE, DecisionFixture
+from tests.stream_fixtures import Stream, choice, native_write
 
 
 class DecisionChecks(DecisionFixture):

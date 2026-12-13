@@ -16,41 +16,7 @@ from src.compaction import CompactionConfig
 from src.message_projection import ANTHROPIC_THINKING_SOURCE
 from src.provider import ProviderConfig, ProviderProfileConfig
 from src.session import SessionStore
-
-
-def block_events(index, block, deltas=(), *, closed=True):
-    events = [{'type': 'content_block_start', 'index': index, 'content_block': block}]
-    events.extend({'type': 'content_block_delta', 'index': index, 'delta': delta}
-                  for delta in deltas)
-    if closed:
-        events.append({'type': 'content_block_stop', 'index': index})
-    return events
-
-
-def finish(reason='end_turn'):
-    return [{'type': 'message_delta', 'delta': {'stop_reason': reason},
-             'usage': {'output_tokens': 42}}, {'type': 'message_stop'}]
-
-
-class EventStream(httpx.AsyncByteStream):
-    def __init__(self, events, boundary='complete'):
-        self.events = events
-        self.boundary = boundary
-        self.waiting = asyncio.Event()
-        self.closed = False
-
-    async def __aiter__(self):
-        for event in self.events:
-            yield ('event: ' + event['type'] + '\ndata: ' +
-                   json.dumps(event, ensure_ascii=False) + '\n\n').encode()
-        self.waiting.set()
-        if self.boundary == 'cancel':
-            await asyncio.Event().wait()
-        elif self.boundary == 'transport':
-            raise httpx.ReadError('fixture disconnect')
-
-    async def aclose(self):
-        self.closed = True
+from tests.stream_fixtures import EventStream, block_events, finish
 
 
 class AnthropicRoundtripTests(unittest.IsolatedAsyncioTestCase):

@@ -17,7 +17,7 @@ from src.desktop_service import DesktopService
 from src.parser import Command
 from src.provider import ProviderConfig
 from src.session import SessionStore
-from test_stream_state import Wire
+from tests.stream_fixtures import Wire
 
 
 class CheckpointFidelityTests(unittest.IsolatedAsyncioTestCase):

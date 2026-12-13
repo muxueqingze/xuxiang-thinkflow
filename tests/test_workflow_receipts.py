@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from bench.workflows import receipts
 from src.session import SessionStore
-from test_decision_checks import DecisionFixture
+from tests.decision_fixture import DecisionFixture
 
 
 class WorkflowReceipts(DecisionFixture):

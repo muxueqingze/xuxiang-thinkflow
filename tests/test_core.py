@@ -1,20 +1,22 @@
 """Core behavior tests for ThinkFlow."""
 
 import asyncio
+from contextlib import asynccontextmanager, closing
 import httpx
 import io
 import json
 import os
 import sys
+import unittest
+from unittest.mock import patch
 import tempfile
 from pathlib import Path
 from rich.console import Console
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from tests import function_tests
+from tests.stream_fixtures import Stream, choice, scripted_client
 from src.agent_loop import AgentConfig, AgentLoop
 from src import renderer
 from src.cli import (
@@ -279,23 +281,17 @@ def test_bash_safe_policy_blocks_dangerous_commands():
 
 def test_bash_env_does_not_leak_api_key_by_default():
     async def scenario():
-        old = os.environ.get("THINKFLOW_API_KEY")
-        os.environ["THINKFLOW_API_KEY"] = "secret-value"
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                executor = Executor(cwd=tmp)
-                result = await executor.execute(Command(
-                    id="1",
-                    tool="bash",
-                    cmd='python -c "import os; print(os.environ.get(\'THINKFLOW_API_KEY\'))"',
-                ))
-                assert result.success
-                assert "secret-value" not in result.stdout
-        finally:
-            if old is None:
-                os.environ.pop("THINKFLOW_API_KEY", None)
-            else:
-                os.environ["THINKFLOW_API_KEY"] = old
+        with (patch.dict(os.environ, THINKFLOW_API_KEY="secret-value"),
+              tempfile.TemporaryDirectory() as tmp,
+              closing(Executor(cwd=tmp)) as executor):
+            result = await executor.execute(Command(
+                id="1",
+                tool="bash",
+                cmd=f'"{sys.executable}" -c "import os; print(os.environ.get(\'THINKFLOW_API_KEY\'))"',
+            ))
+            assert result.success
+            assert "secret-value" not in result.stdout
+            assert result.stdout.strip() == "None"
 
     asyncio.run(scenario())
 
@@ -566,7 +562,8 @@ def test_traditional_tools_cover_main_agent_actions():
                     {"name": "pwd", "id": "call_pwd", "input": '{}'},
                     {"name": "list_files", "id": "call_list", "input": '{"path":"."}'},
                     {"name": "grep", "id": "call_grep", "input": '{"pattern":"needle","path":".","file_glob":"*.txt"}'},
-                    {"name": "bash", "id": "call_bash", "input": '{"cmd":"python -c \\"print(123)\\""}'},
+                    {"name": "bash", "id": "call_bash",
+                     "input": json.dumps({"cmd": f'"{sys.executable}" -c "print(123)"'})},
                 ])
                 assert os.path.exists(os.path.join(tmp, "a.txt"))
                 assert os.path.exists(os.path.join(tmp, "empty.txt"))
@@ -576,6 +573,7 @@ def test_traditional_tools_cover_main_agent_actions():
                 assert any(tmp in content for content in tool_results)
                 assert any("needle" in content for content in tool_results)
                 assert any("123" in content for content in tool_results)
+                assert agent.context.records[-1].stdout.strip() == "123"
             finally:
                 renderer.console = old_console
                 await agent.close()
@@ -723,25 +721,33 @@ def test_configured_custom_tool_executes_as_native_tool():
     asyncio.run(scenario())
 
 
-def test_openai_stream_split_tool_arguments():
-    class FakeResponse:
-        async def aiter_lines(self):
-            lines = [
-                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\\"pa"}}]}}]}',
-                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\\":\\"README.md\\"}"}}]}}]}',
-                'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
-            ]
-            for line in lines:
-                yield line
-
-    async def scenario():
-        config = AgentConfig(
-            provider=ProviderConfig(api_key="test-key", format="openai"),
-            cwd=".",
-        )
-        agent = AgentLoop(config)
+@asynccontextmanager
+async def _scripted_agent(*streams, **options):
+    requests = []
+    console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
+    with tempfile.TemporaryDirectory() as tmp, patch.object(renderer, "console", console):
+        provider = ProviderConfig(api_key="test-key", format="openai", base_url="https://fixture.invalid")
+        config = AgentConfig(provider=provider, cwd=tmp, **options)
+        agent = AgentLoop(config, client_factory=scripted_client(requests, streams))
         try:
-            events = [event async for event in agent._process_stream(FakeResponse())]
+            yield agent, requests, tmp
+        finally:
+            await agent.close()
+
+
+def _reply(text, finish="stop"):
+    return Stream(choice({"content": text}, finish))
+
+
+def test_openai_stream_split_tool_arguments():
+    async def scenario():
+        response = httpx.Response(200, stream=Stream(
+            choice({"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "read", "arguments": '{"pa'}}]}),
+            choice({"tool_calls": [{"index": 0, "function": {"arguments": 'th":"README.md"}'}}]}),
+            choice({}, "tool_calls"),
+        ))
+        async with _scripted_agent() as (agent, _, _):
+            events = [event async for event in agent._process_stream(response)]
             assert [event.type for event in events] == [
                 EventType.TOOL_USE_START,
                 EventType.TOOL_USE_DELTA,
@@ -751,60 +757,26 @@ def test_openai_stream_split_tool_arguments():
             assert events[0].tool_id == "call_1"
             assert events[1].tool_input + events[2].tool_input == '{"path":"README.md"}'
             assert events[-1].finish_reason == "tool_calls"
-        finally:
-            await agent.close()
 
     asyncio.run(scenario())
 
 
 def test_openai_stream_bad_json_reports_error_event():
-    class FakeResponse:
-        async def aiter_lines(self):
-            yield "data: {not json}"
-
     async def scenario():
-        config = AgentConfig(
-            provider=ProviderConfig(api_key="test-key", format="openai"),
-            cwd=".",
-        )
-        agent = AgentLoop(config)
-        try:
-            events = [event async for event in agent._process_stream(FakeResponse())]
+        response = httpx.Response(200, stream=Stream("{not json}"))
+        async with _scripted_agent() as (agent, _, _):
+            events = [event async for event in agent._process_stream(response)]
             assert events[0].type == EventType.ERROR
             assert "JSON decode" in events[0].error
-        finally:
-            await agent.close()
 
     asyncio.run(scenario())
 
 
 def test_agent_sets_last_error_on_stream_event_error():
-    class FakeResponse:
-        async def aiter_lines(self):
-            yield "data: {not json}"
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        config = AgentConfig(
-            provider=ProviderConfig(api_key="test-key", format="openai"),
-            cwd=".",
-        )
-        agent = AgentLoop(config)
-        old_console = renderer.console
-        renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-        async def fake_send(_path, _body):
-            return FakeResponse()
-
-        agent._send_stream_request = fake_send
-        try:
+        async with _scripted_agent(Stream("{not json}")) as (agent, _, _):
             await agent.run("bad stream")
             assert "JSON decode" in agent.last_error
-        finally:
-            renderer.console = old_console
-            await agent.close()
 
     asyncio.run(scenario())
 
@@ -1319,76 +1291,32 @@ def test_agent_notices_streaming_tool_hint_before_command_closes():
 
 
 def test_agent_executes_text_channel_command_without_history_leak():
-    class FakeResponse:
-        async def aiter_lines(self):
-            lines = [
-                'data: {"choices":[{"delta":{"content":"Before "}}]}',
-                'data: {"choices":[{"delta":{"content":"<tf-write id=\\"1\\" path=\\"text-channel.txt\\">"}}]}',
-                'data: {"choices":[{"delta":{"content":"hello</tf-write> After"}}]}',
-                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
-            ]
-            for line in lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-            )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            output = io.StringIO()
-            renderer.console = Console(file=output, force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, _body):
-                return FakeResponse()
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("write from text channel")
-                with open(os.path.join(tmp, "text-channel.txt"), "r", encoding="utf-8") as f:
-                    assert f.read() == "hello"
-                assistant_messages = [
-                    message.get("content", "")
-                    for message in agent.messages
-                    if message.get("role") == "assistant"
-                ]
-                assert assistant_messages == ["Before  After"]
-                assert all("<tf-write" not in text for text in assistant_messages)
-            finally:
-                renderer.console = old_console
-                await agent.close()
+        stream = Stream(
+            choice({"content": "Before "}),
+            choice({"content": '<tf-write id="1" path="text-channel.txt">'}),
+            choice({"content": "hello</tf-write> After"}),
+            choice({}, "stop"),
+        )
+        async with _scripted_agent(stream) as (agent, _, tmp):
+            await agent.run("write from text channel")
+            with open(os.path.join(tmp, "text-channel.txt"), "r", encoding="utf-8") as f:
+                assert f.read() == "hello"
+            assistant_messages = [
+                message.get("content", "")
+                for message in agent.messages
+                if message.get("role") == "assistant"
+            ]
+            assert assistant_messages == ["Before  After"]
+            assert all("<tf-write" not in text for text in assistant_messages)
 
     asyncio.run(scenario())
 
 
-
 def test_agent_executes_text_commands_fifo_even_when_stream_is_fast():
-    class FakeResponse:
-        def __init__(self, content: str):
-            self.content = content
-
-        async def aiter_lines(self):
-            yield 'data: ' + json.dumps({
-                "choices": [{"delta": {"content": self.content}, "finish_reason": "stop"}]
-            })
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-            )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
+        both = '<tf-write id="1" path="first">one</tf-write><tf-write id="2" path="second">two</tf-write>'
+        async with _scripted_agent(_reply(both)) as (agent, _, _):
             executed: list[str] = []
             first_finished = asyncio.Event()
 
@@ -1409,58 +1337,24 @@ def test_agent_executes_text_commands_fifo_even_when_stream_is_fast():
                 )
                 return result
 
-            responses = [
-                FakeResponse('<tf-write id="1" path="first">one</tf-write><tf-write id="2" path="second">two</tf-write>'),
-                FakeResponse('done'),
-            ]
-
-            async def fake_send(_path, _body):
-                return responses.pop(0)
-
             agent._execute_command = fake_execute
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("run dependent commands")
-                assert executed == ["1", "2"]
-                assert [record.id for record in agent.context.records] == ["1", "2"]
-                assert all(record.status == "success" for record in agent.context.records)
-            finally:
-                renderer.console = old_console
-                await agent.close()
+            await agent.run("run dependent commands")
+            assert executed == ["1", "2"]
+            assert [record.id for record in agent.context.records] == ["1", "2"]
+            assert all(record.status == "success" for record in agent.context.records)
 
     asyncio.run(scenario())
 
 
 def test_agent_records_skipped_commands_after_queue_failure():
-    class FakeResponse:
-        def __init__(self, content: str):
-            self.content = content
-
-        async def aiter_lines(self):
-            yield 'data: ' + json.dumps({
-                "choices": [{"delta": {"content": self.content}, "finish_reason": "stop"}]
-            })
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-            )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
+        commands = (
+            '<tf-write id="1" path="first">ok</tf-write>'
+            '<tf-write id="2" path="second">fail</tf-write>'
+            '<tf-write id="3" path="third">must-not-run</tf-write>'
+        )
+        async with _scripted_agent(_reply(commands), _reply("done")) as (agent, seen_bodies, _):
             executed: list[str] = []
-            seen_bodies: list[dict] = []
-            command_text = (
-                '<tf-write id="1" path="first">ok</tf-write>'
-                '<tf-write id="2" path="second">fail</tf-write>'
-                '<tf-write id="3" path="third">must-not-run</tf-write>'
-            )
-            responses = [FakeResponse(command_text), FakeResponse('done')]
 
             async def fake_execute(command: Command) -> ExecutionResult:
                 executed.append(command.id)
@@ -1478,300 +1372,121 @@ def test_agent_records_skipped_commands_after_queue_failure():
                 )
                 return result
 
-            async def fake_send(_path, body):
-                seen_bodies.append(body)
-                return responses.pop(0)
-
             agent._execute_command = fake_execute
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("run three commands")
-                assert executed == ["1", "2"]
-                assert [(r.id, r.status) for r in agent.context.records] == [
-                    ("1", "success"),
-                    ("2", "failed"),
-                    ("3", "skipped"),
-                ]
-                feedback = chr(10).join(
-                    m.get("content", "")
-                    for m in seen_bodies[1]["messages"]
-                    if m.get("role") == "user"
-                )
-                assert 'id="2"' in feedback and 'status="failed"' in feedback
-                assert 'id="3"' in feedback and 'status="skipped"' in feedback
-                assert "Skipped because an earlier queued command failed" in feedback
-            finally:
-                renderer.console = old_console
-                await agent.close()
+            await agent.run("run three commands")
+            assert executed == ["1", "2"]
+            assert [(r.id, r.status) for r in agent.context.records] == [
+                ("1", "success"),
+                ("2", "failed"),
+                ("3", "skipped"),
+            ]
+            feedback = chr(10).join(
+                m.get("content", "")
+                for m in seen_bodies[1]["messages"]
+                if m.get("role") == "user"
+            )
+            assert 'id="2"' in feedback and 'status="failed"' in feedback
+            assert 'id="3"' in feedback and 'status="skipped"' in feedback
+            assert "Skipped because an earlier queued command failed" in feedback
 
     asyncio.run(scenario())
 
+
 def test_agent_does_not_execute_fenced_text_channel_command():
-    class FakeResponse:
-        async def aiter_lines(self):
-            lines = [
-                'data: {"choices":[{"delta":{"content":"```xml\\n<tf-write id=\\"1\\" path=\\"example.txt\\">"}}]}',
-                'data: {"choices":[{"delta":{"content":"nope</tf-write>\\n```\\nDone"}}]}',
-                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
-            ]
-            for line in lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-            )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, _body):
-                return FakeResponse()
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("show example only")
-                assert not os.path.exists(os.path.join(tmp, "example.txt"))
-                assistant_messages = [
-                    message.get("content", "")
-                    for message in agent.messages
-                    if message.get("role") == "assistant"
-                ]
-                assert "<tf-write" in assistant_messages[-1]
-            finally:
-                renderer.console = old_console
-                await agent.close()
+        stream = Stream(
+            choice({"content": '```xml\n<tf-write id="1" path="example.txt">'}),
+            choice({"content": "nope</tf-write>\n```\nDone"}),
+            choice({}, "stop"),
+        )
+        async with _scripted_agent(stream) as (agent, _, tmp):
+            await agent.run("show example only")
+            assert not os.path.exists(os.path.join(tmp, "example.txt"))
+            assistant_messages = [
+                message.get("content", "")
+                for message in agent.messages
+                if message.get("role") == "assistant"
+            ]
+            assert "<tf-write" in assistant_messages[-1]
 
     asyncio.run(scenario())
 
 
 def test_agent_auto_continues_after_length_finish_reason():
-    class FakeResponse:
-        def __init__(self, lines):
-            self._lines = lines
-
-        async def aiter_lines(self):
-            for line in self._lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            responses = [
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"### Heading\\npart"},"finish_reason":"length"}]}',
-                ]),
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":" continued"},"finish_reason":"stop"}]}',
-                ]),
-            ]
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-                max_auto_continues=2,
+        initial = _reply("### Heading\npart", "length")
+        async with _scripted_agent(initial, _reply(" continued"), max_auto_continues=2) as (agent, _, _):
+            await agent.run("continue test")
+            assert len(agent.usage.turns) == 2
+            assert agent.usage.turns[0].abort_reason == "length"
+            assert any(
+                "THINKFLOW CONTINUE" in message.get("content", "")
+                for message in agent.messages
+                if message.get("role") == "user"
             )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, _body):
-                return responses.pop(0)
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("continue test")
-                assert len(agent.usage.turns) == 2
-                assert agent.usage.turns[0].abort_reason == "length"
-                assert any(
-                    "THINKFLOW CONTINUE" in message.get("content", "")
-                    for message in agent.messages
-                    if message.get("role") == "user"
-                )
-                assistant_messages = [
-                    message.get("content", "")
-                    for message in agent.messages
-                    if message.get("role") == "assistant"
-                ]
-                assert assistant_messages == ["### Heading\npart", " continued"]
-                assert "".join(assistant_messages) == agent.last_answer == "### Heading\npart continued"
-            finally:
-                renderer.console = old_console
-                await agent.close()
+            assistant_messages = [
+                message.get("content", "")
+                for message in agent.messages
+                if message.get("role") == "assistant"
+            ]
+            assert assistant_messages == ["### Heading\npart", " continued"]
+            assert "".join(assistant_messages) == agent.last_answer == "### Heading\npart continued"
 
     asyncio.run(scenario())
 
 
 def test_agent_auto_continues_after_blocking_text_command_result():
-    class FakeResponse:
-        def __init__(self, lines):
-            self._lines = lines
-
-        async def aiter_lines(self):
-            for line in self._lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            seen_bodies = []
-            responses = [
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"<tf-bash id=\\"1\\" cmd=\\"echo PROMPT_TEXT\\" />"},"finish_reason":"stop"}]}',
-                ]),
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}',
-                ]),
-            ]
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-                max_auto_continues=2,
+        initial = _reply('<tf-bash id="1" cmd="echo PROMPT_TEXT" />')
+        async with _scripted_agent(initial, _reply("done"), max_auto_continues=2) as (agent, seen_bodies, _):
+            await agent.run("read then continue")
+            assert len(seen_bodies) == 2
+            assert len(agent.usage.turns) == 2
+            assert agent.usage.turns[0].abort_reason == "end_turn"
+            second_messages = seen_bodies[1]["messages"]
+            assert any(
+                "PROMPT_TEXT" in message.get("content", "")
+                and "THINKFLOW RESULT" in message.get("content", "")
+                for message in second_messages
+                if message.get("role") == "user"
             )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, body):
-                seen_bodies.append(body)
-                return responses.pop(0)
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("read then continue")
-                assert len(seen_bodies) == 2
-                assert len(agent.usage.turns) == 2
-                assert agent.usage.turns[0].abort_reason == "end_turn"
-                second_messages = seen_bodies[1]["messages"]
-                assert any(
-                    "PROMPT_TEXT" in message.get("content", "")
-                    and "THINKFLOW RESULT" in message.get("content", "")
-                    for message in second_messages
-                    if message.get("role") == "user"
-                )
-                assert any(
-                    message.get("content") == "done"
-                    for message in agent.messages
-                    if message.get("role") == "assistant"
-                )
-            finally:
-                renderer.console = old_console
-                await agent.close()
+            assert any(
+                message.get("content") == "done"
+                for message in agent.messages
+                if message.get("role") == "assistant"
+            )
 
     asyncio.run(scenario())
 
 
 def test_agent_auto_continues_after_text_read_command_result():
-    class FakeResponse:
-        def __init__(self, lines):
-            self._lines = lines
-
-        async def aiter_lines(self):
-            for line in self._lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            with open(os.path.join(tmp, "prompt.txt"), "w", encoding="utf-8") as f:
-                f.write("READ_PROMPT_TEXT")
-            seen_bodies = []
-            responses = [
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"<tf-read id=\\"1\\" path=\\"prompt.txt\\" />"},"finish_reason":"stop"}]}',
-                ]),
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}',
-                ]),
-            ]
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-                max_auto_continues=2,
+        initial = _reply('<tf-read id="1" path="prompt.txt" />')
+        async with _scripted_agent(initial, _reply("done"), max_auto_continues=2) as (agent, seen_bodies, tmp):
+            Path(tmp, "prompt.txt").write_text("READ_PROMPT_TEXT", encoding="utf-8")
+            await agent.run("read prompt")
+            assert len(seen_bodies) == 2
+            assert any(
+                "READ_PROMPT_TEXT" in message.get("content", "")
+                for message in seen_bodies[1]["messages"]
+                if message.get("role") == "user"
             )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, body):
-                seen_bodies.append(body)
-                return responses.pop(0)
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("read prompt")
-                assert len(seen_bodies) == 2
-                assert any(
-                    "READ_PROMPT_TEXT" in message.get("content", "")
-                    for message in seen_bodies[1]["messages"]
-                    if message.get("role") == "user"
-                )
-            finally:
-                renderer.console = old_console
-                await agent.close()
 
     asyncio.run(scenario())
 
 
 def test_agent_auto_continues_after_delivery_verification_failure():
-    class FakeResponse:
-        def __init__(self, lines):
-            self._lines = lines
-
-        async def aiter_lines(self):
-            for line in self._lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        import src.agent_loop as agent_loop_module
+        calls = []
 
-        with tempfile.TemporaryDirectory() as tmp:
-            seen_bodies = []
-            responses = [
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"<tf-write id=\\"1\\" path=\\"package.json\\">{\\"scripts\\":{\\"build\\":\\"echo bad\\"}}</tf-write>"},"finish_reason":"stop"}]}',
-                ]),
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"fixed"},"finish_reason":"stop"}]}',
-                ]),
-            ]
-            calls = []
+        async def fake_verify(project_dir, run):
+            calls.append(project_dir)
+            return VerificationResult(project_dir, [("npm run build", ExecutionResult(False, tool="bash", exit_code=1))])
 
-            async def fake_verify(project_dir, run):
-                calls.append(project_dir)
-                return VerificationResult(project_dir, [("npm run build", ExecutionResult(False, tool="bash", exit_code=1))])
-
-            old_verify = agent_loop_module.verify_delivery
-            agent_loop_module.verify_delivery = fake_verify
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-                delivery_verify=True,
-                max_delivery_fix_attempts=2,
-            )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, body):
-                seen_bodies.append(body)
-                return responses.pop(0)
-
-            agent._send_stream_request = fake_send
-            try:
+        initial = _reply('<tf-write id="1" path="package.json">{"scripts":{"build":"echo bad"}}</tf-write>')
+        with patch("src.agent_loop.verify_delivery", fake_verify):
+            async with _scripted_agent(initial, _reply("fixed"), delivery_verify=True,
+                                       max_delivery_fix_attempts=2) as (agent, seen_bodies, _):
                 await agent.run("write project")
                 assert len(seen_bodies) == 2
                 assert len(calls) == 1
@@ -1781,318 +1496,107 @@ def test_agent_auto_continues_after_delivery_verification_failure():
                     for message in seen_bodies[1]["messages"]
                     if message.get("role") == "user"
                 )
-            finally:
-                renderer.console = old_console
-                agent_loop_module.verify_delivery = old_verify
-                await agent.close()
 
     asyncio.run(scenario())
 
 
-
 def test_agent_auto_continues_after_runnable_script_write_without_execution():
-    class FakeResponse:
-        def __init__(self, lines):
-            self._lines = lines
-
-        async def aiter_lines(self):
-            for line in self._lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            seen_bodies = []
-            responses = [
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"<tf-write id=\\"1\\" path=\\"gen_report.py\\">print(' + "'done'" + ')</tf-write>"},"finish_reason":"stop"}]}',
-                ]),
-                FakeResponse([
-                    "data: " + json.dumps({"choices": [{"delta": {"content":
-                        f'<tf-bash id="2" cmd="&quot;{sys.executable}&quot; -B gen_report.py" />'}, "finish_reason": "stop"}]}),
-                ]),
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"verified"},"finish_reason":"stop"}]}',
-                ]),
-            ]
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-                max_auto_continues=2,
-                auto_verify_runnable_artifacts=True,
+        initial = _reply('<tf-write id="1" path="gen_report.py">print(\'done\')</tf-write>')
+        command = _reply(f'<tf-bash id="2" cmd="&quot;{sys.executable}&quot; -B gen_report.py" />')
+        async with _scripted_agent(initial, command, _reply("verified"), max_auto_continues=2,
+                                   auto_verify_runnable_artifacts=True) as (agent, seen_bodies, tmp):
+            await agent.run("write generator")
+            assert len(seen_bodies) == 3
+            assert any(
+                "THINKFLOW DELIVERY VERIFY REQUIRED" in message.get("content", "")
+                and "gen_report.py" in message.get("content", "")
+                for message in seen_bodies[1]["messages"]
+                if message.get("role") == "user"
             )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, body):
-                seen_bodies.append(body)
-                return responses.pop(0)
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("write generator")
-                assert len(seen_bodies) == 3
-                assert any(
-                    "THINKFLOW DELIVERY VERIFY REQUIRED" in message.get("content", "")
-                    and "gen_report.py" in message.get("content", "")
-                    for message in seen_bodies[1]["messages"]
-                    if message.get("role") == "user"
-                )
-                assert agent.context.records[-1].exit_code == 0
-                out_path = os.path.join(tmp, "gen_report.py")
-                assert os.path.exists(out_path)
-            finally:
-                renderer.console = old_console
-                await agent.close()
+            assert agent.context.records[-1].exit_code == 0
+            out_path = os.path.join(tmp, "gen_report.py")
+            assert os.path.exists(out_path)
 
     asyncio.run(scenario())
 
 
 def test_runnable_script_write_does_not_auto_continue_by_default():
-    class FakeResponse:
-        def __init__(self, lines):
-            self._lines = lines
-
-        async def aiter_lines(self):
-            for line in self._lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            seen_bodies = []
-            responses = [
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"<tf-write id=\\"1\\" path=\\"gen_report.py\\">print(' + "'done'" + ')</tf-write>"},"finish_reason":"stop"}]}',
-                ]),
-            ]
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-            )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, body):
-                seen_bodies.append(body)
-                return responses.pop(0)
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("write generator")
-                assert len(seen_bodies) == 1
-                out_path = os.path.join(tmp, "gen_report.py")
-                assert os.path.exists(out_path)
-            finally:
-                renderer.console = old_console
-                await agent.close()
+        initial = _reply('<tf-write id="1" path="gen_report.py">print(\'done\')</tf-write>')
+        async with _scripted_agent(initial) as (agent, seen_bodies, tmp):
+            await agent.run("write generator")
+            assert len(seen_bodies) == 1
+            out_path = os.path.join(tmp, "gen_report.py")
+            assert os.path.exists(out_path)
 
     asyncio.run(scenario())
 
+
 def test_parser_error_continues_with_successful_receipts_injected():
-    class FakeResponse:
-        def __init__(self, lines):
-            self._lines = lines
-
-        async def aiter_lines(self):
-            for line in self._lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            seen_bodies = []
-            responses = [
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"<tf-write id=\\"1\\" path=\\"ok.txt\\">ok</tf-write><tf-write id=\\"2\\" path=\\"bad.txt\\">broken"},"finish_reason":"stop"}]}',
-                ]),
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"continued"},"finish_reason":"stop"}]}',
-                ]),
-            ]
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-                delivery_verify=False,
+        initial = _reply('<tf-write id="1" path="ok.txt">ok</tf-write><tf-write id="2" path="bad.txt">broken')
+        async with _scripted_agent(initial, _reply("continued"), delivery_verify=False) as (agent, seen_bodies, tmp):
+            await agent.run("write then parser error")
+            assert os.path.exists(os.path.join(tmp, "ok.txt"))
+            assert not os.path.exists(os.path.join(tmp, "bad.txt"))
+            assert len(seen_bodies) == 2
+            second_messages = seen_bodies[1]["messages"]
+            assert any(
+                "THINKFLOW PARSER ERROR" in message.get("content", "")
+                for message in second_messages
+                if message.get("role") == "user"
             )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, body):
-                seen_bodies.append(body)
-                return responses.pop(0)
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("write then parser error")
-                assert os.path.exists(os.path.join(tmp, "ok.txt"))
-                assert not os.path.exists(os.path.join(tmp, "bad.txt"))
-                assert len(seen_bodies) == 2
-                second_messages = seen_bodies[1]["messages"]
-                assert any(
-                    "THINKFLOW PARSER ERROR" in message.get("content", "")
-                    for message in second_messages
-                    if message.get("role") == "user"
-                )
-                assert any(
-                    "THINKFLOW COMMAND LEDGER" in message.get("content", "")
-                    and "ok.txt" in message.get("content", "")
-                    for message in second_messages
-                    if message.get("role") == "user"
-                )
-            finally:
-                renderer.console = old_console
-                await agent.close()
+            assert any(
+                "THINKFLOW COMMAND LEDGER" in message.get("content", "")
+                and "ok.txt" in message.get("content", "")
+                for message in second_messages
+                if message.get("role") == "user"
+            )
 
     asyncio.run(scenario())
 
 
 def test_agent_auto_continues_incomplete_text_command_block():
-    class FakeResponse:
-        def __init__(self, lines):
-            self._lines = lines
-
-        async def aiter_lines(self):
-            for line in self._lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            responses = [
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"<tf-write id=\\"1\\" path=\\"out.txt\\">hello"},"finish_reason":"length"}]}',
-                ]),
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"<tf-write id=\\"2\\" path=\\"out.txt\\">hello world</tf-write>"},"finish_reason":"stop"}]}',
-                ]),
-            ]
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-                max_auto_continues=2,
-            )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, _body):
-                return responses.pop(0)
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("write with truncation")
-                assert len(agent.usage.turns) == 2
-                out_path = os.path.join(tmp, "out.txt")
-                assert os.path.exists(out_path)
-                with open(out_path, "r", encoding="utf-8") as f:
-                    assert f.read() == "hello world"
-                assert not agent.text_parser.buffer
-            finally:
-                renderer.console = old_console
-                await agent.close()
+        partial = _reply('<tf-write id="1" path="out.txt">hello', "length")
+        full = _reply('<tf-write id="2" path="out.txt">hello world</tf-write>')
+        async with _scripted_agent(partial, full, max_auto_continues=2) as (agent, _, tmp):
+            await agent.run("write with truncation")
+            assert len(agent.usage.turns) == 2
+            out_path = os.path.join(tmp, "out.txt")
+            assert os.path.exists(out_path)
+            with open(out_path, "r", encoding="utf-8") as f:
+                assert f.read() == "hello world"
+            assert not agent.text_parser.buffer
 
     asyncio.run(scenario())
 
+
 def test_agent_auto_continues_after_max_tokens_finish_reason():
-    class FakeResponse:
-        def __init__(self, lines):
-            self._lines = lines
-
-        async def aiter_lines(self):
-            for line in self._lines:
-                yield line
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            responses = [
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":"part"},"finish_reason":"max_tokens"}]}',
-                ]),
-                FakeResponse([
-                    'data: {"choices":[{"delta":{"content":" done"},"finish_reason":"stop"}]}',
-                ]),
-            ]
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-                max_auto_continues=2,
-            )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, _body):
-                return responses.pop(0)
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("continue test")
-                assert len(agent.usage.turns) == 2
-                assert agent.usage.turns[0].abort_reason == "length"
-            finally:
-                renderer.console = old_console
-                await agent.close()
+        partial = _reply("part", "max_tokens")
+        async with _scripted_agent(partial, _reply(" done"), max_auto_continues=2) as (agent, _, _):
+            await agent.run("continue test")
+            assert len(agent.usage.turns) == 2
+            assert agent.usage.turns[0].abort_reason == "length"
+            assert agent.stopped_reason == "completed"
+            assert agent.last_answer == "part done"
 
     asyncio.run(scenario())
 
 
 def test_agent_auto_continues_after_transport_error():
-    class BrokenResponse:
-        def __init__(self):
-            self.closed = False
-
-        async def aiter_lines(self):
-            yield 'data: {"choices":[{"delta":{"content":"part"}}]}'
-            raise httpx.ReadError("broken stream")
-
-        async def aclose(self):
-            self.closed = True
-
-    class GoodResponse:
-        async def aiter_lines(self):
-            yield 'data: {"choices":[{"delta":{"content":" done"},"finish_reason":"stop"}]}'
-
-        async def aclose(self):
-            pass
-
     async def scenario():
-        with tempfile.TemporaryDirectory() as tmp:
-            responses = [BrokenResponse(), GoodResponse()]
-            config = AgentConfig(
-                provider=ProviderConfig(api_key="test-key", format="openai"),
-                cwd=tmp,
-                max_auto_continues=2,
-            )
-            agent = AgentLoop(config)
-            old_console = renderer.console
-            renderer.console = Console(file=io.StringIO(), force_terminal=False, theme=renderer.THEME)
-
-            async def fake_send(_path, _body):
-                return responses.pop(0)
-
-            agent._send_stream_request = fake_send
-            try:
-                await agent.run("continue test")
-                assert len(agent.usage.turns) == 2
-                assert agent.usage.turns[0].abort_reason == "length"
-            finally:
-                renderer.console = old_console
-                await agent.close()
+        broken = Stream(choice({"content": "part"}), httpx.ReadError("broken stream"))
+        async with _scripted_agent(broken, _reply(" done"), max_auto_continues=2) as (agent, _, _):
+            await agent.run("continue test")
+            assert len(agent.usage.turns) == 2
+            assert agent.usage.turns[0].abort_reason == "length"
+            assert broken.closed
+            assert agent.stopped_reason == "completed"
+            assert not agent.last_error
+            assert agent.last_answer == "part done"
 
     asyncio.run(scenario())
 
@@ -2564,96 +2068,10 @@ def test_executed_ids_snapshot_keeps_most_recent():
     assert fresh.to_snapshot()["command_fingerprints"] == {}
 
 
-def run_all():
-    tests = [
-        test_executor_resolves_relative_paths_to_cwd,
-        test_executor_append_touch_and_copy,
-        test_executor_rejects_empty_write_and_append,
-        test_executor_read_truncates_large_files,
-        test_executor_blocks_outside_cwd_by_default,
-        test_executor_blocks_sensitive_reads_by_default,
-        test_executor_blocks_config_json_and_redacts_secret_fields,
-        test_executor_can_explicitly_allow_sensitive_reads,
-        test_bash_safe_policy_blocks_dangerous_commands,
-        test_bash_env_does_not_leak_api_key_by_default,
-        test_approval_request_all_blocks_high_risk_tools,
-        test_approval_approve_all_allows_high_risk_tools_through_policy,
-        test_permission_modes_map_and_read_only_blocks_side_effects,
-        test_security_open_profile_is_explicitly_permissive,
-        test_context_snapshot_roundtrip_and_mark_injected,
-        test_command_ledger_injection_includes_hash_flow_risk_and_summary,
-        test_agent_snapshot_roundtrip,
-        test_agent_keeps_system_prompt_stable_and_appends_runtime_status,
-        test_traditional_read_tool_uses_executor_cwd,
-        test_executor_list_glob_and_grep_tools,
-        test_traditional_tools_cover_main_agent_actions,
-        test_tool_registry_exposes_open_interfaces,
-        test_skill_manager_reads_codex_and_claude_style_skills,
-        test_interfaces_block_private_fetch_and_explain_disabled_image_generation,
-        test_interfaces_block_dns_private_hosts,
-        test_configured_custom_tool_executes_as_native_tool,
-        test_openai_stream_split_tool_arguments,
-        test_openai_stream_bad_json_reports_error_event,
-        test_agent_sets_last_error_on_stream_event_error,
-        test_anthropic_message_delta_preserves_stop_reason,
-        test_env_defaults_do_not_override_config,
-        test_global_session_and_context_injection_use_thinkflow_home,
-        test_system_prompt_defaults_to_builtin_and_context_is_appended,
-        test_compaction_keeps_recent_messages_and_summarizes_old,
-        test_compaction_keeps_tool_result_with_tool_call,
-        test_agent_manual_compaction_updates_snapshot_count,
-        test_context_injection_preserves_first_large_write_feedback,
-        test_write_config_template_creates_starter_config_without_key,
-        test_named_provider_profile_merges_without_overwriting_legacy_shape,
-        test_named_provider_profile_keeps_env_or_cli_overrides_when_profile_field_is_empty,
-        test_auto_discovery_skips_unrelated_or_malformed_config_json,
-        test_auto_model_prefers_glm_then_kimi_then_deepseek,
-        test_provider_request_defaults_are_protocol_neutral,
-        test_create_agent_accepts_native_tool_string_or_list_config,
-        test_safe_text_filter_streams_text_and_removes_command_blocks,
-        test_safe_text_filter_removes_self_closing_commands,
-        test_safe_text_filter_preserves_non_tool_angle_text,
-        test_filters_preserve_fenced_tool_examples_and_strip_executable_text,
-        test_strict_parser_requires_tf_prefix,
-        test_renderer_flushes_streamed_markdown,
-        test_streaming_terminal_commits_markdown_without_replaying_scrollback,
-        test_renderer_tool_summary_lists_command_paths,
-        test_renderer_distinguishes_native_tool_kinds_and_running_state,
-        test_agent_notices_streaming_tool_hint_before_command_closes,
-        test_agent_executes_text_channel_command_without_history_leak,
-        test_agent_executes_text_commands_fifo_even_when_stream_is_fast,
-        test_agent_records_skipped_commands_after_queue_failure,
-        test_agent_does_not_execute_fenced_text_channel_command,
-        test_agent_auto_continues_after_length_finish_reason,
-        test_agent_auto_continues_after_blocking_text_command_result,
-        test_agent_auto_continues_after_text_read_command_result,
-        test_agent_auto_continues_after_delivery_verification_failure,
-        test_agent_auto_continues_after_runnable_script_write_without_execution,
-        test_runnable_script_write_does_not_auto_continue_by_default,
-        test_parser_error_continues_with_successful_receipts_injected,
-        test_agent_auto_continues_incomplete_text_command_block,
-        test_agent_auto_continues_after_max_tokens_finish_reason,
-        test_agent_auto_continues_after_transport_error,
-        test_slash_inspection_commands_do_not_fail,
-        test_slash_model_and_thinking_switch_current_session,
-        test_selection_items_include_channel_and_session_metadata,
-        test_inline_selector_style_html_is_valid,
-        test_model_selection_spans_provider_profiles_and_switches_endpoint,
-        test_provider_catalog_does_not_overlay_active_profile_onto_other_profiles,
-        test_slash_new_and_resume_roundtrip_session,
-        test_session_store_keeps_history_snapshots_for_resume_choices,
-        test_slash_completer_lists_matching_commands_and_sandbox_options,
-        test_builtin_skill_ships_and_reads,
-        test_user_skill_overrides_builtin,
-        test_edit_is_atomic_and_leaves_no_temp_files,
-        test_cli_version_flag_prints_version,
-        test_parser_seen_ids_use_rolling_window,
-        test_executed_ids_snapshot_keeps_most_recent,
-    ]
-    for test in tests:
-        test()
-        print(f"✓ {test.__name__}")
+load_tests = function_tests(globals())
 
 
 if __name__ == "__main__":
-    run_all()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    unittest.main()

@@ -16,7 +16,7 @@ from src.executor import ExecutionResult
 from src.parser import Command, StreamingParser
 from src.provider import ProviderConfig
 from src.tool_registry import ToolResult, ToolSpec
-from test_stream_state import Wire
+from tests.stream_fixtures import Stream, Wire, choice
 
 
 class DispatchContracts(unittest.IsolatedAsyncioTestCase):
@@ -301,7 +301,6 @@ class DispatchContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.agent.messages[-1]['content'], 'Second answer.')
 
     async def test_snapshot_switch_resets_both_parser_id_windows_and_keeps_receipt_checks(self):
-        from test_stream_completion_regression import Stream, choice
 
         initial = json.loads(json.dumps(self.agent.to_snapshot()))
         source = self.root / 'source.txt'

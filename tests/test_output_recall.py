@@ -18,17 +18,7 @@ from src.provider import ProviderConfig
 from src.security import SecurityPolicy
 from src.session import SessionStore
 from src.tool_registry import ToolSpec
-
-
-class SSE(httpx.AsyncByteStream):
-    def __init__(self, text):
-        self.text = text
-
-    async def __aiter__(self):
-        for data in ({'choices': [{'delta': {'content': self.text}, 'finish_reason': None}]},
-                     {'choices': [{'delta': {}, 'finish_reason': 'stop'}]}):
-            yield ('data: ' + json.dumps(data) + '\n\n').encode()
-        yield b'data: [DONE]\n\n'
+from tests.stream_fixtures import text_stream
 
 
 class OutputRecallTests(unittest.IsolatedAsyncioTestCase):
@@ -320,7 +310,7 @@ class OutputRecallTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('MIDDLE_RULE', feedback)
                 self.assertIn('TAIL_RULE', feedback)
                 text = '<tf-write id="4" path="result.txt">both rules recovered</tf-write>Done.'
-            return httpx.Response(200, stream=SSE(text))
+            return httpx.Response(200, stream=text_stream(text))
 
         await self.agent.client.aclose()
         self.agent.client = httpx.AsyncClient(base_url=self.agent.config.provider.base_url,
@@ -351,7 +341,7 @@ class OutputRecallTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('MATCH_B=value-b', feedback)
                 self.assertNotIn('x' * 500, feedback)
                 text = '<tf-write id="4" path="searched.txt">value-a value-b</tf-write>Done.'
-            return httpx.Response(200, stream=SSE(text))
+            return httpx.Response(200, stream=text_stream(text))
 
         await self.agent.client.aclose()
         self.agent.client = httpx.AsyncClient(base_url=self.agent.config.provider.base_url,

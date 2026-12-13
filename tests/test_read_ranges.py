@@ -21,8 +21,7 @@ from src.parser import Command
 from src.provider import ProviderConfig
 from src.security import SecurityPolicy
 from src.session import SessionStore
-from test_anthropic_roundtrip import EventStream, block_events, finish
-from test_output_recall import SSE
+from tests.stream_fixtures import EventStream, block_events, finish, text_stream
 
 
 class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
@@ -190,7 +189,7 @@ class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
                 text = ('<tf-write id="3" path="source.txt">updated</tf-write>'
                         '<tf-read id="4" path="source.txt" />'
                         '<tf-append id="5" path="source.txt">!</tf-append>Done.')
-            return httpx.Response(200, stream=SSE(text))
+            return httpx.Response(200, stream=text_stream(text))
 
         try:
             await agent.client.aclose()
@@ -219,14 +218,14 @@ class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
         async def receive(request):
             requests.append(json.loads(request.content))
             if len(requests) == 1:
-                return httpx.Response(200, stream=SSE('<tf-read id="1" path="source.txt" need_result="true" />'))
+                return httpx.Response(200, stream=text_stream('<tf-read id="1" path="source.txt" need_result="true" />'))
             if len(requests) == 2:
                 return httpx.Response(503, text='try later')
             if len(requests) == 3:
                 waiting.set()
                 await asyncio.Event().wait()
             self.assertNotIn(secret, str(requests[-1]))
-            return httpx.Response(200, stream=SSE('<tf-write id="2" path="source.txt">blind</tf-write>'))
+            return httpx.Response(200, stream=text_stream('<tf-write id="2" path="source.txt">blind</tf-write>'))
 
         try:
             await agent.client.aclose()
@@ -293,7 +292,7 @@ class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
         ])
 
         def receive(request):
-            return httpx.Response(200, stream=SSE(next(replies)))
+            return httpx.Response(200, stream=text_stream(next(replies)))
 
         try:
             await agent.client.aclose()
@@ -313,7 +312,7 @@ class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
 
         def receive(request):
             requests.append(json.loads(request.content))
-            return httpx.Response(200, stream=SSE(next(responses)))
+            return httpx.Response(200, stream=text_stream(next(responses)))
 
         provider = ProviderConfig(base_url='https://example.test', model='fixture', enable_native_tools=False)
         client = httpx.AsyncClient(base_url=provider.base_url, transport=httpx.MockTransport(receive))
@@ -455,7 +454,7 @@ class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
                         '<tf-edit id="4" path="beta.txt"><old>beta = 1</old><new>beta = 2</new></tf-edit>Done.')
             else:
                 self.fail('unnecessary extra model request')
-            return httpx.Response(200, stream=SSE(text))
+            return httpx.Response(200, stream=text_stream(text))
         try:
             await agent.client.aclose()
             agent.client = httpx.AsyncClient(base_url=agent.config.provider.base_url, transport=httpx.MockTransport(receive))

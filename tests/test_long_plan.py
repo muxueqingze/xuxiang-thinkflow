@@ -1,6 +1,6 @@
 """Long-running plan transitions through the real stream and command queue."""
-from test_decision_checks import DecisionFixture
-from test_stream_state import plan, tag
+from tests.decision_fixture import DecisionFixture
+from tests.stream_fixtures import Stream, choice, native_write, plan, tag
 
 
 class LongPlanTests(DecisionFixture):
@@ -43,7 +43,6 @@ class LongPlanTests(DecisionFixture):
                 self.assertEqual(len(self.bodies), 4)
 
     async def test_same_read_on_another_wire_does_not_extend_a_plan(self):
-        from test_stream_completion_regression import Stream, choice
         call = {'index': 0, 'id': 'other-reader', 'type': 'function',
                 'function': {'name': 'read', 'arguments': '{"path":"build.log"}'}}
         agent = await self.setup_agent(
@@ -70,7 +69,6 @@ class LongPlanTests(DecisionFixture):
         self.assertEqual(len(self.bodies), 6)
 
     async def test_native_result_turn_does_not_lose_the_work_before_the_next_answer(self):
-        from test_stream_completion_regression import Stream, native_write
         agent = await self.setup_agent(
             [tag('1', 'update_plan', plan()) + '<tf-read id="2" path="build.log" />'],
             ['Ready.'], Stream(native_write('tool_calls'), '[DONE]'), ['Saved.'],

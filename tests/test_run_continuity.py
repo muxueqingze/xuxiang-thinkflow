@@ -5,8 +5,8 @@ from unittest.mock import AsyncMock
 
 from src import Command, ExecutionResult
 from src.session import SessionStore
-from test_decision_checks import DecisionFixture
-from test_stream_completion_regression import Stream, native_write
+from tests.decision_fixture import DecisionFixture
+from tests.stream_fixtures import Stream, native_write
 
 
 class RunContinuity(DecisionFixture):

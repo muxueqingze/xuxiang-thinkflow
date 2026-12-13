@@ -11,15 +11,14 @@ ThinkFlow Parser 测试
 """
 
 import sys
+import unittest
 import os
-
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
 
 # 添加项目根目录到 path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from src.parser import StreamingParser, Command
+from tests import function_tests
+from src.parser import StreamingParser
 
 
 def test_single_write():
@@ -389,37 +388,10 @@ def test_untrusted_attributes_report_errors_instead_of_crashing():
         assert parser.errors
 
 
-def run_all():
-    """运行所有测试。"""
-    print("=" * 50)
-    print("ThinkFlow Parser 测试")
-    print("=" * 50)
-    print()
-
-    test_single_write()
-    test_streaming_write()
-    test_multiple_commands()
-    test_self_closing()
-    test_append_touch_copy()
-    test_read_command()
-    test_need_result()
-    test_edit()
-    test_incomplete_command()
-    test_id_duplicate()
-    test_chinese_content()
-    test_attributes_any_order()
-    test_attribute_contains_gt_and_single_quotes()
-    test_open_tag_split_inside_quoted_attribute()
-    test_special_chars_in_content()
-    test_large_content()
-    test_mixed_thinking_and_commands()
-    test_canonical_escaped_close_tag_restored()
-    test_untrusted_attributes_report_errors_instead_of_crashing()
-
-    print("=" * 50)
-    print("全部通过 ✓")
-    print("=" * 50)
+load_tests = function_tests(globals())
 
 
 if __name__ == "__main__":
-    run_all()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    unittest.main()

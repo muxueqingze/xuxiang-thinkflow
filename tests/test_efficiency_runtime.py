@@ -19,6 +19,7 @@ from src.feedback import project_read_results, with_observation
 from src.parser import Command
 from src.provider import ProviderConfig
 from src.security import SecurityPolicy
+from tests.stream_fixtures import SlowSSE
 
 
 class FeedbackTests(unittest.TestCase):
@@ -132,17 +133,6 @@ class FeedbackTests(unittest.TestCase):
         self.assertNotIn(payload, projected[1]['content'])
         restored = project_read_results([observation], {'read-1': len(payload)})
         self.assertEqual(restored, [observation])
-
-
-class SlowSSE(httpx.AsyncByteStream):
-    def __init__(self, frames):
-        self.frames = frames
-
-    async def __aiter__(self):
-        for frame in self.frames:
-            yield ('data: ' + json.dumps({'choices': [frame]}) + '\n\n').encode()
-            await asyncio.sleep(.025)
-        yield b'data: [DONE]\n\n'
 
 
 class RuntimeEfficiencyTests(unittest.IsolatedAsyncioTestCase):

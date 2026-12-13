@@ -8,30 +8,20 @@ import sys
 import tempfile
 import unittest
 
-import httpx
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src import SessionStore, create_agent
-from test_stream_state import Wire
+from tests.stream_fixtures import Wire, scripted_client
 
 
-async def agent_for(root, store, responses, sent):
-    agent = create_agent(dict(base_url="https://fixture.invalid",model="offline",
-                              context={"enabled":False},max_run_turns=4),
-                         cwd=str(root),event_sink=lambda _:None,session_store=store)
-    await agent.client.aclose()
-
-    def receive(request):
-        sent.append(json.loads(request.content))
-        return httpx.Response(200,stream=Wire([responses[len(sent)-1]]))
-
-    agent.client = httpx.AsyncClient(base_url="https://fixture.invalid",transport=httpx.MockTransport(receive))
-    return agent
+def agent_for(root, store, responses, sent):
+    config = dict(base_url="https://fixture.invalid", model="offline", context={"enabled": False}, max_run_turns=4)
+    return create_agent(config, cwd=str(root), event_sink=lambda _: None, session_store=store,
+                        client_factory=scripted_client(sent, (Wire([text]) for text in responses)))
 
 
 async def worker(root, boundary):
     store = SessionStore(str(root/"session.json"),cwd=str(root))
-    agent = await agent_for(root,store,['<tf-append id="1" path="ledger.txt">A</tf-append>Done.'],[])
+    agent = agent_for(root, store, ['<tf-append id="1" path="ledger.txt">A</tf-append>Done.'], [])
 
     def exit_at_boundary(event):
         if event["type"] == "tool_completed" and event["success"]:
@@ -58,8 +48,8 @@ class CrashHandoffTests(unittest.IsolatedAsyncioTestCase):
                 store = SessionStore(str(root/"session.json"),cwd=str(root))
                 snapshot = store.load()
                 sent = []
-                b = await agent_for(root,store,['<tf-read id="2" path="ledger.txt"/>',
-                                                '<tf-append id="3" path="ledger.txt">B</tf-append>OK.'],sent)
+                b = agent_for(root, store, ['<tf-read id="2" path="ledger.txt"/>',
+                                            '<tf-append id="3" path="ledger.txt">B</tf-append>OK.'], sent)
                 try:
                     b.load_snapshot(snapshot)
                     b.compact(force=True)

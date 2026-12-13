@@ -16,7 +16,7 @@ from src.conversation import ConversationContext
 from src.agent_loop import AgentConfig, AgentLoop
 from src.provider import ProviderConfig
 from src.usage_tracker import TurnUsage
-from test_output_recall import SSE
+from tests.stream_fixtures import text_stream
 
 
 class ContextBudgetTests(unittest.TestCase):
@@ -255,7 +255,7 @@ class RequestBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         def receive(request):
             self.requests.append(json.loads(request.content))
-            return httpx.Response(200, stream=SSE('Completed.'))
+            return httpx.Response(200, stream=text_stream('Completed.'))
         await self.agent.client.aclose()
         self.agent.client = httpx.AsyncClient(base_url='https://example.test', transport=httpx.MockTransport(receive))
 

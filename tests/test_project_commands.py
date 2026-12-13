@@ -9,7 +9,7 @@ from src.context import _command_hash
 from src.executor import ExecutionCancelled
 from src.parser import StreamingParser
 from src.process_owner import spawn_owned
-from test_decision_checks import DecisionFixture
+from tests.decision_fixture import DecisionFixture
 
 PYTHON = "python" if os.name == "nt" else "python3"
 

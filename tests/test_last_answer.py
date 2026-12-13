@@ -1,6 +1,6 @@
 """The SDK answer is the confirmed visible stream, never raw provider fields."""
-from test_decision_checks import DecisionFixture, CHECK, WRITE, SUCCESS, FIXED
-from test_stream_completion_regression import Stream, choice
+from tests.decision_fixture import DecisionFixture, CHECK, WRITE, SUCCESS, FIXED
+from tests.stream_fixtures import Stream, choice
 
 
 class AnswerTests(DecisionFixture):

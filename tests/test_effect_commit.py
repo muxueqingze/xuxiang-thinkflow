@@ -15,7 +15,7 @@ from src.changes import ChangeStore, read_optional_bytes
 from src.executor import Executor
 from src.parser import Command
 from src.provider import ProviderConfig
-from test_output_recall import SSE
+from tests.stream_fixtures import text_stream
 
 
 class EffectCommitTests(unittest.IsolatedAsyncioTestCase):
@@ -33,7 +33,7 @@ class EffectCommitTests(unittest.IsolatedAsyncioTestCase):
         def receive(request):
             requests.append(json.loads(request.content))
             reply = responses[len(requests) - 1]
-            return reply if isinstance(reply, httpx.Response) else httpx.Response(200, stream=SSE(reply))
+            return reply if isinstance(reply, httpx.Response) else httpx.Response(200, stream=text_stream(reply))
 
         provider = ProviderConfig(base_url='https://example.test', model='fixture', enable_native_tools=False)
         client = httpx.AsyncClient(base_url=provider.base_url, transport=httpx.MockTransport(receive))

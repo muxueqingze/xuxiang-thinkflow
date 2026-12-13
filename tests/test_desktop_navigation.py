@@ -12,43 +12,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.desktop_service import DesktopService
 from src import desktop_service
-from test_desktop_service import FakeAgent
+from tests.desktop_fixture import DesktopFixture
 
 
-class DesktopNavigationTests(unittest.IsolatedAsyncioTestCase):
+class DesktopNavigationTests(DesktopFixture):
     async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="thinkflow-navigation-")
+        directory = self.enterContext(tempfile.TemporaryDirectory(prefix="thinkflow-navigation-"))
         # Windows CI can expose TEMP through an 8.3 alias (RUNNER~1). Match the
         # service's canonical paths so fault injection targets the intended save.
-        self.root = Path(self.temp.name).resolve()
+        self.root = Path(directory).resolve()
         self.workspace = self.root / "workspace"
         self.other = self.root / "other"
         self.workspace.mkdir()
         self.other.mkdir()
-        self.runner = None
-        self.agents = []
         self.services = []
-        self.prompt_patch = patch.object(desktop_service, "resolve_system_prompt", return_value="Test only")
-        self.prompt_patch.start()
-
-        def create(config, system, cwd, *, event_sink, approval_handler, steering_source=None):
-            agent = FakeAgent(config, event_sink, approval_handler, self.runner, steering_source)
-            self.agents.append(agent)
-            return agent
-
-        self.agent_patch = patch.object(desktop_service, "create_agent", side_effect=create)
-        self.agent_patch.start()
+        self.install_agents("Test only")
         self.service = await self.start_service()
         self.first = (await self.open(self.workspace))["session_id"]
 
     async def asyncTearDown(self):
-        try:
-            for service in self.services:
-                await service.close()
-        finally:
-            self.agent_patch.stop()
-            self.prompt_patch.stop()
-            self.temp.cleanup()
+        for service in self.services:
+            await service.close()
 
     async def start_service(self):
         service = DesktopService()

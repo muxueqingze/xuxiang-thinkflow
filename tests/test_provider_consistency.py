@@ -16,8 +16,7 @@ from src.provider import AnthropicProvider, OpenAIProvider, ProviderConfig
 from src.provider_diagnostics import probe
 from src.streaming import EventType, OpenAISSEProcessor, SSEStreamProcessor, process_sse
 from src.usage_tracker import TurnUsage
-from test_anthropic_roundtrip import block_events, finish
-from test_stream_completion_regression import Stream, choice
+from tests.stream_fixtures import Stream, block_events, choice, finish
 
 
 class ProviderConsistencyTests(unittest.IsolatedAsyncioTestCase):

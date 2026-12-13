@@ -13,13 +13,11 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.context import ContextManager
-from src.output_store import OutputStore
 from src.parser import Command
 from src.executor import ExecutionResult
 from src.desktop_service import DesktopService
-from src.usage_tracker import SessionUsage
 from src import desktop_service
+from tests.desktop_fixture import DesktopFixture
 
 
 class LocalSSE:
@@ -68,96 +66,20 @@ class LocalSSE:
         self.thread.join(timeout=3)
 
 
-class FakeAgent:
-    """Fake scheduling only; desktop persistence, dispatch and approval stay real."""
-
-    def __init__(self, config, event_sink, approval_handler, runner=None, steering_source=None):
-        self.steering_source = steering_source
-        self.config = desktop_service.build_agent_config(config, system_prompt='', cwd='.')
-        self.sink = event_sink
-        self.approval_handler = approval_handler
-        self.runner = runner
-        self.messages = []
-        self.context = ContextManager()
-        self.outputs = OutputStore()
-        self.output_secrets = set()
-        self.usage = SessionUsage(label="desktop-test")
-        self.last_error = ""
-        self.closed = False
-        self.compactions = 0
-
-    async def run(self, prompt, *, user_request=None, attachment_paths=()):
-        self.stopped_reason = "completed"
-        self.messages.append({"role": "user", "content": prompt})
-        if self.runner:
-            await self.runner(self, prompt)
-        else:
-            self.messages.append({"role": "assistant", "content": "本地回复"})
-            self.sink({"type": "text_delta", "text": "本地回复"})
-
-    def to_snapshot(self):
-        return copy.deepcopy({"version": 1, "messages": self.messages,
-                              "context": self.context.to_dict(), "outputs": self.outputs.to_dict(),
-                              "usage": self.usage.to_dict(),
-                              "executed_ids": [], "turn_count": 0})
-
-    def load_snapshot(self, snapshot):
-        self.messages = copy.deepcopy(snapshot.get("messages", []))
-        self.context = ContextManager.from_dict(snapshot.get("context", {}))
-        self.outputs.load(snapshot.get("outputs", {}))
-        self.usage = SessionUsage.from_dict(snapshot.get("usage", {}))
-
-    def bind_output_store(self, directory):
-        self.outputs.bind(directory)
-
-    def set_output_secrets(self, secrets):
-        self.output_secrets.update(key for key in secrets if key)
-
-    def message_stats(self):
-        return {"messages": len(self.messages), "chars": sum(len(m.get("content", "")) for m in self.messages),
-                "compactions": self.compactions}
-
-    def compact(self, force=False):
-        self.compactions += bool(force)
-
-    async def close(self):
-        self.outputs.close()
-        self.closed = True
-
-
-class DesktopServiceTests(unittest.IsolatedAsyncioTestCase):
+class DesktopServiceTests(DesktopFixture):
     async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="thinkflow-desktop-test-")
-        self.root = Path(self.temp.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="thinkflow-desktop-test-")))
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()
         self.other_workspace = self.root / "other-workspace"
         self.other_workspace.mkdir()
         self.events = []
         self.service = DesktopService(lambda event: self.events.append(copy.deepcopy(event)))
-        self.runner = None
-        self.agents = []
-        self.env_patch = patch.dict(os.environ, {"THINKFLOW_HOME": str(self.root / "home")})
-        self.env_patch.start()
-        self.prompt_patch = patch.object(desktop_service, "resolve_system_prompt", return_value="Local test only.")
-        self.prompt_patch.start()
-
-        def create(config, system, cwd, *, event_sink, approval_handler, steering_source=None):
-            agent = FakeAgent(config, event_sink, approval_handler, self.runner, steering_source)
-            self.agents.append(agent)
-            return agent
-
-        self.agent_patch = patch.object(desktop_service, "create_agent", side_effect=create)
-        self.agent_patch.start()
+        self.enterContext(patch.dict(os.environ, {"THINKFLOW_HOME": str(self.root / "home")}))
+        self.install_agents("Local test only.")
 
     async def asyncTearDown(self):
-        try:
-            await self.service.close()
-        finally:
-            self.agent_patch.stop()
-            self.prompt_patch.stop()
-            self.env_patch.stop()
-            self.temp.cleanup()
+        await self.service.close()
 
     async def initialize(self, config=None):
         return await self.service.dispatch("initialize", {"data_dir": str(self.root / "data"),
@@ -216,8 +138,7 @@ class DesktopServiceTests(unittest.IsolatedAsyncioTestCase):
         def isolated_create(config, system, cwd, **kwargs):
             config = {**config, "interfaces": {"skills": {"enabled": False}, "web": {"enabled": False}}}
             return real_create(config, system, cwd, **kwargs)
-        self.agent_patch = patch.object(desktop_service, "create_agent", side_effect=isolated_create)
-        self.agent_patch.start()
+        self.enterContext(patch.object(desktop_service, "create_agent", side_effect=isolated_create))
 
     def assert_secret_absent(self, secret):
         self.assertNotIn(secret, json.dumps(self.events, ensure_ascii=False))

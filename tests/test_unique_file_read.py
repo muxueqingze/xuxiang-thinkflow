@@ -18,8 +18,7 @@ from src.executor import Executor
 from src.parser import Command
 from src.provider import ProviderConfig
 from src.workspace_search import iter_entries
-from test_anthropic_roundtrip import EventStream, block_events, finish
-from test_native_write_fallback import native, response
+from tests.stream_fixtures import EventStream, block_events, finish, native, response
 
 
 class UniqueReadTests(unittest.IsolatedAsyncioTestCase):

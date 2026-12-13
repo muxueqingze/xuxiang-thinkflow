@@ -11,11 +11,10 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src import SessionStore, ToolSpec, create_agent
-from src.agent_loop import AgentLoop
 from src.executor import ExecutionCancelled
 from src.interfaces import CustomToolConfig
 from src.tool_registry import TOOL_FLOW_CONFIRM, TOOL_KIND_EXEC
-from test_stream_state import Wire, tag
+from tests.stream_fixtures import Wire, tag
 
 
 NAME = "weigh_note"
