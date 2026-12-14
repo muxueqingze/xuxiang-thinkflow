@@ -50,6 +50,30 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
 
         return patch("src.changes.os.fsync", interleave)
 
+    async def test_edit_reports_a_missing_final_newline_without_relaxing_the_match(self):
+        original = b"line\n</python>"
+        path = self.seed(data=original)
+        await self.command("read", offset=1, limit=1)
+        hidden = await self.command("edit", old_text="</python>\n", new_text="")
+        self.assertNotIn("末尾没有换行", hidden.error)
+        await self.command("read")
+        for ending in ("\n", "\r\n"):
+            refused = await self.command("edit", old_text="</python>" + ending, new_text="")
+            self.assertFalse(refused.success)
+            self.assertIn("末尾没有换行", refused.error)
+            self.assertEqual(path.read_bytes(), original)
+        other = await self.command("edit", old_text="unknown\n", new_text="")
+        self.assertNotIn("末尾没有换行", other.error)
+        exact = await self.command("edit", old_text="</python>", new_text="")
+        self.assertTrue(exact.success)
+        self.assertEqual(path.read_bytes(), b"line\n")
+        for n, data in enumerate((b"foo(); foo()", b"foo()\r\nfoo()")):
+            filename = f"repeat{n}.txt"
+            self.seed(filename, data)
+            await self.command("read", filename)
+            duplicate = await self.command("edit", filename, old_text="foo()\n", new_text="")
+            self.assertNotIn("末尾没有换行", duplicate.error)
+
     async def test_existing_file_requires_full_read_for_every_mutator(self):
         self.seed()
         self.seed("source.txt", b"source\n")
@@ -265,15 +289,37 @@ class FileRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p.name for p in path.parent.iterdir()], ["RATES.java"])
         self.assertEqual(path.read_bytes(), b"old\n")
 
-    @unittest.skipUnless(os.name == "nt", "Windows preserves the destination spelling during replacement")
     async def test_case_only_rename_during_staging_survives_append(self):
         path = self.seed("Index.csv", b"head\n")
+        if not path.with_name("index.csv").exists():
+            self.skipTest("requires a case-insensitive workspace")
         await self.executor.read("Index.csv")
         with self.during_staging(path, lambda: path.rename(path.with_name("INDEX.csv"))):
             result = await self.command("append", "Index.csv", content="second")
         self.assertTrue(result.success, result.error)
         self.assertEqual([p.name for p in self.cwd.iterdir()], ["INDEX.csv"])
         self.assertEqual(path.read_bytes(), b"head\nsecond")
+        current = path.with_name("INDEX.csv")
+        with self.during_staging(current, lambda: current.rename(path.with_name("index.csv"))):
+            self.store.revert(result.change_id, result.revision)
+        self.assertEqual([p.name for p in self.cwd.iterdir()], ["index.csv"])
+        self.assertEqual(path.read_bytes(), b"head\n")
+
+    async def test_new_destination_and_observed_alias_use_one_key_without_scanning_directories(self):
+        path = self.seed("Source/Rates.java")
+        insensitive = path.with_name("rates.java").exists()
+        names = ["Source/New.java", "source/new.java"]
+        with patch("src.changes.os.scandir", side_effect=AssertionError("comparison needs no scan")):
+            left, right = [self.executor.write_key(n) for n in names]
+        self.assertEqual(left == right, insensitive)
+        original = self.executor.write_key("Source/Rates.java")
+        await self.executor.read("Source/Rates.java")
+        changed = path.with_name("RATES.java")
+        path.rename(changed)
+        self.assertEqual(self.executor.write_key("Source/RATES.java") == original, insensitive)
+        result = await self.command("append", "Source/RATES.java", content="more")
+        self.assertEqual(result.success, insensitive, result.error)
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["RATES.java"])
 
     async def test_copy_detects_both_a_new_destination_and_a_changed_source_during_staging(self):
         self.executor.set_change_store(None)

@@ -47,7 +47,9 @@ def sha(path):
 def prepare_baseline():
     commit = subprocess.check_output(['git', 'rev-parse', BASELINE_REF], cwd=ROOT, text=True).strip()
     destination = HERE / 'baseline'
-    archive = subprocess.check_output(['git', 'archive', '--format=tar', commit], cwd=ROOT)
+    # The frozen Windows baseline must have the same bytes when checked from WSL.
+    archive = subprocess.check_output(['git', '-c', 'core.autocrlf=false', '-c', 'core.eol=crlf',
+                                       'archive', '--format=tar', commit], cwd=ROOT)
     with tarfile.open(fileobj=io.BytesIO(archive)) as source:
         original = {member.name: hashlib.sha256(source.extractfile(member).read()).hexdigest()
                     for member in source.getmembers() if member.isfile()
@@ -72,8 +74,11 @@ def claude_executable():
     if not shim:
         raise RuntimeError('Installed Claude Code CLI was not found')
     cli = Path(shim).resolve()
+    windows_cli = cli.parent / 'node_modules/@anthropic-ai/claude-code/bin/claude.exe'
+    if os.name != 'nt' and (cli.suffix.lower() == '.exe' or windows_cli.is_file()):
+        raise RuntimeError('Cannot run the Windows CLI with a Unix loopback address and isolated profile')
     if os.name == 'nt' and cli.suffix.lower() != '.exe':
-        cli = cli.parent / 'node_modules/@anthropic-ai/claude-code/bin/claude.exe'
+        cli = windows_cli
     if not cli.is_file():
         raise RuntimeError('Cannot resolve the installed native Claude executable from its npm shim')
     return cli

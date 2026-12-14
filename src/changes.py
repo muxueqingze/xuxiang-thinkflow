@@ -41,15 +41,41 @@ def reject_symbolic_path(path: str | Path) -> None:
             raise PermissionError("symbolic_path: file operations cannot follow links or junctions")
 
 
-def disk_spelling(path: str | Path) -> str:
-    """A Windows comparison key is not a filename to publish or replace.
+def case_preserving_mount(cwd: str | Path) -> str | None:
+    """Probe an existing directory without creating files. NT has its own normcase."""
+    if os.name == "nt":
+        return None
+    root = Path(cwd)
+    for part in (root, *root.parents):
+        if part.name != part.name.swapcase():
+            alias = part.with_name(part.name.swapcase())
+            if alias.is_dir() and part.is_dir() and os.path.samestat(part.lstat(), alias.lstat()):
+                return str(root)
+            break
+    return None
 
-    Accept case differences only. Resolving a link must never redirect a write.
-    """
+
+def disk_spelling(path: str | Path, *, root=None) -> str:
+    """Recover display spelling at a mutation or a change notice, never in a key lookup."""
     if os.name == "nt":
         actual = os.path.realpath(path)
         if os.path.normcase(actual) == os.path.normcase(path):
             return actual
+    elif root is not None and Path(path).is_relative_to(root):
+        # POSIX realpath keeps the caller's spelling on case-preserving mounts.
+        # Look up only existing entries and never substitute a link or a different file.
+        parent = Path(root)
+        for name in Path(path).relative_to(parent).parts:
+            target = parent / name
+            if target.exists() and name != name.swapcase():
+                with os.scandir(parent) as entries:
+                    for item in entries:
+                        if item.name.lower() == name.lower() and os.path.samestat(
+                                item.stat(follow_symlinks=False), target.lstat()):
+                            target = Path(item.path)
+                            break
+            parent = target
+        return str(parent)
     return os.fspath(path)
 
 
@@ -84,7 +110,8 @@ def _sync_directory(path: Path) -> None:
         os.close(directory)
 
 
-def atomic_write_bytes(path: str | Path, data: bytes, *, before_replace: Callable[[], None] | None = None) -> None:
+def atomic_write_bytes(path: str | Path, data: bytes, *, before_replace: Callable[[], None] | None = None,
+                       case_root=None) -> None:
     """Stage and flush the data before checking the caller's final preconditions."""
     path = Path(path)
     reject_symbolic_path(path)
@@ -101,7 +128,7 @@ def atomic_write_bytes(path: str | Path, data: bytes, *, before_replace: Callabl
         reject_symbolic_path(path)
         if before_replace is not None:
             before_replace()
-        os.replace(temporary, disk_spelling(path))
+        os.replace(temporary, disk_spelling(path, root=path.parent if case_root else None))
     except BaseException:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -186,7 +213,7 @@ class ChangeStore:
                 return "binary_file"
             if "\x00" in text:
                 return "binary_file"
-            if self._security.redact_text(text) != text:
+            if self._security.redact_source(path, text) != text:
                 return "sensitive_content"
         return ""
 
@@ -326,11 +353,13 @@ class ChangeStore:
                 raise ValueError("revision_conflict: expected revision does not match the change")
             if content_revision(read_optional_bytes(target)) != expected_revision:
                 raise ValueError("revision_conflict: file changed since this operation")
+            case_root = case_preserving_mount(self.cwd)
+            target = Path(disk_spelling(target, root=case_root))
             undo_id = self.begin(target, "revert", after, before, undo_of=change_id)
 
             def verify_restore():
                 if read_optional_bytes(target) != after:
                     raise ValueError("revision_conflict: file changed before restoration")
 
-            atomic_write_bytes(target, before, before_replace=verify_restore)
+            atomic_write_bytes(target, before, before_replace=verify_restore, case_root=case_root)
             return self.complete(undo_id)

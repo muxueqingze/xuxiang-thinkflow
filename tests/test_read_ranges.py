@@ -25,6 +25,44 @@ from tests.stream_fixtures import EventStream, block_events, finish, text_stream
 
 
 class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_masked_page_preserves_other_pages_at_the_same_revision(self):
+        for queued in (False, True):
+            name = f"page{queued}.txt"
+            self.seed('first\npassword=demo-literal\nlast\n', name)
+            await self.executor.read(name, offset=1, limit=1, defer_until_feedback="a" if queued else None)
+            hidden = await self.executor.read(name, offset=2, limit=1, defer_until_feedback="b" if queued else None)
+            self.assertNotIn("demo-literal", hidden.content)
+            if queued:
+                self.executor.deliver_read_feedback({"a", "b"})
+            changed = await self.command("edit", name, old_text="first", new_text="updated")
+            self.assertTrue(changed.success, changed.error)
+            for unknown in ("last", "demo-literal"):
+                denied = await self.command("edit", name, old_text=unknown, new_text="x")
+                self.assertIn("read_required", denied.error)
+
+    async def test_python_partial_code_uses_the_same_syntax_and_never_grants_the_outside(self):
+        source = ("def lookup(db, token: str):\n    token = normalize(token)\n"
+                  "    return db.execute('SELECT * FROM t WHERE token = ?', (token,))\n")
+        self.seed(source, 'lookup.py')
+        page = await self.executor.read("lookup.py", offset=1, limit=2)
+        self.assertEqual(page.content, "".join(source.splitlines(True)[:2]))
+        self.assertFalse(page.revision)
+        changed = await self.command("edit", "lookup.py", old_text="normalize", new_text="clean")
+        self.assertTrue(changed.success, changed.error)
+        outside = await self.command("edit", "lookup.py", old_text="SELECT", new_text="other")
+        self.assertIn("read_required", outside.error)
+
+    async def test_python_comparisons_local_names_and_parameter_defaults_stay_distinct(self):
+        source = ("def handle(token: str | None = None):\n    raw = get_raw()\n    token = raw\n"
+                  "    if token == expected:\n        return {'token': token}\n")
+        self.seed(source, "symbols.py")
+        self.assertEqual((await self.executor.read("symbols.py")).content, source)
+        bad = 'def handle(token: str | None = "invented-literal"):\n    return token\n'
+        self.seed(bad, "symbols.py")
+        page = await self.executor.read("symbols.py", offset=1, limit=1)
+        self.assertNotIn("invented-literal", page.content)
+        self.assertFalse(page.revision)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='thinkflow-read-ranges-')
         self.root = Path(self.temp.name).resolve()
@@ -49,6 +87,95 @@ class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
         result = await self.command('edit', old_text=old_text, new_text=new_text, **kwargs)
         self.assertTrue(result.success, result.error)
         return result
+
+    async def test_python_parameter_and_bound_query_are_code_not_credentials(self):
+        lines = ("label = '前\u2028后'\r\n"
+                 "def lookup(db, token: str, name: str):\r\n"
+                 "    token = normalize(token, 'token')\r\n"
+                 "    row = db.execute('SELECT * FROM jobs WHERE token = ? AND name = ?', (token, name))\r\n"
+                 "    return {'工作': name, 'token': row['token']}\r\n")
+        path = self.seed(lines, 'jobs.py')
+        result = await self.executor.read('jobs.py')
+        self.assertEqual(result.content, lines)
+        self.assertEqual(result.revision, content_revision(path.read_bytes()))
+        self.assertEqual(self.executor.inspect_text('jobs.py')[1], lines)
+        updated = await self.command("edit", "jobs.py", old_text="normalize(token,", new_text="trim(token,")
+        self.assertTrue(updated.success, updated.error)
+        self.assertIn("trim(token,", path.read_text(encoding="utf-8"))
+
+    async def test_python_literals_and_prose_keep_their_masks(self):
+        for filename, source in (
+            ("jobs.py", "def run(token: str = 'demo-literal'):\n    return token\n"),
+            ("jobs.py", 'token: bytes = b"demo-literal"\n'),
+            ("jobs.py", "password: str = r'demo-literal'\n"),
+            ("demo.py", 'password = "demo-literal"\n'),
+            ("jobs.py", "def run(token: str):\n    # token=demo-literal\n    return token\n"),
+            ("query.py", 'db.execute("SELECT * FROM jobs WHERE token = demo-literal AND id = ?", (i,))\n'),
+            ("doc.py", "doc = '''\ntoken=demo-literal\n'''\n"),
+            ("notes.md", 'token: demo-literal\n'),
+            ("demo.py", "def run(:\n    password='demo-literal'\n"),
+        ):
+            with self.subTest(filename=filename, source=source):
+                self.seed(source, filename)
+                result = await self.executor.read(filename)
+                self.assertNotIn("demo-literal", result.content)
+                self.assertIn("[REDACTED]", result.content)
+                self.assertFalse(result.revision)
+                refused = await self.command('write', filename, content='overwrite')
+                self.assertIn('read_required', refused.error)
+
+    async def test_masked_reread_preserves_existing_proof_only_for_the_same_bytes(self):
+        source = 'def demo():\n    record(token="sample-key")\n    return 1\n'
+        written = await self.command("write", "work.py", content=source)
+        self.assertTrue(written.success)
+        first = await self.executor.read("work.py")
+        self.assertNotIn("sample-key", first.content)
+        self.assertFalse(first.revision)
+        old = '    record(token="sample-key")\n    return 1'
+        new = old[:-1] + "2"
+        edited = await self.command("edit", "work.py", old_text=old, new_text=new)
+        self.assertTrue(edited.success, edited.error)
+        path = self.root / "work.py"
+        path.write_bytes(source.replace("sample-key", "peer-value").encode())
+        second = await self.executor.read("work.py")
+        self.assertNotIn("peer-value", second.content)
+        refused = await self.command("edit", "work.py", old_text="peer-value", new_text="overwritten")
+        self.assertIn("read_required", refused.error)
+        self.assertIn("peer-value", path.read_text(encoding="utf8"))
+        path.write_bytes(source.replace(old, new).encode())
+        refused = await self.command("write", "work.py", content="outdated")
+        self.assertFalse(refused.success)
+
+    async def test_masked_lines_partition_an_acknowledged_read_after_restart(self):
+        original = '状态 = draft\r\npassword="private-example"\r\nvalue = 7\r\n'
+        path = self.seed(original)
+        result = await self.executor.read('source.txt', defer_until_feedback="page")
+        self.assertNotIn("private-example", result.content)
+        self.assertFalse(result.revision)
+        pending = json.loads(json.dumps(self.executor.snapshot_read_baselines()))
+        self.assertNotIn("private-example", str(pending))
+        self.executor.restore_read_baselines(pending)
+        refused = await self.command("edit", old_text="draft", new_text="out")
+        self.assertIn("read_required", refused.error)
+        self.executor.deliver_read_feedback({"page"})
+        await self.edit("draft", "已完成")
+        await self.edit("value = 7", "value = 42")
+        for old in ('private-example', 'password=', '已完成\r\npassword'):
+            refused = await self.command("edit", old_text=old, new_text="out")
+            self.assertIn("read_required", refused.error)
+        self.assertIn('read_required', (await self.command("write", content="all")).error)
+        self.assertEqual(path.read_bytes(), original.replace('draft', '已完成').replace('7', '42').encode())
+
+    async def test_lost_or_clipped_masked_result_never_authorizes_the_tail(self):
+        text = 'before\npassword=opaque\non-the-last-line'
+        self.seed(text)
+        await self.executor.read('source.txt', defer_until_feedback='drop')
+        self.executor.deliver_read_feedback(set())
+        self.executor.max_read_chars = 24
+        result = await self.executor.read('source.txt')
+        self.assertTrue(result.truncated)
+        refused = await self.command('edit', old_text='last-line', new_text='tail')
+        self.assertIn('read_required', refused.error)
 
     async def test_disjoint_reads_support_sequential_exact_edits_without_full_write_grant(self):
         original = 'untouched header\r\nfirst 中文 = 1\r\nunseen gap\r\nsecond = 2\r\nuntouched tail'

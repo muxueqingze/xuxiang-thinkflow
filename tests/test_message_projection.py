@@ -22,6 +22,21 @@ def receipt(identifier, payload, status='success'):
 
 
 class MessageProjectionTests(unittest.TestCase):
+    def test_large_mixed_result_groups_keep_order_gaps_and_the_original_history(self):
+        original = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "earlier",
+                                                   "content": "already delivered"}]}
+        results = [{"role": "tool", "tool_call_id": str(i), "content": receipt(i, "内容")}
+                   for i in range(1024)]
+        marker = {"role": "user", "content": "Next request"}
+        messages = [original, *results[:640], marker, *results[640:]]
+        saved = copy.deepcopy(messages)
+        projected = project_messages(messages, "anthropic")
+        self.assertEqual(messages, saved)
+        self.assertEqual([len(projected[n]["content"]) for n in (0, 2)], [641, 384])
+        self.assertEqual(projected[1], marker)
+        self.assertEqual(project_messages(projected, "openai")[1:], messages[1:])
+        self.assertEqual(project_messages(messages, "anthropic"), projected)
+
     def test_native_receipt_delivery_and_status_do_not_depend_on_attribute_order(self):
         for status in ("success", "failed"):
             result = (f'[THINKFLOW RECEIPT id="reader" tool="read" evidence_ref="receipt:4" '

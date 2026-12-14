@@ -10,14 +10,18 @@ from tests.stream_fixtures import Stream, native_write
 
 
 class RunContinuity(DecisionFixture):
-    async def test_default_run_can_finish_a_46_turn_job_without_automatic_retries(self):
-        self.log.write_text("".join(f"row {n}\n" for n in range(1, 46)), encoding="utf8")
-        steps = [[f'<tf-read id="{n}" path="build.log" offset="{n}" limit="1"/>'] for n in range(1, 46)]
+    async def test_default_run_can_finish_a_160_turn_job_without_automatic_retries(self):
+        self.log.write_text("".join(f"row {n}\n" for n in range(1, 159)), encoding="utf8")
+        steps = [[f'<tf-read id="{n if n < 128 else n+2}" path="build.log" offset="{n}" limit="1"/>']
+                 for n in range(1, 159)]
+        steps.insert(127, ['<tf-write id="128" path="ok.txt">checkpoint</tf-write><tf-read id="129" path="ok.txt"/>'])
         a = await self.setup_agent(*steps, ["Finished."])
         await a.run("Work through the trace.")
         self.assertEqual(a.stopped_reason, "completed")
         self.assertEqual(a.last_answer, "Finished.")
-        self.assertEqual(len(self.bodies), 46)
+        self.assertEqual(len(self.bodies), 160)
+        self.assertEqual(self.out.read_bytes(), b"checkpoint")
+        self.assertEqual(len([r for r in a.context.records if r.tool == "write"]), 1)
         self.assertEqual(self.events[-1]["auto_continues"], 0)
         self.assertGreater(a.compaction_count, 0)
 

@@ -5,6 +5,7 @@ ThinkFlow Security Policy
 并拦截明显危险的 shell 命令。高级用户可以显式放开。
 """
 
+import ast
 import fnmatch
 import os
 import re
@@ -33,9 +34,55 @@ DEFAULT_SECRET_PATTERNS = (
 )
 
 SENSITIVE_ASSIGNMENT_RE = re.compile(
-    r'(?i)(?P<prefix>["\']?(?:api[_-]?key|token|secret|password|access[_-]?token|refresh[_-]?token|bearer[_-]?token)["\']?\s*[:=]\s*)'
+    r'(?i)(?P<prefix>["\']?(?:api[_-]?key|token|secret|password|access[_-]?token|refresh[_-]?token|bearer[_-]?token)["\']?\s*'
+    r'(?::\s*(?:str|bytes)(?:\s*\|\s*None)?\s*=|[:=])\s*(?:[brfu]{1,2}(?=["\']))?)'
     r'(?:(?P<quote>["\'])(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*(?P=quote)|[^"\'\s,}]+)'
 )
+
+
+def _python_references(text):
+    """Locate syntax in a complete Python source, never in comments or arbitrary prose."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return set()
+    starts = [0, *(m.end() for m in re.finditer(r'\r\n?|\n', text))]
+
+    def position(node, *, end=False):
+        # AST columns count UTF-8 bytes. Regex spans count Unicode code points.
+        start = starts[(node.end_lineno if end else node.lineno) - 1]
+        column = node.end_col_offset if end else node.col_offset
+        return start + len(text[start:start + column].encode()[:column].decode())
+
+    nodes = list(ast.walk(tree))
+    local = {n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    local.update(n.arg for n in nodes if isinstance(n, ast.arg))
+    positions = set()
+    for node in nodes:
+        if isinstance(node, (ast.arg, ast.AnnAssign)):
+            annotation = node.annotation
+            if isinstance(annotation, ast.Name) and annotation.id in ("str", "bytes"):
+                positions.add(position(annotation))
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            positions.add(position(node))
+        elif isinstance(node, ast.Name) and node.id in local and isinstance(node.ctx, ast.Load):
+            positions.add(position(node))
+        elif isinstance(node, ast.Constant) and node.value is None:
+            positions.add(position(node))
+        elif isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.Eq):
+            start = position(node.left, end=True)
+            if operator := re.match(r'\s*==', text[start:position(node.comparators[0])]):
+                positions.add(start + operator.end() - 1)
+        elif isinstance(node, ast.Call) and node.args:
+            if isinstance(node.args[0], (ast.Name, ast.Subscript)):
+                positions.add(position(node))
+            if (isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany")
+                    and len(node.args) > 1 and isinstance(node.args[0], ast.Constant)):
+                sql = node.args[0]
+                start = position(sql)
+                for mark in re.finditer(r'\?(?=[\s"\'])', text[start:position(sql, end=True)]):
+                    positions.add(start + mark.start())
+    return positions
 
 DEFAULT_DANGEROUS_COMMANDS = (
     r"\brm\s+-rf\s+[/~]?",
@@ -234,3 +281,16 @@ class SecurityPolicy:
     def redact_text(self, text: str) -> str:
         """Redact obvious secret assignments before returning text to the model."""
         return SENSITIVE_ASSIGNMENT_RE.sub(r"\g<prefix>\g<quote>[REDACTED]\g<quote>", text)
+
+    def redact_source(self, path, text: str, *, source=None, start=0) -> str:
+        if not str(path).lower().endswith(".py"):
+            return self.redact_text(text)
+        if not SENSITIVE_ASSIGNMENT_RE.search(text):
+            return text
+        references = _python_references(source if source is not None else text)
+
+        def replace(match):
+            if not match["quote"] and start + match.end("prefix") in references:
+                return match[0]
+            return match.expand(r"\g<prefix>\g<quote>[REDACTED]\g<quote>")
+        return SENSITIVE_ASSIGNMENT_RE.sub(replace, text)

@@ -6,6 +6,7 @@ ThinkFlow Streaming — SSE 流处理
 
 import json
 import re
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
@@ -131,33 +132,44 @@ def _anthropic_event(data: dict) -> StreamEvent | None:
     return None
 
 
-def _collect_block(data, content_blocks, open_blocks, block_inputs):
-    """Only closed Anthropic blocks may be reused in a future request."""
+_BLOCK_FIELDS = {"thinking_delta": ("thinking", "thinking"), "signature_delta": ("thinking", "signature"),
+                 "text_delta": ("text", "text"), "input_json_delta": ("tool_use", "partial_json")}
+
+
+def _collect_block(data, content_blocks, by_index, order):
+    """Assemble each field once at block close, independently of live delivery."""
     kind = data.get("type")
+    index = data.get("index", 0)
     if kind == "content_block_start":
+        if type(index) is not int or index < 0 or index in by_index:
+            return "Invalid or repeated SSE content block index."
         block = data["content_block"]
         if block["type"] in ("thinking", "redacted_thinking", "text", "tool_use"):
-            open_blocks[data["index"]] = block.copy()
-    elif kind == "content_block_delta" and data["index"] in open_blocks:
-        index = data["index"]
-        block = open_blocks[index]
+            by_index[index] = (block.copy(), {})
+    elif kind == "content_block_delta":
         delta = data["delta"]
-        field = {"thinking_delta": "thinking", "signature_delta": "signature",
-                 "text_delta": "text"}.get(delta["type"])
-        if field:
-            block[field] = block.get(field, "") + delta[field]
-        elif delta["type"] == "input_json_delta" and delta["partial_json"]:
-            block_inputs.setdefault(index, []).append(delta["partial_json"])
-    elif kind == "content_block_stop" and data["index"] in open_blocks:
-        index = data["index"]
-        block = open_blocks.pop(index)
-        if index in block_inputs:
+        if target := _BLOCK_FIELDS.get(delta["type"]):
+            expected, field = target
+            if not (current := by_index.get(index)) or current[0]["type"] != expected:
+                return f"SSE {field} delta has no matching open {expected} block."
+            _, fields = current
+            fields.setdefault(field, []).append(delta[field])
+    elif kind == "content_block_stop" and (current := by_index.get(index)):
+        block, fields = current
+        by_index[index] = None  # A closed index cannot accept more arguments.
+        raw = "".join(fields.pop("partial_json", ()))
+        for field, parts in fields.items():
+            block[field] = block.get(field, "") + "".join(parts)
+        if raw:
             try:
-                block["input"] = decode_json("".join(block_inputs.pop(index)))
+                block["input"] = decode_json(raw)
             except ValueError:
                 # The raw deltas reach the native argument validator for a failed receipt.
                 block["input"] = {}
-        content_blocks.append(block)
+        # Closing order can differ from the provider's native call order.
+        slot = bisect_left(order, index)
+        content_blocks.insert(len(content_blocks) - len(order) + slot, block)
+        order.insert(slot, index)
 
 
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
@@ -215,12 +227,29 @@ async def _payloads(response):
                 yield payload.decode("utf-8").strip()
 
 
+def _choice_events(delta, tails):
+    """Preserve channel order within one OpenAI-compatible delta."""
+    if reasoning := _fragment(delta.get("reasoning_content"), tails, (0, "reasoning_content")):
+        yield StreamEvent(EventType.THINKING_DELTA, thinking_text=reasoning)
+    calls = delta.get("tool_calls") or ()
+    if text := _fragment(delta.get("content"), tails, (0, "content")):
+        yield StreamEvent(EventType.TEXT_DELTA, text=text, with_calls=bool(calls))
+    for call in calls:
+        function = call.get("function") or {}
+        identifier = call.get("id", "")
+        index = call.get("index", 0)
+        if function.get("name") or identifier:
+            yield StreamEvent(EventType.TOOL_USE_START, tool_name=function.get("name", ""),
+                              tool_id=identifier, tool_index=index)
+        if arguments := _fragment(function.get("arguments"), tails, (index, "arguments")):
+            yield StreamEvent(EventType.TOOL_USE_DELTA, tool_id=identifier, tool_index=index, tool_input=arguments)
+
+
 async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | None = None,
                       turn_usage: TurnUsage | None = None) -> AsyncIterator[StreamEvent]:
     """Decode a single provider response, retaining its closed blocks and reported usage."""
     pending_finish = ""
-    open_blocks = {}
-    block_inputs = {}
+    by_index, order = {}, []
     tails = {}
     payloads = _payloads(response)
     try:
@@ -257,8 +286,9 @@ async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | 
             elif kind == "content_block_stop" and any(index == data.get("index") for index, _ in tails):
                 yield StreamEvent(EventType.ERROR, error="Incomplete Unicode character in SSE content block.")
                 return
-            if content_blocks is not None:
-                _collect_block(data, content_blocks, open_blocks, block_inputs)
+            if content_blocks is not None and (error := _collect_block(data, content_blocks, by_index, order)):
+                yield StreamEvent(EventType.ERROR, error=error)
+                return
             event = _anthropic_event(data)
             if kind in ("message_start", "message_delta") and turn_usage is not None:
                 usage = data.get("message", {}).get("usage") if kind == "message_start" else data.get("usage")
@@ -284,27 +314,9 @@ async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | 
                 continue
 
             pending_finish = choice.get("finish_reason") or ""
-            if pending_finish in REJECTED_STOPS:
-                continue
-            delta = choice.get("delta") or {}
-            reasoning = _fragment(delta.get("reasoning_content"), tails, (0, "reasoning_content"))
-            if reasoning is not None and reasoning != "":
-                yield StreamEvent(EventType.THINKING_DELTA, thinking_text=reasoning)
-            text = _fragment(delta.get("content"), tails, (0, "content"))
-            calls = delta.get("tool_calls") or ()
-            if text is not None and text != "":
-                yield StreamEvent(EventType.TEXT_DELTA, text=text, with_calls=bool(calls))
-            for call in calls:
-                function = call.get("function") or {}
-                identifier = call.get("id", "")
-                index = call.get("index", 0)
-                if function.get("name") or identifier:
-                    yield StreamEvent(EventType.TOOL_USE_START, tool_name=function.get("name", ""),
-                                      tool_id=identifier, tool_index=index)
-                arguments = _fragment(function.get("arguments"), tails, (index, "arguments"))
-                if arguments:
-                    yield StreamEvent(EventType.TOOL_USE_DELTA, tool_id=identifier, tool_index=index,
-                                      tool_input=arguments)
+            if pending_finish not in REJECTED_STOPS:
+                for event in _choice_events(choice.get("delta") or {}, tails):
+                    yield event
 
     except UnicodeDecodeError:
         yield StreamEvent(EventType.ERROR, error="Invalid Unicode in SSE data.")

@@ -8,6 +8,29 @@ from collections import deque
 from .output_store import OutputStore
 
 
+class _ConsoleDecoder(codecs.BufferedIncrementalDecoder):
+    """cmd uses its output page. An external program can write UTF-8 to the same pipe."""
+    def __init__(self, page, prefer_utf8):
+        super().__init__("replace")
+        self.page = page
+        self.probe = prefer_utf8 and page != 65001
+
+    def _buffer_decode(self, data, errors, final):
+        # Decide at the first non-ASCII text, keeping split characters buffered.
+        if self.probe:
+            try:
+                text, used = codecs.utf_8_decode(data, "strict", final)
+            except UnicodeDecodeError as exc:
+                self.probe = False
+                if not data[:exc.start].isascii():
+                    self.page = 65001
+            else:
+                if not text.isascii():
+                    self.page, self.probe = 65001, False
+                return text, used
+        return codecs.code_page_decode(self.page, data, errors, final)
+
+
 class OutputCapture:
     def __init__(self, store: OutputStore, max_chars: int, secrets=()):
         self.writer = store.open_stream()
@@ -63,8 +86,9 @@ class OutputCapture:
             self.text = "".join(self._tail)[-self.max_chars:]
             self._tail.clear()
 
-    async def read(self, pipe):
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    async def read(self, pipe, *, console_page=0, prefer_utf8=False):
+        decoder = (_ConsoleDecoder(console_page, prefer_utf8) if console_page
+                   else codecs.getincrementaldecoder("utf-8")(errors="replace"))
         try:
             while chunk := await pipe.read(65536):
                 self._append(decoder.decode(chunk, final=False))

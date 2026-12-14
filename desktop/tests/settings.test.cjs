@@ -33,7 +33,7 @@ test('only ciphertext persists; blank preserves and explicit clear removes a key
 test('new workspaces have the long task budget and saved limits survive reload', t => {
   const directory = temporarySettings(t);
   const store = new SettingsStore(directory, encrypted);
-  assert.equal(store.backendConfig().max_run_turns, 128);
+  assert.equal(store.backendConfig().max_run_turns, 256);
   assert.equal(store.backendConfig().max_run_seconds, 7200);
   store.save(store.prepare({ max_run_turns: 40, max_run_seconds: 1800, max_consecutive_failures: null }));
   const loaded = new SettingsStore(directory, encrypted);

@@ -45,6 +45,28 @@ class ReadBoundaryTests(DecisionFixture):
             self.assertIn("file.txt", record.stdout)
             self.assertNotIn("build.log", record.stdout)
 
+    async def test_empty_paired_directory_queries_use_the_existing_optional_body(self):
+        (self.root / "src").mkdir()
+        (self.root / "src/name.txt").write_bytes(b"ok")
+        a = await self.setup_agent(list(
+            '<tf-list_files id="1" path="src"></tf-list_files>'
+            '<tf-list_files id="2" path="src">\n  </tf-list_files>'), ["Checked."])
+        await a.run("Inspect both.")
+        self.assertEqual(len(self.bodies), 2)
+        self.assertEqual([r.status for r in a.context.records], ["success", "success"])
+        for item in a.context.records:
+            self.assertIn("name.txt", item.stdout)
+            self.assertNotIn("build.log", item.stdout)
+
+    async def test_unsupported_directory_attributes_point_to_the_typed_body(self):
+        a = await self.setup_agent(['<tf-list_files id="1" path="src" recursive="true"/>'], ["Stopped."])
+        await a.run("Inspect only.")
+        failed, = a.context.records
+        self.assertEqual(failed.status, "failed")
+        self.assertIn("recursive", failed.error)
+        self.assertIn("max_entries", failed.error)
+        self.assertNotIn("build.log", failed.error)
+
     async def test_ambiguous_or_unsupported_arguments_do_not_expand_the_read(self):
         for command in ('<tf-list_files id="1" path="sub" recursive="true"/>',
                         '<tf-list_files id="1" path="sub">{broken}</tf-list_files>',

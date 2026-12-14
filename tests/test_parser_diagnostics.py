@@ -114,6 +114,22 @@ class ParserDiagnosticTests(unittest.TestCase):
                 self.assertEqual(parser.feed(corrected), [])
                 self.assertEqual(parser.errors[-1].kind, 'duplicate_id')
 
+    def test_a_nested_quote_is_not_a_second_attribute_or_a_partial_command(self):
+        for outer, entity in (('"', '&quot;'), ("'", '&apos;')):
+            for part in ('import example', PRIVATE, 'cwd="other"'):
+                parser = StreamingParser(allow_legacy_tags=False)
+                prefix = f'<tf-bash id="7" cmd={outer}python -c '
+                bad = prefix + outer + part + outer * 2 + '/>'
+                self.assertEqual([cmd for char in bad for cmd in parser.feed(char)], [])
+                error, = parser.errors
+                self.assertEqual(error.kind, 'invalid_attributes')
+                self.assertIn(entity, error.message)
+                self.assertNotIn(part, error.message)
+                fixed = prefix + entity + 'print(1)' + entity + outer + '/>'
+                command, = parser.feed(fixed)
+                self.assertEqual(command.cmd, f'python -c {outer}print(1){outer}')
+                self.assertEqual(command.id, '7')
+
     def test_flush_location_is_buffer_relative_and_default_zero_is_unknown(self):
         for payload, kind in [('<tf-write id="1"', 'incomplete_tag'),
                               ('<tf-write id="1" path="x">' + PRIVATE, 'unclosed_block')]:

@@ -24,16 +24,17 @@ from .security import SecurityPolicy, inside_root
 from .output_capture import OutputCapture
 from .output_store import OutputStore
 from .process_owner import spawn_owned, stop_owned
-from .file_observations import PendingRead, ReadObservation, read_file_range
+from .file_observations import PendingRead, ReadObservation, read_file_range, visible_ranges
 from .file_checks import CheckConflict, FileChecks
 from .workspace_search import iter_entries
 from .changes import (
     ChangeStore, MAX_GUARDED_FILE_BYTES, MISSING_REVISION, ReplacementSyncError, atomic_write_bytes, content_revision,
-    disk_spelling, read_optional_bytes, reject_symbolic_path,
+    case_preserving_mount, disk_spelling, read_optional_bytes, reject_symbolic_path,
 )
 
 # Bound work at a new user input, independently of the size of the workspace.
 RECENT_FILE_LIMIT = 8
+MAX_DIRECTORY_ENTRIES = 4096
 
 
 def python_command(*args: str) -> list[str]:
@@ -73,6 +74,7 @@ class ExecutionResult:
     archive_error: str = ""
     created: bool = False
     denied: bool = False
+    tested_outputs: str = ""  # Local version fingerprint, separate from write/read coverage.
 
     @classmethod
     def refusal(cls, tool, error, path=""):
@@ -95,6 +97,15 @@ class StaleFullRead(FileRevisionConflict):
     """An observed file still exists, but its bytes have changed."""
 
 
+@dataclass(frozen=True)
+class _FileChange:
+    before: bytes | None
+    after: bytes
+    source: str | None
+    observed: ReadObservation | None
+    spans: list | tuple
+
+
 def _apply_edits(content: str, command: Command, observed: ReadObservation | None):
     """Resolve every replacement on the original version before touching disk."""
     edits = command.edits
@@ -113,12 +124,20 @@ def _apply_edits(content: str, command: Command, observed: ReadObservation | Non
             raise ValueError(f"第 {index} 处 old_text 不能为空。请给出替换位置的原文。")
         start = content.find(old)
         if start < 0:
+            if old.endswith("\n") and not content.endswith(("\n", "\r")):
+                tail = old[:-1].removesuffix("\r")
+                if (tail and content.endswith(tail) and content.find(tail) == len(content) - len(tail)
+                        and (observed is None or observed.covers(len(content) - len(tail), len(content)))):
+                    raise ValueError(f"第 {index} 处 old_text 多了一个换行。文件末尾没有换行，其余尾部原文匹配。")
             raise ValueError(f"第 {index} 处未找到 old_text。请对照原文核对空白、换行与转义。")
         if content.find(old, start + 1) >= 0:
             raise ValueError(f"第 {index} 处 old_text 匹配不唯一。请加入相邻原文，重叠匹配也计入。")
         end = start + len(old)
         if observed is not None and not observed.covers(start, end):
-            raise FileRevisionConflict(f"read_required: edit {index} extends beyond the observed range; read that range first")
+            line = content.count("\n", 0, start) + 1
+            limit = content.count("\n", start, end - 1) + 1
+            raise FileRevisionConflict(f"read_required: edit {index} extends beyond the observed range; "
+                                       f"read offset={line} limit={limit}, or narrow the edit to visible lines")
         spans.append((start, end, pair["new_text"], index))
     spans.sort(key=lambda span: span[0])
     parts, cursor = [], 0
@@ -172,6 +191,7 @@ class Executor:
             security: 安全策略，默认限制在 cwd 内并拦截常见密钥读取。
         """
         self.cwd = os.path.abspath(os.path.expanduser(cwd))
+        self._case_root = case_preserving_mount(self.cwd)
         self.request_text = request_text
         self.security = security or SecurityPolicy(allowed_roots=[self.cwd])
         if allowed_paths is not None:
@@ -272,9 +292,11 @@ class Executor:
                     identifier: PendingRead(**item) for identifier, item in saved.get('pending', {}).items()
                 })
 
-    @staticmethod
-    def _revision_key(path: str) -> str:
-        return os.path.normcase(os.path.abspath(path))
+    def _revision_key(self, path: str) -> str:
+        path = os.path.normcase(os.path.abspath(path))
+        if self._case_root and path.startswith(self._case_root + os.sep):
+            return self._case_root + path[len(self._case_root):].lower()
+        return path
 
     def _remember_file(self, key: str) -> None:
         self._recent_files.pop(key, None)
@@ -339,7 +361,7 @@ class Executor:
                 reject_symbolic_path(self._resolve_path(folder, "read"))
                 with os.scandir(folder) as entries:
                     for item in entries:
-                        if item.name.startswith(".") or len(versions) >= 4096:
+                        if item.name.startswith(".") or len(versions) >= MAX_DIRECTORY_ENTRIES:
                             return None
                         if item.is_dir(follow_symlinks=False) and self._revision_key(item.path) in directories:
                             continue
@@ -353,6 +375,69 @@ class Executor:
         except (OSError, ValueError):
             return None  # Incomplete inventories cannot establish equality.
         return versions
+
+    @staticmethod
+    def _file_identity(path):
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return None  # An inaccessible entry cannot prove a move.
+        if stat.S_ISREG(info.st_mode) and info.st_ino and info.st_nlink == 1:
+            return info.st_dev, info.st_ino
+
+    def sibling_names(self, created):
+        """Record names and new outputs' file IDs, never sibling contents."""
+        if len(created) > MAX_DIRECTORY_ENTRIES:
+            return {}
+        tracked = {self._revision_key(str(p)): (p, revision) for p, revision in created.items()}
+        inventory = {}
+        remaining = MAX_DIRECTORY_ENTRIES
+        for parent in {p.parent for p in created}:
+            try:
+                reject_symbolic_path(self._resolve_path(str(parent), "read"))
+                names, files = set(), {}
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        if not remaining:
+                            return inventory
+                        remaining -= 1
+                        key = self._revision_key(entry.path)
+                        names.add(key)
+                        if key in tracked and (identity := self._file_identity(entry.path)):
+                            files[identity] = tracked[key]
+                if files:
+                    inventory[parent] = names, files
+            except (OSError, ValueError):
+                continue  # An incomplete listing cannot prove a new name.
+        return inventory
+
+    def renamed_outputs(self, before):
+        """Only accept a new sibling with the same identity and original bytes."""
+        moves = {}
+        remaining = MAX_DIRECTORY_ENTRIES
+        for parent, (names, files) in before.items():
+            try:
+                reject_symbolic_path(self._resolve_path(str(parent), "read"))
+                missing = {key: pair for key, pair in files.items() if not os.path.lexists(pair[0])}
+                if not missing:
+                    continue
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        if not remaining:
+                            return moves
+                        remaining -= 1
+                        if entry.name.startswith(".") or self._revision_key(entry.path) in names:
+                            continue
+                        if pair := missing.pop(self._file_identity(entry.path), None):
+                            source, revision = pair
+                            if (self.confirm_revision(str(source), MISSING_REVISION)
+                                    and self.confirm_revision(entry.path, revision)):
+                                moves[source] = entry.path
+                        if not missing:
+                            break
+            except (OSError, ValueError):
+                continue  # Missing or inaccessible siblings stay unconfirmed.
+        return moves
 
     def capture_revisions(self, targets):
         """Observe only named regular files that an opaque operation could change."""
@@ -417,7 +502,7 @@ class Executor:
                 status = "missing"
             except (OSError, ValueError):
                 status = "unverified"
-            relative = os.path.relpath(disk_spelling(resolved), self.cwd)
+            relative = os.path.relpath(disk_spelling(resolved, root=self._case_root), self.cwd)
             changes.append({"path": relative.replace(os.sep, "/"), "status": status, "baseline": revision})
             if outputs and status == "changed":
                 changes[-1]["current"] = current
@@ -519,7 +604,7 @@ class Executor:
             raise FileNotFoundError(f"{path} 不存在。")
         text = raw.decode("utf-8")
         if ("\x00" in text or self.redact_output(text) != text or
-                (not self.security.allow_sensitive_paths and self.security.redact_text(text) != text)):
+                (not self.security.allow_sensitive_paths and self.security.redact_source(resolved, text) != text)):
             raise ValueError("check 需要未经脱敏的 UTF-8 文本。")
         return resolved, text, content_revision(raw)
 
@@ -575,7 +660,14 @@ class Executor:
                 read_note = f"[Resolved path: {relative}] {read_note}".rstrip()
             content = raw_content
             if not self.security.allow_sensitive_paths:
-                content = self.security.redact_text(content)
+                content = self.security.redact_source(resolved, content) if full else self.security.redact_text(content)
+                if ranged and not full and content != raw_content and resolved.lower().endswith(".py"):
+                    # Parse only a bounded, identical source. The result and
+                    # any edit coverage still contain only the requested lines.
+                    data, complete = await self._file_io(self._read_preview, resolved, self.max_read_chars)
+                    if complete and content_revision(data) == observed_revision:
+                        content = self.security.redact_source(resolved, raw_content, source=data.decode(), start=start)
+            masked = content
             content = self.redact_output(content)
             unredacted = content == raw_content and "\x00" not in content
             if self.max_read_chars > 0 and len(content) > self.max_read_chars:
@@ -589,13 +681,24 @@ class Executor:
                 if full:
                     revision = observed_revision
             else:
-                # A redacted or unhashed view cannot refresh an older baseline.
+                # A full write still needs a complete unmasked view. Distinct
+                # visible lines may support local edits after feedback delivery.
+                comparable = observed_revision and content == masked and "\x00" not in raw_content
+                spans = visible_ranges(raw_content, content, start) if comparable and not truncated else []
                 with self._io_lock:
                     key = self._revision_key(resolved)
-                    self._discard_pending_reads(key)
-                    self._read_revisions.pop(key, None)
-                    self._read_observations.pop(key, None)
-                    self._recent_files.pop(key, None)
+                    prior = self._read_observations.get(key)
+                    known = prior.revision if prior else self._read_revisions.get(key)
+                    if spans:
+                        self._observe_read(resolved, observed_revision, *spans[0], False, extra=spans[1:],
+                                           defer_until_feedback=defer_until_feedback)
+                    elif not comparable or known != observed_revision:
+                        # Reading a masked line cannot confer a full baseline
+                        # or invalidate identical bytes we already wrote.
+                        self._read_revisions.pop(key, None)
+                        self._discard_pending_reads(key)
+                        self._read_observations.pop(key, None)
+                        self._recent_files.pop(key, None)
             return ExecutionResult(
                 success=True,
                 tool="read",
@@ -615,7 +718,7 @@ class Executor:
             )
 
     def _observe_read(self, path: str, revision: str, start: int, end: int, full: bool,
-                      *, defer_until_feedback: str | None = None) -> None:
+                      *, defer_until_feedback: str | None = None, extra=()) -> None:
         with self._io_lock:
             key = self._revision_key(path)
             if self._read_revisions.get(key) == revision:
@@ -631,20 +734,20 @@ class Executor:
                     self._discard_pending_reads(key)
                 observed = self._read_observations[key] = ReadObservation(revision)
             if defer_until_feedback is None:
-                observed.include(start, end)
+                observed.include(start, end, extra)
                 self._remember_file(key)
             else:
-                self._pending_reads[defer_until_feedback] = PendingRead(key, revision, start, end, full)
+                self._pending_reads[defer_until_feedback] = PendingRead(key, revision, start, end, full, tuple(extra))
 
     def deliver_read_feedback(self, read_ids: set[str]) -> None:
         """Grant only results carried by the accepted, post-compaction request."""
         with self._io_lock:
             pending, self._pending_reads = self._pending_reads, {}
-            for identifier, (key, revision, start, end, full) in pending.items():
+            for identifier, (key, revision, start, end, full, extra) in pending.items():
                 observed = self._read_observations.get(key)
                 # A later read or a successful mutation may have superseded this view.
                 if identifier in read_ids and observed is not None and observed.revision == revision:
-                    self._observe_read(key, revision, start, end, full)
+                    self._observe_read(key, revision, start, end, full, extra=extra)
 
     @staticmethod
     def _read_preview(path: str, max_chars: int) -> tuple[bytes, bool]:
@@ -908,6 +1011,46 @@ class Executor:
         async with self._path_locks[self._revision_key(path)]:
             return await self._file_io(self._mutate_file, command, path)
 
+    def _prepare_file(self, command: Command, path: str) -> _FileChange:
+        """Compute exact bytes and their read evidence before committing any intent."""
+        source, spans = None, ()
+        whole_file = command.tool == "edit" and command.match == "file"
+        if whole_file:
+            self._resolve_path(path, "read")
+        before = read_optional_bytes(path)
+        observed = None if whole_file else self._check_revision(path, before, exact_edit=command.tool == "edit")
+        if whole_file:
+            old = command.old_text
+            if ("\x00" in old or self.redact_output(old) != old
+                    or (not self.security.allow_sensitive_paths and self.security.redact_source(path, old) != old)):
+                raise FileRevisionConflict("read_required: full-file match requires unredacted text")
+            if before != old.encode("utf-8"):
+                condition = "file is missing" if before is None else "complete file differs from old_text"
+                raise FileRevisionConflict(f"revision_conflict: {condition}. No replacement was made. Follow the requested non-match branch.")
+            after = command.new_text.encode("utf-8")
+        elif command.tool == "write":
+            after = command.content.encode("utf-8")
+        elif command.tool == "append":
+            after = (before or b"") + command.content.encode("utf-8")
+        elif command.tool == "touch":
+            after = before if before is not None else b""
+        elif command.tool == "copy":
+            source = self._resolve_path(command.path, "read")
+            after = read_optional_bytes(source)
+            if after is None:
+                raise FileNotFoundError("源文件不存在")
+        elif command.tool == "edit":
+            if before is None:
+                raise FileNotFoundError("文件不存在")
+            after, spans = _apply_edits(before.decode("utf-8"), command, observed)
+        else:
+            raise ValueError("unsupported file mutation")
+        if len(after) > MAX_GUARDED_FILE_BYTES:
+            raise ValueError("file_too_large: guarded file operations are limited to 8 MiB")
+        if command.tool != "touch" or before is None:
+            self.file_checks.validate_write(path, after, edited=before if command.tool == "edit" else None)
+        return _FileChange(before, after, source, observed, spans)
+
     def _mutate_file(self, command: Command, path: str) -> ExecutionResult:
         # Store's lock also excludes a simultaneous UI revert. These locks do
         # not claim to coordinate independent processes or external editors.
@@ -915,7 +1058,7 @@ class Executor:
             receipt = ""
             applied = False
             try:
-                path = disk_spelling(self.resolve_write_target(path))
+                path = disk_spelling(self.resolve_write_target(path), root=self._case_root)
                 if command.tool == "mkdir":
                     if os.path.isdir(path):
                         return ExecutionResult(True, tool="mkdir", path=path)
@@ -923,41 +1066,8 @@ class Executor:
                         raise ValueError("not_directory: target already exists")
                     before = after = None
                 else:
-                    whole_file = command.tool == "edit" and command.match == "file"
-                    if whole_file:
-                        self._resolve_path(path, "read")
-                    before = read_optional_bytes(path)
-                    observed = None if whole_file else self._check_revision(path, before, exact_edit=command.tool == "edit")
-                    if whole_file:
-                        old = command.old_text
-                        if ("\x00" in old or self.redact_output(old) != old
-                                or (not self.security.allow_sensitive_paths and self.security.redact_text(old) != old)):
-                            raise FileRevisionConflict("read_required: full-file match requires unredacted text")
-                        if before != old.encode("utf-8"):
-                            condition = "file is missing" if before is None else "complete file differs from old_text"
-                            raise FileRevisionConflict(f"revision_conflict: {condition}. No replacement was made. Follow the requested non-match branch.")
-                        after = command.new_text.encode("utf-8")
-                    elif command.tool == "write":
-                        after = command.content.encode("utf-8")
-                    elif command.tool == "append":
-                        after = (before or b"") + command.content.encode("utf-8")
-                    elif command.tool == "touch":
-                        after = before if before is not None else b""
-                    elif command.tool == "copy":
-                        source = self._resolve_path(command.path, "read")
-                        after = read_optional_bytes(source)
-                        if after is None:
-                            raise FileNotFoundError("源文件不存在")
-                    elif command.tool == "edit":
-                        if before is None:
-                            raise FileNotFoundError("文件不存在")
-                        after, spans = _apply_edits(before.decode("utf-8"), command, observed)
-                    else:
-                        raise ValueError("unsupported file mutation")
-                    if len(after) > MAX_GUARDED_FILE_BYTES:
-                        raise ValueError("file_too_large: guarded file operations are limited to 8 MiB")
-                    if command.tool != "touch" or before is None:
-                        self.file_checks.validate_write(path, after, edited=before if command.tool == "edit" else None)
+                    change = self._prepare_file(command, path)
+                    before, after = change.before, change.after
                 if self.file_checks.active:
                     self.file_checks.verify()
                 if self.change_store:
@@ -984,7 +1094,7 @@ class Executor:
                         # Staging and flushing may take longer than the edit itself.
                         # Compare the actual inputs again immediately before replacement.
                         self.file_checks.verify()
-                        if command.tool == "copy" and source != path and read_optional_bytes(source) != after:
+                        if change.source and change.source != path and read_optional_bytes(change.source) != after:
                             raise FileRevisionConflict("revision_conflict: copy source changed before replacement")
                         if read_optional_bytes(path) != before:
                             raise FileRevisionConflict("revision_conflict: file changed before replacement")
@@ -994,7 +1104,7 @@ class Executor:
                         os.utime(path, None)
                     else:
                         try:
-                            atomic_write_bytes(path, after, before_replace=verify_write)
+                            atomic_write_bytes(path, after, before_replace=verify_write, case_root=self._case_root)
                         except ReplacementSyncError:
                             applied = True
                             raise
@@ -1008,15 +1118,15 @@ class Executor:
                         raise FileRevisionConflict("revision_conflict: file changed during write")
                     revision = confirmed["expected_revision"] if confirmed else content_revision(after)
                     key = self._revision_key(path)
-                    if observed is not None:
+                    if change.observed is not None:
                         self._discard_pending_reads(key)
                         self._remember_file(key)
                         # Reverse offsets keep all yet-to-be-updated spans in
                         # the coordinates of the observed original.
-                        for start, end, new, _ in reversed(spans):
-                            observed.after_edit(start, end, len(new), revision)
-                    elif command.tool == "copy":
-                        self._inherit_copy_baseline(source, key, revision)
+                        for start, end, new, _ in reversed(change.spans):
+                            change.observed.after_edit(start, end, len(new), revision)
+                    elif change.source:
+                        self._inherit_copy_baseline(change.source, key, revision)
                     else:
                         self._grant_full_read(key, revision)
                 size = len(after or b"") - (len(before or b"") if command.tool == "append" else 0)
@@ -1102,14 +1212,23 @@ class Executor:
         if tool == "python":
             # Match the UTF-8 code channel and result decoder, regardless of shell locale.
             options["env"].update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        # cmd writes dir listings and its own diagnostics in the console
+        # output page. Keep UTF-8 for external stdout and valid UTF-8 stderr.
+        console_page = 0
+        listing = False
+        if os.name == "nt" and shell:
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            console_page = kernel.GetConsoleOutputCP() or kernel.GetOEMCP()
+            listing = bool(re.fullmatch(r"[ \t]*dir(?:[ \t/][^&|<>\r\n]*?)?(?:[ \t]+2>&1)?[ \t]*", command, re.I))
         proc = await spawn_owned(command, shell=shell, **options)
 
         # A non-positive legacy limit must not silently restore unbounded capture.
         max_chars = min(1_000_000, self.security.max_bash_output_chars if self.security.max_bash_output_chars > 0 else 80000)
         captures = {name: OutputCapture(self.outputs, max_chars, self.output_secrets)
                     for name in ("stdout", "stderr")}
-        readers = [asyncio.create_task(captures[name].read(getattr(proc, name)))
-                   for name in ("stdout", "stderr")]
+        readers = [asyncio.create_task(captures["stdout"].read(proc.stdout, console_page=console_page if listing else 0)),
+                   asyncio.create_task(captures["stderr"].read(proc.stderr, console_page=console_page, prefer_utf8=not listing))]
         waiter = asyncio.create_task(proc.wait())
 
         async def exchange():

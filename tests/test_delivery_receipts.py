@@ -1,22 +1,17 @@
 """A successful write is historical evidence. The delivered bytes may have changed."""
+import asyncio
 import json
 import os
-from unittest.mock import AsyncMock
+import threading
+from unittest.mock import AsyncMock, patch
 
-from src import Command
+from src import Command, ExecutionResult
 from src.delivery import direct_arguments
-from tests.decision_fixture import DecisionFixture, WRITE, SUCCESS, FIXED
+from tests.decision_fixture import DecisionFixture, ProjectCheckFixture, WRITE, SUCCESS, FIXED
 from tests.stream_fixtures import Stream, choice, native, plan, steering, tag
 
 
-class NamedVerificationTests(DecisionFixture):
-    async def asyncSetUp(self):
-        await super().asyncSetUp()
-        self.python = "python" if os.name == "nt" else "python3"
-        self.cmd = f"{self.python} -B -m unittest -q"
-        self.test_file = self.root / "test_build.py"
-        self.test_file.write_text("import unittest\nclass Build(unittest.TestCase):\n"
-                                  "    def test_build(self): self.assertEqual(3 * 7, 21)\n", encoding="utf8")
+class NamedVerificationTests(ProjectCheckFixture):
 
     async def test_named_verification_requires_a_real_success_after_the_last_change(self):
         test = f'<tf-bash id="1" cmd="{self.cmd}" />'
@@ -89,6 +84,38 @@ class NamedVerificationTests(DecisionFixture):
                 self.assertEqual(self.answer(), FIXED)
                 self.assertEqual(agent.context.records[0].exit_code, 0)
 
+    async def test_a_real_run_precedes_the_report_even_after_a_checkpoint_without_a_plan(self):
+        task = (f"命令行、测试与使用文档一起交付。请实际运行 `{self.cmd}` 验收。"
+                "最后告诉我交付了什么、通过了哪些验证、还有哪些限制。")
+        full = "测试通过。限制是只验证了本地。"
+        a = await self.setup_agent([WRITE + "先检查，稍后补文档。"], max_run_turns=1)
+        await a.run(task)
+        self.assertIn(self.cmd, a.unfinished_request()["missing"])
+        self.assertNotIn("交付说明", a.unfinished_request()["missing"])
+        a.compact(force=True)
+        b = await self.setup_agent(["接下来验证。"], ["现在验证。"],
+                                   [f'<tf-bash id="3" cmd="{self.cmd}"/>'], [full])
+        b.load_snapshot(a.to_snapshot())
+        await b.run("继续。")
+        self.assertEqual(self.answer(), full)
+        self.assertEqual(b.last_answer, full)
+        self.assertEqual([r.tool for r in b.context.records], ["write", "recall", "bash"])
+        self.assertEqual(b.context.records[1].ref, "request:1:receipts")
+        self.assertIn(task, str(self.bodies[-1]))
+        self.assertEqual(b.context.records[-1].exit_code, 0)
+
+    async def test_emphasis_on_running_does_not_turn_quotations_or_reproduction_into_checks(self):
+        for prefix, suffix, enforce in (
+                ("请务必执行", "进行验证", True), ("修好后实际运行", "验收", True),
+                ("Please actually run", "to verify", True),
+                ("不用实际运行", "验收", False), ("先实际运行", "复现报错", False),
+                ("Explain how to actually run", "to verify", False)):
+            with self.subTest(prefix=prefix):
+                a = await self.setup_agent([SUCCESS], [f'<tf-bash id="1" cmd="{self.cmd}"/>'], [FIXED])
+                await a.run(f"{prefix} `{self.cmd}` {suffix}。")
+                self.assertEqual(a.last_answer, FIXED if enforce else SUCCESS)
+                self.assertEqual(len(a.context.records), int(enforce))
+
     async def test_generator_after_a_test_invalidates_the_earlier_result(self):
         cmd = f'<tf-bash id="1" cmd="{self.cmd}"/>'
         generator = '<tf-python id="2">from pathlib import Path\nPath("v.py").write_bytes(b"value = 3")</tf-python>'
@@ -123,6 +150,122 @@ class NamedVerificationTests(DecisionFixture):
                 await b.run("继续。")
                 self.assertEqual(b.last_answer, SUCCESS if cmd == self.cmd else FIXED)
                 self.assertEqual(len(b.context.records), 1 if cmd == self.cmd else 2)
+
+    async def test_clipped_argv_witness_preserves_equivalence_and_refusal_without_replaying(self):
+        for denied in (True, False):
+            with self.subTest(denied=denied):
+                security = {"approval_mode": "request_all"}
+                call = f'<tf-bash id="1" cmd="&quot;{self.python}&quot;  -B -m unittest -q 2>&1"/>'
+                a = await self.setup_agent([call], max_run_turns=1, security=security)
+                a.approval_handler = AsyncMock(return_value=not denied)
+                await a.run(f"Run `{self.cmd}` to verify.")
+                a.context.compact_history(payload_budget=0)
+                self.assertNotIn("unittest", a.context.records[0].cmd)
+                b = await self.setup_agent(["Done."], ["Again."], security=security)
+                b.approval_handler = AsyncMock(return_value=True)
+                b.load_snapshot(a.to_snapshot())
+                b.compact(force=True)
+                await b.run("Continue.")
+                self.assertEqual(b.stopped_reason, "delivery_verification_failed" if denied else "completed")
+                self.assertEqual(len(self.bodies), 1)
+                b.approval_handler.assert_not_called()
+
+    async def test_clipping_a_test_or_version_probe_does_not_make_it_a_custom_runner(self):
+        for i, cmd in enumerate((self.python + " -V", self.cmd)):
+            with self.subTest(cmd=cmd):
+                test = f'<tf-bash id="1" cmd="{cmd}"/>'
+                a = await self.setup_agent([test], [WRITE.replace("ok.txt", f"v{i}.txt")], max_run_turns=2)
+                await a.run("Edit and run tests.")
+                a.context.compact_history(payload_budget=0)
+                b = await self.setup_agent(["All tests passed."], ["No current test result."])
+                b.load_snapshot(a.to_snapshot())
+                await b.run("Continue.")
+                self.assertEqual(b.last_answer, "No current test result.")
+
+    async def test_a_refused_script_outlives_the_receipt_and_payload_limits(self):
+        config = dict(auto_verify_runnable_artifacts=True, security={"approval_mode": "request_all"})
+        write = '<tf-write id="1" path="job.py">print(42)</tf-write>'
+        call = f'<tf-bash id="2" cmd="{self.python} -B job.py"/>'
+        a = await self.setup_agent([write + call], max_run_turns=1, **config)
+        a.approval_handler = AsyncMock(return_value=False)
+        await a.run("Write and run the script.")
+        self.retire_with_read_batch(a, output="data" * 150)
+        b = await self.setup_agent(["Not executed."], ["Redundant."], **config)
+        b.load_snapshot(a.to_snapshot())
+        await b.run("Continue.")
+        self.assertEqual(b.stopped_reason, "delivery_verification_failed")
+        self.assertIn("脚本运行未获批准", b.last_error)
+        self.assertEqual(len(self.bodies), 1)
+
+    async def test_retiring_a_long_read_batch_keeps_only_the_current_test_and_its_counterevidence(self):
+        check = f'<tf-bash id="1" cmd="{self.cmd}"/>'
+        task = f"Run `{self.cmd}` to verify."
+        for change in ("none", "write", "process", "denied", "reread"):
+            with self.subTest(change=change):
+                steps = [[check]]
+                if change == "write":
+                    steps += [[WRITE]]
+                if change == "process":
+                    steps += [['<tf-python id="2">print("after")</tf-python>']]
+                if change == "denied":
+                    steps += [[check.replace('"1"', '"2"')]]
+                if change == "reread":
+                    steps = [['<tf-read id="4" path="build.log"/>'], [check], ['<tf-read id="5" path="build.log"/>']]
+                def peer(event):
+                    if change == "reread" and event["type"] == "tool_completed" and event["id"] == "1":
+                        self.log.write_bytes(b"changed by peer")
+                a = await self.setup_agent(*steps, max_run_turns=len(steps), on_event=peer,
+                                           security={"approval_mode": "request_all"} if change == "denied" else {})
+                if change == "denied":
+                    a.approval_handler = AsyncMock(side_effect=[True, False])
+                await a.run(task)
+                # A cited pass survives the normal window independently of later changes.
+                if change != "none":
+                    a.task_plan = plan("completed", ["1"])
+                self.retire_with_read_batch(a)
+                self.assertGreaterEqual(a.context.archived_records, 104)
+                b = await self.setup_agent([SUCCESS], [check.replace('"1"', '"5000"')], [FIXED])
+                b.load_snapshot(a.to_snapshot())
+                await b.run("继续。")
+                if change == "denied":
+                    self.assertEqual(b.stopped_reason, "delivery_verification_failed")
+                    self.assertEqual(len(self.bodies), 1)
+                else:
+                    self.assertEqual(b.last_answer, SUCCESS if change == "none" else FIXED)
+                self.assertLessEqual(len(b.context.records), 4099)
+
+    async def test_compaction_after_loading_a_stopped_assignment_does_not_drop_its_confirmation(self):
+        a = await self.setup_agent([f'<tf-bash id="1" cmd="{self.cmd}"/>'], max_run_turns=1)
+        await a.run(f"Run `{self.cmd}` to verify.")
+        self.retire_with_read_batch(a)
+        b = await self.setup_agent(["Verified."], ["Needless repeat."])
+        b.load_snapshot(a.to_snapshot())
+        b.compact(force=True)
+        await b.run("Continue.")
+        self.assertEqual(b.last_answer, "Verified.")
+        self.assertEqual(len(self.bodies), 1)
+
+    async def test_reopening_a_long_assignment_keeps_the_self_chosen_failure_and_the_plan_owner(self):
+        test = f'<tf-bash id="3" cmd="{self.cmd} nonexistent_test_module"/>'
+        a = await self.setup_agent([WRITE + test], max_run_turns=1)
+        await a.run("Prepare and verify locally.")
+        self.retire_with_read_batch(a, output="a" * 600)
+        self.assertNotIn("unittest", a.context.original_receipt("3").cmd)
+        b = await self.setup_agent(["All tests passed."], ["One import failed."])
+        b.load_snapshot(a.to_snapshot())
+        await b.run("Continue.")
+        self.assertEqual(b.last_answer, "One import failed.")
+        self.assertIn("receipt:2", str(self.bodies[-1]["messages"][-1]))
+
+        c = await self.setup_agent([tag(1, "update_plan", plan())], max_run_turns=1)
+        await c.run("Finish the draft.")
+        self.retire_with_read_batch(c)
+        done = '<tf-touch id="5000" path="draft"/>' + tag(5001, "update_plan", plan("completed", ["5000"])).rstrip() + "Done."
+        d = await self.setup_agent(["Soon."], [done])
+        d.load_snapshot(c.to_snapshot())
+        await d.run("Continue.")
+        self.assertEqual(d.last_answer, "Done.")
+        self.assertTrue((self.root / "draft").is_file())
 
     async def test_inspection_after_a_batch_check_keeps_its_receipt_only_for_the_same_files(self):
         (self.root / "raw").mkdir()
@@ -212,6 +355,359 @@ class NamedVerificationTests(DecisionFixture):
                 self.assertEqual(target.read_bytes(), b"another")
                 self.assertEqual(self.answer(), "")
 
+    async def test_all_checks_must_follow_the_change_notice_even_when_resuming(self):
+        def drift(event):
+            if event["type"] == "tool_completed" and event["id"] == "4":
+                self.out.write_bytes(b"v2")
+        check1 = f'<tf-bash id="3" cmd="{self.python} -V"/>'
+        check2 = f'<tf-bash id="4" cmd="{self.cmd}"/>'
+        a = await self.setup_agent([WRITE + check1 + check2], ["Ready."],
+                                   [check1.replace('"3"', '"5"')], max_run_turns=3, on_event=drift)
+        await a.run(f"运行 `{self.python} -V` 验收。运行 `{self.cmd}` 验收。")
+        self.assertEqual(a.stopped_reason, "max_run_turns")
+        self.assertEqual([r.id for r in a.context.records], ["2", "3", "4", "5"])
+        a.compact(force=True)
+        b = await self.setup_agent(["Not yet verified."], [check2.replace('"4"', '"6"')], [FIXED])
+        b.load_snapshot(a.to_snapshot())
+        await b.run("继续。")
+        self.assertEqual(self.answer(), FIXED)
+        missing = self.bodies[1]["messages"][-1]["content"]
+        self.assertIn(self.cmd, missing)
+        self.assertNotIn(self.python + " -V", missing)
+        self.assertEqual([r.id for r in b.context.records], ["2", "3", "4", "5", "6"])
+
+    async def test_returning_to_pre_generator_bytes_cannot_reuse_the_generated_version_pass(self):
+        (self.root / "verify.py").write_text(
+            "from pathlib import Path\nassert Path('ok.txt').read_bytes() == b'generated'\n", encoding="utf8")
+        cmd = self.python + " -B verify.py"
+        gen = ('<tf-python id="3">from pathlib import Path\n'
+               'Path("ok.txt").write_bytes(b"generated")</tf-python>')
+        check = f'<tf-bash id="4" cmd="{cmd}"/>'
+        a = await self.setup_agent([WRITE + gen], [check], max_run_turns=2)
+        await a.run(f"Ensure `{cmd}` passes.")
+        self.assertEqual(a.context.records[-1].exit_code, 0)
+        self.out.write_bytes(b"passed")
+        b = await self.setup_agent([SUCCESS], [check.replace('"4"', '"5"')], ["Tests failed."], ["Failed again."])
+        b.load_snapshot(a.to_snapshot())
+        await b.run("Continue.")
+        self.assertNotIn(SUCCESS, self.answer())
+        self.assertIsNone(b.last_answer)
+        self.assertIn("exit_code=1", b.last_error)
+        self.assertEqual([r.exit_code for r in b.context.records if r.tool == "bash"], [0, 1])
+
+    async def test_complete_project_check_can_confirm_a_copied_and_retired_intermediate(self):
+        # Record a historical operation only. No cleanup command is ever executed.
+        for case in ("refactor", "no_command", "named", "unrelated", "no_test", "unconfirmed", "lost_copy",
+                     "compacted", "out_of_order", "custom", "scripts"):
+            with self.subTest(case=case):
+                old = f"{case}.py"
+                new = f"{case}/__init__.py"
+                original = self.root / old
+                build = (f'<tf-write id="1" path="{old}">V = 1</tf-write>'
+                         f'<tf-copy id="2" path="{old}" dest="{new}"/>')
+                task = "Keep " + old + " as an output." if case == "named" else "Deliver the package."
+                test = self.cmd
+                if case == "custom":
+                    test = self.python + " -B verify.py"
+                    (self.root / "verify.py").write_text("import custom\nassert custom.V == 2\n", encoding="utf8")
+                    task += f" Run `{test}` to verify."
+                a = await self.setup_agent([build], max_run_turns=1, auto_verify_runnable_artifacts=case == "scripts")
+                await a.run(task)
+                original.rename(self.root / (case + ".saved"))
+                if case != "no_command":
+                    target = old if case != "unrelated" else "different.py"
+                    cmd = ("del " if os.name == "nt" else "rm ") + target
+                    a.context.current_request = "request:1"
+                    a.context.record(Command("3", "bash", cmd=cmd),
+                                     ExecutionResult(case != "unconfirmed", "bash",
+                                                     exit_code=1 if case == "unconfirmed" else 0))
+                    a.context.records[-1].injected = 1
+                    a._scope.generator_ran = True
+                    if case == "out_of_order":
+                        a.context.records[-2:] = reversed(a.context.records[-2:])
+                steps = [[f'<tf-edit id="4" path="{new}"><old>V = 1</old><new>V = 2</new></tf-edit>']]
+                if case == "lost_copy":
+                    (self.root / new).rename(self.root / "other.saved")
+                    steps = []
+                if case != "no_test":
+                    steps.append([f'<tf-bash id="5" cmd="{test}"/>'])
+                if case == "scripts":
+                    before = await self.setup_agent(*steps, max_run_turns=len(steps), auto_verify_runnable_artifacts=True)
+                    before.load_snapshot(a.to_snapshot())
+                    await before.run("Continue.")
+                    self.assertNotIn(original, before._delivery.pending_scripts(before.executor))
+                    self.assertIn(self.root / new, before._delivery.pending_scripts(before.executor))
+                    continue
+                if case == "compacted":
+                    before = await self.setup_agent(*steps, max_run_turns=len(steps))
+                    before.load_snapshot(a.to_snapshot())
+                    await before.run("Continue.")
+                    self.assertEqual(before.context.records[-1].exit_code, 0)
+                    self.retire_with_read_batch(before)
+                    self.assertNotIn("3", {r.id for r in before.context.records})
+                    a, steps = before, []
+                b = await self.setup_agent(*steps, ["Done."], ["Still done."], max_auto_continues=1)
+                b.load_snapshot(a.to_snapshot())
+                await b.run("Continue.")
+                if case in ("refactor", "compacted", "custom"):
+                    self.assertEqual(b.last_answer, "Done.")
+                    self.assertFalse(original.exists())
+                    self.assertEqual((self.root / new).read_text(), "V = 2")
+                    self.assertEqual(b.context.original_receipt("5").exit_code, 0)
+                else:
+                    self.assertIsNone(b.last_answer)
+                    self.assertIn("missing", b.last_error)
+
+    async def test_a_successful_generator_rename_follows_a_tested_new_file_across_reload(self):
+        write = '<tf-write id="1" path="pkg/init.py">VALUE = 1</tf-write>'
+        rename = '<tf-python id="2">import os; os.replace("pkg/init.py", "pkg/__init__.py")</tf-python>'
+        a = await self.setup_agent([write + rename], max_run_turns=1)
+        await a.run("修复项目，跑一下测试。")
+        self.assertEqual([r.status for r in a.context.records], ["success", "success"])
+        a.compact(force=True)
+        b = await self.setup_agent([f'<tf-bash id="3" cmd="{self.cmd}"/>'], ["测试通过。"],
+                                   max_auto_continues=0)
+        b.load_snapshot(a.to_snapshot())
+        await b.run("继续。")
+        self.assertEqual(b.last_answer, "测试通过。")
+        self.assertEqual((self.root / 'pkg/__init__.py').read_bytes(), b"VALUE = 1")
+        self.assertFalse((self.root / 'pkg/init.py').exists())
+        self.assertEqual([r.tool for r in b.context.records], ["write", "python", "bash"])
+        self.assertEqual(await b.executor.changed_outputs(b._delivery.revisions), [])
+        (self.root / 'pkg/init.py').write_text("new draft")
+        self.assertEqual((await b.executor.changed_outputs(b._delivery.revisions))[0]["status"], "changed")
+
+    async def test_a_move_is_not_evidence_of_deletion_or_an_unchecked_replacement(self):
+        for case in ("named", "unverified", "failed", "unrelated", "external", "rewritten", "occupied", "other-root"):
+            with self.subTest(case=case):
+                old = f"{case}/draft.txt"
+                new = f"{case}/ready.txt"
+                src, dst = self.root / old, self.root / new
+                src.parent.mkdir()
+                if case == "occupied":
+                    dst.write_text('unrelated')
+                def peer(e):
+                    if case == "external" and e["type"] == "tool_completed" and e["id"] == "1":
+                        src.rename(dst)
+                script = f'import os; os.replace("{old}", "{new}")'
+                if case == "failed":
+                    script += "; raise ValueError()"
+                if case == "unrelated":
+                    script = f'import os; os.mkdir("{case}/nested"); os.rename("{old}", "{case}/nested/kept.txt")'
+                if case == "rewritten":
+                    script += f'; open("{new}", "w").write("different")'
+                if case == "external":
+                    script = "print(1)"
+                write = WRITE.replace('"2"', '"1"').replace("ok.txt", old)
+                steps = [[write + f'<tf-python id="2">{script}</tf-python>']]
+                if case != "unverified":
+                    if case == "other-root":
+                        (self.root / 'child').mkdir()
+                        (self.root / 'child/test_build.py').write_bytes(self.test_file.read_bytes())
+                        steps.append([f'<tf-bash id="3" cwd="child" cmd="{self.cmd}"/>'])
+                    else:
+                        steps.append([f'<tf-bash id="3" cmd="{self.cmd}"/>'])
+                a = await self.setup_agent(*steps, ["Tests passed."], on_event=peer, max_auto_continues=0)
+                await a.run((f"Keep {old}. " if case == "named" else "") + "Update the package and run the tests.")
+                self.assertIsNone(a.last_answer)
+                self.assertIn("missing", a.last_error)
+
+    async def test_root_tests_recheck_the_announced_script_revision_without_granting_a_read(self):
+        overwrite = '<tf-python id="3">from pathlib import Path; Path("ok.txt").write_text("generated")</tf-python>'
+        tests = f'<tf-bash id="4" cmd="{self.cmd}"/>'
+        a = await self.setup_agent([WRITE + overwrite], [tests], ["Tests passed."],
+                                   [tests.replace('"4"', '"5"')], ["Rechecked."])
+        await a.run("Check the software and run the tests.")
+        self.assertEqual(a.last_answer, "Rechecked.")
+        self.assertEqual([r.exit_code for r in a.context.records if r.tool == "bash"], [0, 0])
+        self.assertIn("ok.txt", str(self.bodies[-2]))
+        self.assertFalse((await a.executor.execute(Command("6", "write", path="ok.txt", content="wrong"))).success)
+        self.assertEqual(self.out.read_text(), "generated")
+
+    async def test_confirming_a_move_and_a_separate_generated_edit_requires_fresh_root_tests(self):
+        files = WRITE + '<tf-write id="3" path="pkg/init.py">V = 1</tf-write>'
+        run = ('<tf-python id="4">from pathlib import Path\n'
+               'Path("pkg/init.py").rename("pkg/__init__.py")\n'
+               'Path("ok.txt").write_text("formatted")</tf-python>')
+        check = f'<tf-bash id="5" cmd="{self.cmd}"/>'
+        a = await self.setup_agent([files + run], [check], ["Ready."], [check.replace('"5"', '"6"')], ["Verified."])
+        await a.run("Fix the package and run the tests.")
+        self.assertEqual(a.last_answer, "Verified.")
+        self.assertEqual(self.out.read_text(), "formatted")
+        self.assertEqual(await a.executor.changed_outputs(a._delivery.revisions), [])
+        self.assertEqual([r.exit_code for r in a.context.records if r.tool=="bash"], [0, 0])
+
+    async def test_root_targeted_unittest_cannot_retire_a_renamed_package(self):
+        build = ('<tf-write id="1" path="pkg/init.py">OK = True</tf-write>'
+                 '<tf-python id="2">import os; os.rename("pkg/init.py", "pkg/__init__.py")</tf-python>')
+        test = f'<tf-bash id="3" cmd="{self.cmd} test_build"/>'
+        a = await self.setup_agent([build], [test], ["All tests passed."], max_auto_continues=0)
+        await a.run("Fix the package and run the tests.")
+        self.assertEqual(a.context.records[-1].exit_code, 0)
+        self.assertIsNone(a.last_answer)
+        self.assertIn("missing", a.last_error)
+
+    async def test_recreating_a_renamed_file_with_identical_bytes_requires_new_evidence(self):
+        for case in ("write", "read", "partial", "replay", "test"):
+            with self.subTest(case=case):
+                a = await self.setup_agent()
+                a._scope.tests_requested = True
+                old = f"{case}/draft.txt"
+                path = self.root / old
+                original = Command("1", "write", path=old, content="hello")
+                self.assertTrue((await a._execute_command(original)).success)
+                move = f'import os; os.rename("{old}", "{case}/ready.txt")'
+                self.assertTrue((await a._execute_command(Command("2", "python", cmd=move))).success)
+                self.assertIn(path, a._delivery.review)
+                path.write_bytes(b"hello")
+                if case == "write":
+                    step = Command("3", "write", path=old, content="hello")
+                elif case == "test":
+                    step = Command("3", "bash", cmd=self.cmd)
+                elif case == "replay":
+                    step = original
+                else:
+                    step = Command("3", "read", path=old, limit=2 if case == "partial" else None)
+                self.assertTrue((await a._execute_command(step)).success)
+                path.rename(self.root / f"{case}.saved")
+                self.assertTrue((await a._execute_command(Command("4", "bash", cmd=self.cmd))).success)
+                changes = await a.executor.changed_outputs(a._delivery.revisions)
+                self.assertEqual([(c["path"], c["status"]) for c in changes], [(old, "missing")])
+
+    async def test_cancellation_during_rename_observation_preserves_the_completed_process(self):
+        a = await self.setup_agent()
+        a._scope.tests_requested = True
+        await a._execute_command(Command("1", "write", path="draft.txt", content="ok"))
+        started, proceed = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        observe = a.executor.renamed_outputs
+
+        def blocked(before):
+            loop.call_soon_threadsafe(started.set)
+            if not proceed.wait(timeout=10):
+                raise TimeoutError("rename observation")
+            return observe(before)
+
+        cmd = 'import os; os.rename("draft.txt", "ready.txt"); print("finished")'
+        with patch.object(a.executor, "renamed_outputs", blocked):
+            work = asyncio.create_task(a._execute_command(Command("2", "python", cmd=cmd)))
+            await asyncio.wait_for(started.wait(), timeout=8)
+            work.cancel()
+            proceed.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await work
+        receipt = a.context.records[-1]
+        self.assertEqual((receipt.status, receipt.exit_code, receipt.stdout.strip()), ("success", 0, "finished"))
+        self.assertIn(self.root / "ready.txt", a._scope.revisions)
+        self.assertTrue(a._scope.generator_ran)
+
+    async def test_renamed_output_gets_its_own_checks_without_reading_its_neighbors(self):
+        a = await self.setup_agent(auto_verify_runnable_artifacts=True, delivery_verify=True)
+        a._scope.tests_requested = True
+        await a._execute_command(Command("1", "write", path="draft.txt", content="print(1)"))
+        a._delivery.pending_projects(self.root)
+        script = ('import os; open("config.json","w").close(); '
+                  'os.rename("draft.txt", "ready.py")')
+        result = await a._execute_command(Command("2", "python", cmd=script))
+        self.assertEqual(result.exit_code, 0)
+        ready = self.root / "ready.py"
+        self.assertEqual(set(a._delivery.pending_scripts(a.executor)), {ready})
+        self.assertEqual(a._scope.builds, {ready: "pending"})
+        self.assertEqual(set(a._scope.revisions), {self.root / "draft.txt", ready})
+        self.assertFalse((await a.executor.execute(Command("3", "write", path="ready.py", content="bad"))).success)
+
+    async def test_targeted_or_script_arguments_cannot_attest_to_a_project_rename(self):
+        a = await self.setup_agent()
+        a._scope.tests_requested = True
+        await a._execute_command(Command("1", "write", path="draft.txt", content="ok"))
+        move = 'import os; os.rename("draft.txt", "ready.txt")'
+        await a._execute_command(Command("2", "python", cmd=move))
+        draft = self.root / "draft.txt"
+        proof = a._delivery
+        versions, review = proof.revisions.copy(), proof.review.copy()
+        result = ExecutionResult(True, "bash", exit_code=0)
+        selected = ('pytest tests/test_one.py -q', 'python -m pytest -k small',
+                    'node --test smoke.test.js', 'node app.js --test', 'npm test -- one',
+                    'go test ./pkg', 'python probe.py -m unittest', 'python -c "print(1)" -m unittest')
+        suites = ("pytest -q", "python -B -m pytest -q", "npm test", "node --test", "go test ./...",
+                  "node --no-warnings --test", "node --experimental-strip-types --test",
+                  "python -X utf8 -m pytest", "python -W default -m unittest discover", "pytest -vv",
+                  "mvn clean test", "cargo test --workspace", "go test -v ./...")
+        for cmd in selected + suites:
+            with self.subTest(cmd=cmd):
+                proof.revisions.update(versions)
+                proof.review.update(review)
+                inputs = await proof.before_check(a.executor, {"cmd": cmd})
+                if inputs:
+                    proof.checked("3", inputs, result, a.context.records, a.conversation)
+                self.assertEqual(draft in proof.review, cmd in selected)
+        self.assertEqual(await a.executor.changed_outputs(proof.revisions), [])
+
+    async def test_a_new_protected_name_is_never_adopted_as_a_move(self):
+        a = await self.setup_agent()
+        a._scope.tests_requested = True
+        await a._execute_command(Command("1", "write", path="draft.txt", content="ok"))
+        result = await a._execute_command(Command("2", "python", cmd='import os; os.rename("draft.txt", ".env")'))
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(set(a._delivery.revisions), {self.root / "draft.txt"})
+        self.assertFalse(a._delivery.review)
+
+    async def test_a_resolved_batch_still_requires_all_original_names(self):
+        a = await self.setup_agent()
+        a._scope.tests_requested = True
+        await a._execute_command(Command("1", "write", path="draft.txt", content="ok"))
+        self.assertTrue(a._delivery.possible_renames())
+        a._scope.batch = ({"request:1"}, {self.root / "in", self.root / "out"})
+        a._delivery.cohort = {str(self.root / "out/draft.txt"): str(self.root / "in/draft.txt")}
+        self.assertEqual(a._delivery.possible_renames(), {})
+
+    async def test_a_case_preserving_mount_has_one_baseline_for_recheck_and_reread(self):
+        target = self.root / "RateCard.txt"
+        alias = self.root / "ratecard.txt"
+        if not self.test_file.with_name("TEST_BUILD.PY").exists():
+            self.skipTest("case-sensitive filesystem")
+        def peer(event):
+            if event["type"] == "tool_completed" and event["id"] == "3":
+                target.write_bytes(b"new")
+        test = f'<tf-bash id="3" cmd="{self.cmd}"/>'
+        a = await self.setup_agent([WRITE.replace("ok.txt", target.name) + test], ["Done."],
+                                   [test.replace('"3"', '"4"')], max_run_turns=3, on_event=peer)
+        await a.run(f"Ensure `{self.cmd}` passes.")
+        snap = a.to_snapshot()
+        self.assertEqual(len(snap["delivery"]["outputs"]), 1)
+        b = await self.setup_agent([f'<tf-read id="5" path="{alias.name}"/>'], [FIXED])
+        b.load_snapshot(snap)
+        await b.run("Continue.")
+        self.assertEqual(b.last_answer, FIXED)
+        self.assertEqual([r.exit_code for r in b.context.records if r.tool == "bash"], [0, 0])
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.lower() == alias.name], [target.name])
+
+    async def test_only_a_subprojects_own_outputs_are_sampled_for_its_tests(self):
+        (self.root / 'pkg').mkdir()
+        (self.root / 'pkg/test_build.py').write_bytes(self.test_file.read_bytes())
+        both = WRITE + WRITE.replace("ok.txt", "pkg/file").replace('"2"', '"3"')
+        a = await self.setup_agent([both + '<tf-python id="4">print(1)</tf-python>'],
+                                   [f'<tf-bash id="5" cwd="pkg" cmd="{self.cmd}"/>'], ["Tests passed."])
+        with patch.object(a.executor, "capture_revisions", wraps=a.executor.capture_revisions) as capture:
+            await a.run("Update. Verify pkg.")
+        self.assertEqual(a.last_answer, "Tests passed.")
+        self.assertEqual(len(capture.call_args_list), 1)
+        self.assertEqual([a.executor.write_key(p) for p in capture.call_args.args[0]], [a.executor.write_key("pkg/file")])
+
+    async def test_the_checkpoint_shares_current_versions_and_releases_obsolete_test_inputs(self):
+        check = f'<tf-bash id="3" cmd="{self.cmd}"/>'
+        a = await self.setup_agent([WRITE + check], max_run_turns=1)
+        await a.run(f"Run `{self.cmd}` to verify.")
+        snapshot = a.to_snapshot()
+        tested, = snapshot["delivery"]["tested"].values()
+        self.assertEqual(tested["delta"], {})
+        b = await self.setup_agent([WRITE.replace("ok.txt", "note").replace('"2"', '"4"')], max_run_turns=1)
+        b.load_snapshot(snapshot)
+        await b.run("Continue.")
+        self.assertNotIn("tested", b.to_snapshot()["delivery"])
+        self.assertEqual(b.context.original_receipt("3").exit_code, 0)
+        self.assertEqual(tested["delta"], {})
+
     async def test_a_reread_cannot_move_a_test_pass_to_a_new_file_version(self):
         def peer(event):
             if event["type"] == "tool_completed" and event["id"] == "3":
@@ -233,6 +729,46 @@ class NamedVerificationTests(DecisionFixture):
         await agent.run(f"Ensure `{self.cmd}` passes.")
         self.assertEqual(agent.last_answer, SUCCESS)
         self.assertEqual([r.tool for r in agent.context.records], ["write", "python", "bash", "read"])
+
+    async def test_checked_inputs_follow_the_run_across_checkpoint_and_retirement(self):
+        for name, process, changed, retire in (("same", True, False, False), ("changed", True, True, True),
+                                               ("direct", False, True, True)):
+            with self.subTest(name=name):
+                path = self.root / (name + ".txt")
+                gen = ('<tf-python id="3">from pathlib import Path\n'
+                       f'Path("{path.name}").write_text("generated")</tf-python>') if process else ""
+                check = f'<tf-bash id="4" cmd="{self.cmd}"/>'
+                a = await self.setup_agent([WRITE.replace("ok.txt", path.name) + gen], [check], max_run_turns=2)
+                await a.run(f"Ensure `{self.cmd}` passes.")
+                if retire:
+                    self.retire_with_read_batch(a)
+                if changed:
+                    path.write_bytes(b"changed by peer")
+                read = f'<tf-read id="5000" path="{path.name}"/>'
+                b = await self.setup_agent([read], [SUCCESS], [check.replace('"4"', '"5001"')], [FIXED])
+                b.load_snapshot(a.to_snapshot())
+                await b.run("Continue.")
+                self.assertEqual(b.last_answer, FIXED if changed else SUCCESS)
+                self.assertEqual([e["id"] for e in self.events if e["type"] == "tool_started" and e["tool"] == "bash"],
+                                 ["5001"] if changed else [])
+                self.assertEqual(b.context.original_receipt("5001" if changed else "4").exit_code, 0)
+
+    async def test_restoring_a_verified_batch_does_not_force_a_repeat_after_inspection(self):
+        (self.root / "raw").mkdir()
+        (self.root / "raw/source.txt").write_bytes(b"sample")
+        copy = '<tf-copy id="1" path="raw/source.txt" dest="out/source.txt"/>'
+        check = f'<tf-bash id="2" cmd="{self.cmd}"/>'
+        task = f"为 raw/ 的每个文件在 out/ 生成同名文件。最终只交付 out/。确保 `{self.cmd}` 通过。"
+        a = await self.setup_agent([copy + check], max_run_turns=1)
+        await a.run(task)
+        snap = a.to_snapshot()
+        self.assertNotIn(self.cmd, json.dumps(snap["delivery"]))
+        b = await self.setup_agent(['<tf-python id="3">print(42)</tf-python>'], [SUCCESS])
+        b.load_snapshot(snap)
+        await b.run("Continue.")
+        self.assertEqual(b.last_answer, SUCCESS)
+        self.assertEqual([r.id for r in b.context.records], ["1", "2", "3"])
+        self.assertNotIn("tested", b.to_snapshot().get("delivery", {}))
 
     async def test_edit_supersedes_a_pending_observation_even_if_old_bytes_return(self):
         def peer(event):
@@ -587,6 +1123,39 @@ class DeliveryReceiptTests(DecisionFixture):
         self.assertEqual(self.out.read_bytes(), b'passed')
         self.assertEqual(len(self.bodies), 3)
 
+    async def test_cancelled_older_request_cannot_erase_a_later_frozen_input_on_resume(self):
+        self.out.write_bytes(b'draft')
+        cmd = """<tf-python id="1">from pathlib import Path
+Path("ok.txt").write_bytes(b'early')</tf-python>"""
+        a = await self.setup_agent(["Starting."], [cmd], max_run_turns=2)
+        a.steering_source = steering("取消原任务，不要修改 ok.txt，运行生成器。")
+        await a.run("创建 other.txt。")
+        state = a.to_snapshot()
+        self.assertTrue(state["delivery"]["frozen"])
+        b = await self.setup_agent(["Done."])
+        b.load_snapshot(state)
+        await b.run("继续。")
+        self.assertEqual(b.stopped_reason, "delivery_verification_failed")
+        self.assertIn("ok.txt", b.last_error)
+        self.assertIsNone(b.last_answer)
+        self.assertEqual(self.answer(), "")
+
+    async def test_post_correction_output_version_survives_a_status_question(self):
+        a = await self.setup_agent(["Starting."], [WRITE + '<tf-read id="3" path="build.log"/>'],
+                                   max_run_turns=2)
+        a.steering_source = steering("取消原任务，创建 ok.txt。")
+        await a.run("创建 other.txt。")
+        b = await self.setup_agent(["In progress."])
+        b.load_snapshot(a.to_snapshot())
+        await b.run("进度如何？")
+        self.assertEqual(b.last_answer, "In progress.")
+        self.out.write_bytes(b"peer")
+        c = await self.setup_agent(["Done."], ['<tf-read id="4" path="ok.txt"/>'], [FIXED])
+        c.load_snapshot(b.to_snapshot())
+        await c.run("继续。")
+        self.assertEqual(self.answer(), FIXED)
+        self.assertEqual(self.out.read_bytes(), b"peer")
+
     async def test_an_interrupted_generator_cannot_lose_its_pre_run_baseline(self):
         self.out.write_bytes(b'draft')
         cmd = """<tf-python id="1">from pathlib import Path
@@ -707,6 +1276,95 @@ Path("ok.txt").write_bytes(b'early')</tf-python>"""
                 self.assertEqual([r.tool for r in agent.context.records], ["write"])
                 self.assertEqual((self.root / f"{i}.txt").read_bytes(), b'passed')
                 self.assertEqual([m["content"] for m in agent.messages if m.get("_thinkflow_rejected")], [wrong])
+
+    async def test_minor_unit_answer_requires_the_verified_scale_on_both_protocols(self):
+        source = "public static final int LIMIT_FEN = 10400;\npublic static final int OTHER_FEN = 2100;"
+        code = "public static final int LIMIT_FEN = 8325;\npublic static final int OTHER_FEN = 500;"
+        pairs = [dict(old_text=a, new_text=b) for a, b in zip(source.splitlines(), code.splitlines())]
+        for use_native in (False, True):
+            path = "Plan.java"
+            (self.root / path).write_text(source, encoding="utf-8")
+            read = '<tf-read id="1" path="Plan.java"/>'
+            body = "".join("<old>{old_text}</old><new>{new_text}</new>".format(**part) for part in pairs)
+            edit = f'<tf-edit id="2" path="{path}">{body}</tf-edit>'
+            streams = [[read], [edit + "83.25"], ["8325"]]
+            if use_native:
+                streams = [{"tool_calls": [native("read-a", "read", path=path)]},
+                           {"tool_calls": [native("set-a", "edit", path=path, edits=pairs)]},
+                           ["83.25"], ["8325"]]
+            a = await self.setup_agent(*streams, enable_native_tools=use_native)
+            await a.run("把额度改成 83.25 元，手续费改成 5 元。最后只答额度的分值。")
+            self.assertEqual(a.last_answer, "8325")
+            self.assertEqual(self.answer(), "8325")
+            self.assertEqual([r.tool for r in a.context.records], ["read", "edit"])
+            self.assertEqual((self.root / path).read_text(encoding="utf-8"), code)
+
+    async def test_ordinary_unit_conversion_never_selects_an_answer_from_a_sentence(self):
+        for filename, content, user, raw, final in (
+            ("store.json", '{"minCents": 6200}', "Set the minimum to $62. Return only the minimum in cents.", "62", "6200"),
+            ("time.py", "TIMEOUT_MS = 4200", "超时改为 4.2 秒。只答超时，以毫秒为单位。", "4.2", "4200"),
+            ("load.js", "const maxGrams = 14000;", "限重改成 14 公斤。只答限重的克数。", "14", "14000"),
+        ):
+            a = await self.setup_agent([f'<tf-write id="1" path="{filename}">{content}</tf-write>' + raw], [final])
+            await a.run(user)
+            self.assertEqual(self.answer(), final)
+            self.assertEqual([r.tool for r in a.context.records], ["write"])
+
+    async def test_equal_amounts_unrelated_literals_and_calculations_do_not_prove_a_scale(self):
+        for i, (body, task) in enumerate([
+            ('{"totalFen":6400,"feeFen":64}', "限额改为 64 元。只答手续费的分值。"),
+            ('{"total":6400}', "限额改为 64 元。只答手续费的分值。"),
+            ('{"totalFen":6400}', "订单金额 64 元，按计费规则计算折扣。只答折扣的分值。"),
+            ('{"totalFen":6400}', "限额改为 64 元。只答原来的分值。"),
+            ('{"totalFen":6400}', "记录学员成绩。只答竞赛分值。"),
+        ]):
+            a = await self.setup_agent([f'<tf-write id="1" path="p{i}.json">{body}</tf-write>64'])
+            await a.run(task)
+            self.assertEqual(a.last_answer, "64")
+            self.assertEqual(len(self.bodies), 1)
+
+    async def test_explicit_top_level_json_key_uses_only_the_delivered_value(self):
+        for i, (body, task, expected) in enumerate([
+            ('{"编号":"X19","组名":"组1"}', "新建 p0.json。只答 p0.json 的编号。", "X19"),
+            ('{"tag":"west"}', "Create p1.json. Reply with only the tag.", "west"),
+            ('{"组":{"编号":"X19"}}', "新建 p2.json。只答 p2.json 的编号。", "X03"),
+            ('{"编号":"X19","编号":"X20"}', "新建 p3.json。只答 p3.json 的编号。", "X03"),
+            ('{"编号":"X19"}', "新建 p4.json。只答之前的编号。", "X03"),
+        ]):
+            a = await self.setup_agent([f'<tf-write id="1" path="p{i}.json">{body}</tf-write>X03'], [expected])
+            await a.run(task)
+            self.assertEqual(a.last_answer, expected)
+            self.assertEqual([r.tool for r in a.context.records], ["write"])
+
+    async def test_finding_a_different_kind_of_reply_defect_allows_one_independent_fix(self):
+        a = await self.setup_agent(['<tf-write id="1" path="p.json">{"编号":"X19"}</tf-write>编号：X03'],
+                                   ["X03"], ["X19"])
+        await a.run("新建 p.json。只答 p.json 的编号。")
+        self.assertEqual(self.answer(), "X19")
+        self.assertEqual(len(a.context.records), 1)
+        b = await self.setup_agent(['<tf-write id="1" path="fee.py">LIMIT_FEN = 8325</tf-write>83.25'],
+                                   ["8325 分"], ["8325"])
+        await b.run("把额度改成 83.25 元。最后只答额度的分值。")
+        self.assertEqual(b.last_answer, "8325")
+        self.assertEqual(len(b.context.records), 1)
+        c = await self.setup_agent(['<tf-write id="1" path="box.json">{"编号":"X19"}</tf-write>编号：X03'],
+                                   ["X03"], ["编号：X03"], ["X03"])
+        await c.run("新建 box.json。只答 box.json 的编号。")
+        self.assertEqual(c.stopped_reason, "incomplete_response")
+        self.assertEqual(len(self.bodies), 3)
+        self.assertIsNone(c.last_answer)
+
+    async def test_same_minor_amount_anywhere_in_the_verified_output_prevents_a_unit_guess(self):
+        for name, body in (
+            ("nested.json", '{"limitFen":6400,"fees":{"feeFen":64}}'),
+            ("typed.py", "LIMIT_FEN = 6400\nFEE_FEN: int = 64"),
+            ("noted.py", "LIMIT_FEN = 6400\nFEE_FEN = 64  # 手续费"),
+            ("prior.py", "LIMIT_FEN = 6400\nFEE_FEN = 64"),
+        ):
+            a = await self.setup_agent([f'<tf-write id="1" path="{name}">{body}</tf-write>64'])
+            await a.run("限额改为 64 元。只答手续费的分值。")
+            self.assertEqual(a.last_answer, "64")
+            self.assertEqual(len(self.bodies), 1)
 
     async def test_duration_and_unit_answers_must_be_single_numbers(self):
         for task, wrong, right in [

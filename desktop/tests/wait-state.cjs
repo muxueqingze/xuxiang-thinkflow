@@ -2,8 +2,8 @@
 // Check the resolved IPC response in the test process instead.
 const { setTimeout: delay } = require('node:timers/promises');
 
-async function waitForState(page, matches) {
-  const deadline = Date.now() + 15000;
+async function waitForState(page, matches, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
   while (true) {
     const state = await page.evaluate(() => window.thinkflow.request('get_state'));
     if (matches(state)) return state;

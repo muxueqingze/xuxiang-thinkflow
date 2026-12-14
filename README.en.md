@@ -10,7 +10,7 @@ Language: [中文](README.md) | [English](README.en.md)
 
 > Predictable tool calls do not have to interrupt model reasoning.
 
-**Development build 0.13.0-rc.2** · Describe the task once. ThinkFlow checks explicit project milestones before writing, then compares the delivered files, requested verification commands and reply format with the assignment. Resume an interrupted task in the same session with “Continue.” See the [delivery checks](docs/configuration.md#默认交付检查), [10,000-row catalog trial](bench/workflows/README.md#万行清册和分阶段写入) and [candidate notes](docs/unreleased.md) in Chinese.
+**Development build 0.13.0-rc.3** · Describe the task as usual. ThinkFlow tracks explicit milestones separately for each selected subproject. Say “Continue” in the same session to resume with the original assignment, corrections, file versions and verification receipts. See the [delivery checks](docs/configuration.md#默认交付检查), [10,000-row catalog trial](bench/workflows/README.md#万行清册和分阶段写入) and [candidate notes](docs/unreleased.md) in Chinese.
 
 **File edits** · Apply multiple replacements to one file in a single edit. Each match must be unique, observed and disjoint in the original version. A verified search hit supports an exact edit. SDK hosts can bind file conditions to a destination for a single run and check the final reply via `agent.last_answer`. [Examples and SDK extensions (Chinese)](docs/conditional-execution.md)
 

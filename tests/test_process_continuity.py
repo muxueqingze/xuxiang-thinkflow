@@ -20,6 +20,40 @@ from src.usage_tracker import SessionUsage, TurnUsage
 
 
 class CaptureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shell_output_decodes_multibyte_chunks_and_masks_the_archive(self):
+        class Pipe:
+            async def read(self, size):
+                return stream.read(1)
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='tf-encoding-'))).resolve()
+        store = OutputStore(root=root)
+        cases = [('utf-8', 0, '申领清单-𠮷')]
+        if os.name == 'nt':
+            cases.extend([('cp936', 936, '申领清单-北馆'), ('gb18030', 54936, '申领清单-𠮷')])
+        for encoding, page, name in cases:
+            with self.subTest(encoding=encoding):
+                stream = io.BytesIO(f'files\r\n{name}.txt 标记123\r\n'.encode(encoding))
+                capture = OutputCapture(store, 200, ['标记123'])
+                text, truncated = await capture.read(Pipe(), console_page=page)
+                expected = f'files\r\n{name}.txt [REDACTED]\r\n'
+                self.assertEqual((text, truncated), (expected, False))
+                self.assertEqual(store.path_for(capture.ref).read_bytes(), expected.encode())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows cmd stderr')
+    async def test_shell_diagnostics_distinguish_utf8_from_the_active_console_page(self):
+        class Pipe:
+            async def read(self, size):
+                return stream.read(1)
+
+        store = OutputStore(root=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve())
+        for encoding in ('utf-8', 'cp936'):
+            stream = io.BytesIO(("'tail' 不是命令 隐藏123\r\n").encode(encoding))
+            capture = OutputCapture(store, 200, ['隐藏123'])
+            text, truncated = await capture.read(Pipe(), console_page=936, prefer_utf8=True)
+            self.assertFalse(truncated)
+            self.assertEqual(text, "'tail' 不是命令 [REDACTED]\r\n")
+            self.assertEqual(store.path_for(capture.ref).read_bytes(), text.encode())
+
     async def test_small_chunks_keep_exact_unicode_tail_and_full_archive(self):
         class Pipe:
             def __init__(self, data):
@@ -51,6 +85,39 @@ class ProcessReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.agent.close)
         self.archive = self.root / 'outputs'
         self.agent.bind_output_store(self.archive)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows cmd builtin')
+    async def test_missing_pipeline_command_reports_readable_shell_error(self):
+        name = "missing_thinkflow_program"
+        result = await self.agent._execute_command(Command('1', 'bash', cmd=f'echo ok | {name}'))
+        self.assertFalse(result.success)
+        self.assertIn(name, result.stderr)
+        self.assertNotIn("\ufffd", result.stderr)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows cmd builtin')
+    async def test_directory_listing_without_a_python_codepage_alias(self):
+        import ctypes
+        (self.root / 'file.txt').write_bytes(b'sample')
+        with patch.object(ctypes.windll.kernel32, 'GetConsoleOutputCP', return_value=54936):
+            result = await self.agent._execute_command(Command('1', 'bash', cmd='dir /b'))
+        self.assertTrue(result.success, result.error)
+        self.assertIn('file.txt', result.stdout)
+        self.assertEqual(list(self.archive.glob('*.part')), [])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows cmd builtin')
+    async def test_windows_directory_listing_preserves_representable_names(self):
+        import ctypes
+        cp = ctypes.windll.kernel32.GetConsoleOutputCP()
+        name = '申领清单-北馆.txt'
+        try:
+            name.encode("gb18030" if cp == 54936 else f'cp{cp}' if cp else 'oem')
+        except (LookupError, UnicodeEncodeError):
+            self.skipTest('Console code page cannot print this name')
+        (self.root / name).write_bytes(b'sample')
+        result = await self.agent._execute_command(Command('1', 'bash', cmd='dir /b'))
+        self.assertTrue(result.success, result.error)
+        self.assertIn(name, result.stdout)
+        self.assertIn(name, self.agent.context.recall(result.output_refs['stdout']))
 
     async def test_partial_spool_failure_keeps_committed_effect_and_other_channel(self):
         write = _OutputWriter.write

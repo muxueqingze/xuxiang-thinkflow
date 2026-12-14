@@ -236,6 +236,24 @@ class EfficiencyBenchmarkTests(unittest.TestCase):
                 self.assertIsNone(values['max_auto_continues'])
                 self.assertFalse(values['compaction_enabled'])
 
+    def test_cli_resolution_never_crosses_from_a_unix_profile_to_the_windows_npm_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shim = Path(directory) / "claude"
+            shim.touch()
+            native = shim.parent / "node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+            native.parent.mkdir(parents=True)
+            native.touch()
+            with patch('shutil.which', return_value=str(shim)):
+                if os.name == 'nt':
+                    self.assertEqual(claude_executable(), native.resolve())
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Windows"):
+                        claude_executable()
+            if os.name != 'nt':
+                with patch('shutil.which', return_value=str(native)):
+                    with self.assertRaisesRegex(RuntimeError, "Windows"):
+                        claude_executable()
+
     def test_installed_claude_executes_tool_with_only_loopback_mock_provider(self):
         try:
             cli = claude_executable()

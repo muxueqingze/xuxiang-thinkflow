@@ -10,7 +10,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.compaction import COMPACTION_HEADER, CompactionConfig, compact_messages
+from src.compaction import COMPACTION_HEADER, CompactionConfig, compact_messages, estimate_message_chars
 from src.context_budget import estimate_message_tokens, estimate_request_tokens
 from src.conversation import ConversationContext
 from src.agent_loop import AgentConfig, AgentLoop
@@ -140,6 +140,126 @@ class ContextBudgetTests(unittest.TestCase):
                 compacted, stats = compact_messages([old, *batch], config, force=True)
                 self.assertEqual(stats.compacted_messages, 1)
                 self.assertEqual(compacted[1:], batch)
+
+    def test_message_pressure_folds_old_native_batches_but_keeps_pending_feedback(self):
+        user = {"role": "user", "content": "Requested."}
+        calls = [{"id": str(i)} for i in range(4)]
+        batch = [{"role": "assistant", "content": "", "tool_calls": calls},
+                 *({"role": "tool", "tool_call_id": c["id"], "content": "ok"} for c in calls)]
+        end = {"role": "assistant", "content": "Done."}
+        limits = CompactionConfig(max_messages=6, keep_recent_messages=2)
+        for pending in (False, True):
+            history = ConversationContext()
+            history.record_request(0, user["content"], user["content"])
+            if pending:
+                history.hold_feedback(len(batch))
+            result, _ = compact_messages([user, *batch, end], limits, history=history)
+            self.assertEqual(result[-1], end)
+            self.assertIn(user, result)
+            if pending:
+                self.assertEqual(result[-6:-1], batch)
+            else:
+                self.assertLessEqual(len(result), limits.max_messages)
+                self.assertEqual(result[1:], [user, end])
+                self.assertFalse(compact_messages(result, limits, history=history)[1].changed)
+
+    def test_retire_standalone_reasoning_before_summarizing_delivered_file_results(self):
+        history = ConversationContext()
+        history.record_request(0, "Prepare.", "Prepare.")
+        history.record_request(4, "Preserve the ending.", "Preserve the ending.", continuation=True)
+        history.hold_feedback(6)
+        original = [
+            {"role": "user", "content": "Prepare."},
+            {"role": "user", "content": "first\n" + "x" * 900 + " UNIQUE_MIDDLE " + "y" * 900},
+            {"role": "assistant", "content": "", "reasoning_content": "z" * 7000},
+            {"role": "user", "content": "[THINKFLOW RESULTS]\nSuccess receipt:13"},
+            {"role": "user", "content": "Preserve the ending."},
+            {"role": "assistant", "content": "", "reasoning_content": "active" * 100},
+            {"role": "user", "content": "[THINKFLOW RESULTS]\nNew receipt:14"},
+        ]
+        config = CompactionConfig(max_chars=4000, max_summary_chars=500, max_item_chars=150)
+        compacted, stats = compact_messages(original, config, history=history)
+        self.assertEqual(compacted, original[:2] + original[3:])
+        self.assertEqual(len(original[2]["reasoning_content"]), 7000)
+        self.assertLess(stats.after_chars, config.max_chars)
+        self.assertEqual(history.request_positions, {0: "request:1", 3: "request:2"})
+        self.assertEqual(history.pending_feedback_from, 5)
+        self.assertEqual(history.active_inputs, {"request:1":"Prepare.", "request:2":"Preserve the ending."})
+        self.assertFalse(compact_messages(compacted, config, history=history)[1].changed)
+        saved = ConversationContext.from_dict(history.to_dict())
+        self.assertEqual(saved.request_positions, history.request_positions)
+        self.assertEqual(saved.pending_feedback_from, 5)
+
+    def test_oversize_thinking_with_short_prose_retains_prior_reads_and_visible_reply(self):
+        for rejected in (False, True):
+            history = ConversationContext()
+            history.record_request(0, "Build.", "Build.")
+            history.record_request(3, "Continue.", "Continue.", continuation=True)
+            messages = [
+                {"role": "user", "content": "Build."},
+                {"role": "user", "content": "[THINKFLOW RESULTS] receipt:2\n" + "x" * 3200},
+                {"role": "assistant", "content": "Checked inputs.", "reasoning_content": "z" * 8000,
+                 "_thinkflow_rejected": rejected, "_thinkflow_openai_reasoning_source": "endpoint"},
+                {"role": "user", "content": "Continue."},
+                {"role": "user", "content": "pending feedback"},
+            ]
+            history.hold_feedback(4)
+            config = CompactionConfig(max_chars=5000)
+            result, stats = compact_messages(messages, config, history=history)
+            self.assertTrue(stats.changed)
+            self.assertEqual(result, [*messages[:2], {**messages[2], "reasoning_content": ""}, *messages[3:]])
+            self.assertEqual(len(messages[2]["reasoning_content"]), 8000)
+            self.assertEqual(stats.after_chars, estimate_message_chars(result))
+            self.assertEqual(history.request_positions, {0: "request:1", 3: "request:2"})
+            self.assertEqual(history.pending_feedback_from, 4)
+            self.assertFalse(compact_messages(result, config, history=history)[1].changed)
+
+    def test_tool_feedback_survives_short_prose_next_to_the_pressure_boundary(self):
+        for pending in (True, False):
+            history = ConversationContext()
+            messages = [
+                {"role": "user", "content": "Build."},
+                {"role": "user", "content": "[THINKFLOW RESULTS]\n" + "x" * 3200},
+                {"role": "assistant", "content": "Checked.", "reasoning_content": "z" * (4000 if pending else 8000)},
+            ]
+            if pending:
+                messages[-1]["_thinkflow_rejected"] = True
+                history.hold_feedback(3)
+                messages.append({"role": "user", "content": "Check the new version."})
+            view, stats = compact_messages(messages, CompactionConfig(max_chars=5000), history=history)
+            self.assertEqual([m["content"] for m in view], [m["content"] for m in messages])
+            self.assertEqual(view[2], {**messages[2], "reasoning_content": ""})
+            self.assertEqual(history.pending_feedback_from, 3 if pending else None)
+            self.assertLess(stats.after_chars, 5000)
+
+    def test_an_old_private_trace_cannot_be_removed_from_a_call_or_a_signed_message(self):
+        raw = "z" * 6200
+        for paired in ({"role":"assistant", "content":"", "reasoning_content":raw, "_thinkflow_actions":["receipt:2"]},
+                       {"role":"assistant", "content":"", "reasoning_content":raw, "tool_calls":[{"id":"n"}]},
+                       {"role":"assistant", "content":[{"type":"thinking","thinking":raw,"signature":"proof"}]}):
+            last = {"role":"user", "content":"next"}
+            view, _ = compact_messages([{"role":"user","content":"older"}, paired, last],
+                                       CompactionConfig(max_chars=2500))
+            # The original compactor can summarize whole earlier messages, but
+            # must never silently splice their remaining fields into the history.
+            self.assertTrue(view[0]["content"].startswith(COMPACTION_HEADER))
+            self.assertEqual(view[-1], last)
+
+    def test_oversize_trace_before_pending_feedback_keeps_the_actual_specification(self):
+        history = ConversationContext()
+        history.record_request(0, "Complete the project.", "Complete the project.")
+        messages = [
+            {"role": "user", "content": "Complete the project."},
+            {"role": "user", "content": "SPEC " + "a" * 1600 + " required " + "b" * 1600},
+            {"role": "assistant", "reasoning_content": "x" * 14000, "content": ""},
+            {"role": "user", "content": "[THINKFLOW RESULTS]\nreceipt:9 has new output"},
+        ]
+        history.hold_feedback(3)
+        view, stats = compact_messages(messages, CompactionConfig(max_chars=6000), history=history)
+        self.assertEqual(view, messages[:2] + messages[-1:])
+        self.assertEqual(history.pending_feedback_from, 2)
+        self.assertEqual(stats.compacted_messages, 1)
+        self.assertFalse(history.summary)
 
     def test_anthropic_summary_keeps_text_and_tools_without_flattening_thinking(self):
         older_entry = '1. role=assistant | content=old prose with clipped signature-like text'

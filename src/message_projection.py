@@ -33,10 +33,23 @@ def strip_feedback_spans(item: dict) -> dict:
     return item
 
 
+def openai_tool_calls(blocks):
+    return [{'id': b['id'], 'type': 'function', 'function': {
+        'name': b['name'], 'arguments': json.dumps(b['input'], ensure_ascii=False)}}
+        for b in blocks if b.get('type') == 'tool_use']
+
+
+def openai_tool_results(blocks):
+    for b in blocks:
+        if b.get('type') == 'tool_result':
+            yield {'role': 'tool', 'tool_call_id': b['tool_use_id'], 'content': b['content']}
+
+
 def project_messages(messages: list[dict], target_format: str, *, anthropic_source: str | None = None,
                      delivered_reads: set[str] | None = None) -> list[dict]:
     """Project history without editing it. Replay opaque Anthropic blocks only to their source."""
     projected: list[dict] = []
+    result_group = None
     for original in messages:
         if delivered_reads is not None:
             blocks = original.get('content')
@@ -76,11 +89,17 @@ def project_messages(messages: list[dict], target_format: str, *, anthropic_sour
                 # receipt line; retain the entire error body as well as its flag.
                 if header := receipt_header(content):
                     block['is_error'] = header.get('status') != 'success'
-                if projected and projected[-1].get('role') == 'user' and isinstance(projected[-1].get('content'), list) and all(
-                        item.get('type') == 'tool_result' for item in projected[-1]['content']):
-                    projected[-1] = {**projected[-1], 'content': [*projected[-1]['content'], block]}
-                else:
-                    projected.append({'role': 'user', 'content': [block]})
+                # Lists above are detached from persisted history. Validate
+                # the group once, then extend it in constant time per result.
+                if not projected or projected[-1] is not result_group:
+                    last = projected[-1] if projected else {}
+                    if (last.get('role') == 'user' and isinstance(last.get('content'), list)
+                            and all(b.get('type') == 'tool_result' for b in last['content'])):
+                        result_group = last
+                    else:
+                        result_group = {'role': 'user', 'content': []}
+                        projected.append(result_group)
+                result_group['content'].append(block)
                 continue
             if message.get('tool_calls'):
                 blocks = [{'type': 'text', 'text': content}] if isinstance(content, str) and content else []
@@ -105,18 +124,14 @@ def project_messages(messages: list[dict], target_format: str, *, anthropic_sour
             continue
         text_blocks = [block for block in content if block.get('type') == 'text']
         if message['role'] == 'assistant':
-            calls = [{'id': block['id'], 'type': 'function', 'function': {
-                'name': block['name'], 'arguments': json.dumps(block['input'], ensure_ascii=False)}}
-                for block in content if block.get('type') == 'tool_use']
+            calls = openai_tool_calls(content)
             if text_blocks or calls:
                 converted = {'role': 'assistant', 'content': text_blocks or None}
                 if calls:
                     converted['tool_calls'] = calls
                 projected.append(converted)
         else:
-            projected.extend({'role': 'tool', 'tool_call_id': block['tool_use_id'],
-                              'content': block['content']}
-                             for block in content if block.get('type') == 'tool_result')
+            projected.extend(openai_tool_results(content))
             if text_blocks:
                 projected.append({'role': message['role'], 'content': text_blocks})
     return projected

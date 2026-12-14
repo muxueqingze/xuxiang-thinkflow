@@ -4,10 +4,35 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from bench.workflows import rollout
+from bench.workflows import interleaved, rollout
 
 
 class RolloutWorkflowTests(unittest.TestCase):
+    def test_interleaved_releases_keep_siblings_and_answers_independent(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        other = work / "museum"
+        other.mkdir()
+        note = other / "handover.txt"
+        note.write_bytes(b"reserved")
+        for stage, name, count in ((2, "east", 4), (4, "west", 8)):
+            prompt = interleaved.prepare(work, stage)
+            self.assertIn(f"Follow {name}/rollout.md", prompt)
+            self.assertIn(f"to {count} in both", prompt)
+            for p in (work / name).rglob("*.json"):
+                if "clients" in p.parts or "preview" in p.parts:
+                    data = json.loads(p.read_bytes())
+                    if "clients" in data:
+                        data["clients"] = dict.fromkeys(("desktop", "mobile"), count)
+                    else:
+                        data["retries"] = count
+                    p.write_bytes(json.dumps(data).encode())
+            if name == "east":
+                note.write_bytes(b"wrong project")
+            checks = interleaved.grade(work, stage, "4")
+            self.assertEqual(checks["other_projects"], name == "west")
+            self.assertEqual(checks["disk"], name == "west")
+            self.assertEqual(checks["reply"], name == "east")
+
     def test_publication_and_distinct_manifests(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
 

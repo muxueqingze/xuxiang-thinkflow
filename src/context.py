@@ -14,6 +14,7 @@ from typing import Optional
 
 from .context_budget import clip_excerpt
 from .parser import SEARCH_TOOLS, Command, CommandFields, escape_attribute
+from .process_receipts import direct_arguments, evidence_key, shell_facts
 from .recall import RECALL_PAGE_CHARS, primary_output, recall_index
 from .receipt_index import ReceiptIndex, ReceiptLink
 from .executor import ExecutionResult
@@ -72,9 +73,13 @@ class CommandRecord(CommandFields):
     output_revision: str = ""  # Complete bytes written, read or checked by this tool.
     resolved_read: str = ""  # For a unique glob, keep the actual source separate from the requested directory.
     denied: bool | None = None  # Older 126 receipts did not distinguish refusal from a child exit.
+    shell: dict[str, str] = field(default_factory=dict)  # Only after payload clipping.
+    tested_outputs: str = ""
 
     def matches_shell(self, text: str) -> bool:
         """A compacted process receipt still has the original command and cwd fingerprint."""
+        if self.shell:
+            return self.shell["key"] == evidence_key(direct_arguments(text))
         return self.content_hash == _command_hash(Command(self.id, "bash", cmd=text, cwd=self.path))
 
     @property
@@ -181,7 +186,7 @@ class CommandRecord(CommandFields):
     def from_dict(cls, data: dict) -> "CommandRecord":
         if data.get('tool') == 'read' and data.get('offset') == 0 and data.get('limit') == 8000:
             data = {**data, 'offset': None, 'limit': None}
-        return cls(**{**data, "output_refs": dict(data.get("output_refs", {})),
+        return cls(**{**data, "shell": dict(data.get("shell", {})), "output_refs": dict(data.get("output_refs", {})),
                       "output_sizes": dict(data.get("output_sizes", {}))})
 
     def target_text(self, redact=str) -> str:
@@ -204,8 +209,14 @@ class CommandRecord(CommandFields):
     def to_dict(self) -> dict:
         # These are the only mutable fields. File payloads are immutable strings.
         data = {**vars(self), "output_refs": self.output_refs.copy(), "output_sizes": self.output_sizes.copy()}
+        if self.shell:
+            data["shell"] = self.shell.copy()
+        else:
+            del data["shell"]
         if not self.output_revision:
             del data["output_revision"]
+        if not self.tested_outputs:
+            del data["tested_outputs"]
         if not self.resolved_read:
             del data["resolved_read"]
         if self.denied is None:
@@ -286,6 +297,7 @@ class ContextManager:
             evidence_ref=evidence_ref,
             request_ref=self.current_request,
             output_revision=result.revision,
+            tested_outputs=result.tested_outputs,
             resolved_read=result.path if command.tool == "read" and command.glob and result.success else "",
             path=command.cwd or command.path,
             dest=command.dest,
@@ -605,6 +617,8 @@ class ContextManager:
                     continue
                 limit = min(RECALL_PAGE_CHARS, payload_budget)
                 if len(value) > limit:
+                    if record.tool == "bash" and not record.shell:
+                        record.shell = shell_facts(record)
                     # A measured stream with no reference failed to archive. Do
                     # not retry it as ordinary text or promote a legacy tail.
                     legacy_tail = (record.truncated and name in ("stdout", "stderr", "error")

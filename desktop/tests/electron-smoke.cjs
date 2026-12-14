@@ -1,5 +1,7 @@
 /* Real Electron + private Python service + local SSE. Never contacts a remote model. */
 const { _electron: electron } = require('playwright');
+const captureClipboard = require('./clipboard.cjs');
+const { waitForState } = require('./wait-state.cjs');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const fs = require('node:fs');
@@ -30,14 +32,8 @@ const server = http.createServer((request, response) => {
   });
 });
 async function state(page) { return page.evaluate(() => window.thinkflow.request('get_state')); }
-async function waitIdle(page) {
-  const deadline = Date.now() + 20000;
-  while (Date.now() < deadline) {
-    const current = await state(page);
-    if (current.messages.length > 0 && !['running', 'approval'].includes(current.status)) return current;
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  throw new Error('本地测试运行未在 20 秒内完成');
+function waitIdle(page) {
+  return waitForState(page, current => current.messages.length > 0 && !['running', 'approval'].includes(current.status), 20000);
 }
 async function checkApprovalLayout(page) {
   const layout = await page.evaluate(() => {
@@ -95,8 +91,10 @@ async function main() {
   await page.waitForFunction(() => document.querySelectorAll('.ledger-entry').length === 1);
   assert.equal(await page.locator('#message-list script').count(), 0);
   await page.locator('#toggle-ledger').click();
+  const copiedText = await captureClipboard(application);
   await page.locator('.message-copy').first().click();
   await page.waitForFunction(() => document.getElementById('toast').textContent === '已复制消息');
+  assert.equal(await copiedText(), completed.messages[0].content);
   await page.screenshot({ path: path.join(directory, 'conversation-1380.png') });
   await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1000, 700));
   await page.screenshot({ path: path.join(directory, 'conversation-1000.png') });

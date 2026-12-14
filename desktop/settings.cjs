@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const DEFAULTS = Object.freeze({ provider: 'openai', base_url: '', api_path: '', model: '', max_tokens: null, max_run_turns: 128, max_run_seconds: 7200, security_profile: 'balanced', thinking_budget: 0, thinking_mode: 'disabled', reasoning_effort: 'high', stream_options_include_usage: true, enable_native_tools: false, use_builtin_system_prompt: true, system_prompt: '' });
+const DEFAULTS = Object.freeze({ provider: 'openai', base_url: '', api_path: '', model: '', max_tokens: null, max_run_turns: 256, max_run_seconds: 7200, security_profile: 'balanced', thinking_budget: 0, thinking_mode: 'disabled', reasoning_effort: 'high', stream_options_include_usage: true, enable_native_tools: false, use_builtin_system_prompt: true, system_prompt: '' });
 const RUNTIME_CONFIG_FIELDS = Object.freeze([
   'compaction', 'context', 'interfaces', 'tool_protocol', 'max_read_chars', 'max_retries',
   'retry_backoff_seconds', 'max_auto_continues', 'max_consecutive_failures', 'delivery_verify',

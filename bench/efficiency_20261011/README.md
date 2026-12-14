@@ -25,7 +25,7 @@ python -B bench/efficiency_20261011/run.py --run --name go-pilot --tasks receipt
 
 固定复用 `bench/harness_benchmark_20260929/tasks.py` 的六题、公开种子和隐藏判题器。
 参赛者：当前工作树 ThinkFlow、`2a4f4b8` 原源码 ThinkFlow、实际安装的 Claude Code 2.1.294。
-Baseline 用 `git archive` 解压进本目录 ignored `baseline/`，不切换分支。固定随机顺序，任务串行运行。
+Baseline 用 `git archive` 解压进本目录 ignored `baseline/`，不切换分支。基线按原实验的 Windows 换行规则导出，保留逐字节核对，避免在 WSL 读取同一份归档时误报差异。Unix 上若 PATH 指向 Windows 的 npm 启动脚本或可执行文件，拒绝用它连接 Unix 的本地端点。固定随机顺序，任务串行运行。
 
 ```powershell
 # 仅准备基线、冻结源码、核对 Claude 版本和 CLI 参数；不会调用模型

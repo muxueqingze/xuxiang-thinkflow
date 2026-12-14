@@ -151,38 +151,98 @@ def compact_messages(
         input_tokens, message_tokens = request_size
         pressure.append(_pressure_split(message_tokens, input_tokens, config.max_input_tokens,
             {i: estimate_message_tokens(m) for i, m in pinned_inputs.items()}, cap // 2, last_batch, has_summary))
+    size_split = max(pressure, default=0)
     count_split = (_pressure_split([1] * before_messages, before_messages, config.max_messages,
                    dict.fromkeys(pinned_inputs, 1), 1, last_batch, has_summary) if over_messages else 0)
-    if not force and not count_split and not any(pressure):
+    boundary = max(count_split, size_split)
+    if not force and not boundary:
         return list(messages), stats
 
+    must_shrink = over_chars and not (force or over_tokens or over_messages)
+    if must_shrink:
+        trimmed = _retire_traces(messages, chars, history, last_batch, config.max_chars, stats)
+        if trimmed:
+            return trimmed
+
+    # A message count is a trigger, not a reason to break the most recent
+    # batch. Back up only if some real history (beyond pinned inputs and the
+    # prior summary) would still be folded. Otherwise the window could grow.
+    minimum = size_split
+    if count_split and not minimum:
+        minimum = next((i + 1 for i in range(int(has_summary), last_batch) if i not in pinned_inputs), 0)
+    split_at = _recent_boundary(messages, config, force, boundary, last_batch, minimum)
+    if not split_at:
+        return list(messages), stats
+    return _summarize(messages, split_at, config, history, stats, sum(chars[split_at:]), must_shrink)
+
+
+def _retire_traces(messages, chars, history, boundary, limit, stats):
+    """Reclaim older, unpaired reasoning before evicting any visible evidence."""
+    pending = history.pending_feedback_from
+    # Protect current thinking before unsent feedback. A concluded text reply
+    # can keep its prose even if its trace alone would crowd out every read.
+    if pending and not messages[pending - 1].get("content") and chars[pending - 1] <= limit:
+        boundary = min(boundary, pending - 1)
+    if pending is None and boundary == len(messages) - 1 and chars[-1] > limit:
+        boundary += 1
+    result = list(messages)
+    remaining, retired = stats.after_chars, 0
+    for i in range(boundary):
+        message = messages[i]
+        if (message.get("role") != "assistant" or not message.get("reasoning_content")
+                or message.get("tool_calls") or message.get("_thinkflow_actions")
+                or "_thinkflow_runtime" in message or isinstance(message.get("content"), list)):
+            continue
+        remaining -= chars[i]
+        retired += 1
+        if message.get("content"):
+            result[i] = {**message, "reasoning_content": ""}
+            remaining += len(_stable_json(result[i]))
+        else:
+            result[i] = None
+        if remaining <= limit:
+            break
+    if remaining > limit:
+        return
+    kept = [i for i, item in enumerate(result) if item is not None]
+    positions = history.request_positions
+    history.request_positions = {n: positions[i] for n, i in enumerate(kept) if i in positions}
+    if pending is not None:
+        history.pending_feedback_from = pending - (len(messages) - len(kept))
+    return [result[i] for i in kept], replace(
+        stats, changed=True, after_chars=remaining, after_messages=len(kept),
+        compacted_messages=stats.compacted_messages + retired)
+
+
+def _recent_boundary(messages, config, force, pressure_split, last_batch, minimum):
+    """Keep a contiguous suffix starting at a complete provider batch."""
     if config.keep_recent_tokens > 0:
         split_at = _split_for_recent_tokens(messages, config.keep_recent_tokens)
     else:
-        split_at = max(0, before_messages - max(1, config.keep_recent_messages))
-        if force and before_messages > 1:
+        split_at = max(0, len(messages) - max(1, config.keep_recent_messages))
+        if force and len(messages) > 1:
             split_at = max(1, split_at)
-    split_at = max(split_at, count_split)
-    size_split = max(pressure, default=0)
-    if size_split:
-        split_at = max(split_at, size_split)
-        # Under size pressure, fold a whole older batch if its result crosses
-        # the boundary. Always keep the final batch intact.
-        while split_at < last_batch and _is_tool_result(messages[split_at]):
-            split_at += 1
-    split_at = _adjust_split_for_tool_messages(messages, min(split_at, last_batch))
+    split_at = min(max(split_at, pressure_split), last_batch)
+    before = _adjust_split_for_tool_messages(messages, split_at)
+    if before >= minimum:
+        return before
+    while split_at < last_batch and _is_tool_result(messages[split_at]):
+        split_at += 1
+    return split_at
 
+
+def _summarize(messages, split_at, config, history, stats, recent_chars, must_shrink):
+    """Fold the selected prefix and move instruction and pending feedback positions together."""
     older = messages[:split_at]
-    recent = messages[split_at:]
-    if not older:
-        return list(messages), stats
-
+    active_inputs = history.active_inputs
+    pinned = {i: ref for i, ref in sorted(history.request_positions.items()) if i < split_at and ref in active_inputs}
+    has_summary = history.summary and older[0].get("content") == history.summary
+    pending = history.pending_feedback_from
     # Existing entries are plain, possibly clipped text. Retain them verbatim;
     # only newly summarized messages still have provider block boundaries.
     entries = _observation_entries(history)
     owner = history.summary_owner
     count = history.compacted_messages
-    pinned = {position: ref for position, ref in sorted(active_positions.items()) if position < split_at}
     visible = set(active_inputs) | {ref for position, ref in history.request_positions.items() if position >= split_at}
     for position, message in enumerate(older):
         if position == 0 and has_summary:
@@ -211,11 +271,9 @@ def compact_messages(
     summary, kept_entries = _build_summary(entries, config, count=count, history=history, visible=visible)
     prefix = [{"role": "user", "content": summary}]
     prefix.extend({"role": "user", "content": active_inputs[ref]} for ref in pinned.values())
-    compacted = prefix + list(recent)
-    after_chars = estimate_message_chars(prefix) + sum(chars[split_at:])
-
-    if compacted == messages or (not force and over_chars and not over_messages and not over_tokens
-                                 and after_chars >= before_chars):
+    compacted = prefix + messages[split_at:]
+    after_chars = estimate_message_chars(prefix) + recent_chars
+    if compacted == messages or (must_shrink and after_chars >= stats.after_chars):
         return list(messages), stats
     history.summary_entries = kept_entries
     history.summary_owner = owner

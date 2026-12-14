@@ -79,7 +79,7 @@
         "files": [],
         "max_chars": 80000
     },
-    "max_run_turns": 128,
+    "max_run_turns": 256,
     "max_run_seconds": 7200,
     "native_tools": [],
     "disabled_native_tools": [],

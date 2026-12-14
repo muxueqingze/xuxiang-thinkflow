@@ -69,6 +69,18 @@ class ReplyDelivery:
         self._source.seek(end)
         self._source.truncate()
 
+    def repeated_progress(self):
+        """Check the final 4 Ki characters only once the stream has settled."""
+        if self.end < 4096 or re.search(r'[\r\n<]', self.text):
+            return False
+        tail = self.text[-4096:]
+        # At least 64 identical phrases. Never classify markup, lines of
+        # source, or a run of padding as an assistant stuck mid-sentence.
+        width = tail.find(tail[:64], 1, 128)
+        if width <= 1 or tail[width:] != tail[:-width] or not any(c.isalpha() for c in tail[:width]):
+            return False
+        return MarkdownFenceCommandGate(**self._syntax).feed(self.text).endswith(tail)
+
     def flush(self):
         self.write(self.filter.flush())
 

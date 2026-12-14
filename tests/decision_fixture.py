@@ -1,9 +1,10 @@
 """SDK fixture shared by execution, history and session tests."""
+import os
 from pathlib import Path
 import tempfile
 import unittest
 
-from src import create_agent
+from src import Command, ExecutionResult, create_agent
 from tests.stream_fixtures import Stream, Wire, choice, scripted_client
 
 
@@ -50,3 +51,20 @@ class DecisionFixture(unittest.IsolatedAsyncioTestCase):
 
     def answer(self):
         return "".join(e["text"] for e in self.events if e["type"] == "text_delta")
+
+
+class ProjectCheckFixture(DecisionFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.python = "python" if os.name == "nt" else "python3"
+        self.cmd = f"{self.python} -B -m unittest -q"
+        self.test_file = self.root / "test_build.py"
+        self.test_file.write_text("import unittest\nclass Build(unittest.TestCase):\n"
+                                  "    def test_build(self): self.assertEqual(3 * 7, 21)\n", encoding="utf8")
+
+    @staticmethod
+    def retire_with_read_batch(agent, *, output=""):
+        for i in range(10, 4210):
+            agent.context.record(Command(str(i), "list_files"), ExecutionResult(True, "list_files", content=output))
+            agent.context.records[-1].injected = 1
+        agent.compact(force=True)

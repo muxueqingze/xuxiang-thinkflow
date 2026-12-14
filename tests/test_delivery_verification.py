@@ -78,7 +78,9 @@ process.exitCode = data === 'B' ? 1 : 0;"""
             await agent.run("Copy the file.")
             execute.assert_not_awaited()
         agent.approval_handler.assert_awaited_once_with("bash", {"cmd": "npm run build", "cwd": str(root / "b")})
-        self.assertIn("APPROVAL DENIED", str(requests[2]))
+        self.assertEqual(len(requests), 2)
+        self.assertIn("APPROVAL DENIED", agent.last_error)
+        self.assertTrue(agent.context.records[-1].denied)
         self.assertEqual(agent.stopped_reason, "delivery_verification_failed")
         self.assertIn(str(root / "b"), agent.last_error)
 
@@ -222,12 +224,13 @@ fs.copyFileSync('input','out');""")
                                               '<tf-write id="2" path="file">A</tf-write>Done.',
                                               delivery_verify=True)
         self.package(root, "")
-        agent.config.security.approval_mode = "request_all"
-        agent.approval_handler = AsyncMock(return_value=False)
-        await agent.run("Create and verify.")
+        from src.executor import ExecutionResult
+        with patch.object(agent.executor, "_run_process", new_callable=AsyncMock,
+                          return_value=ExecutionResult(False, "bash", exit_code=1)) as build:
+            await agent.run("Create and verify.")
+            build.assert_awaited_once()
         self.assertEqual(len(requests), 2)
         self.assertEqual(agent.stopped_reason, "delivery_verification_failed")
-        self.assertEqual(agent.approval_handler.await_count, 1)
 
     async def test_replayed_bash_receipt_cannot_verify_new_version(self):
         run = native("bash", "n2", cmd=f'"{sys.executable}" -B script.py')

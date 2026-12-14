@@ -49,7 +49,7 @@ class ConversationContext:
         return ref
 
     def finish_attachments(self):
-        for ref in self.active_refs or [self.current_ref]:
+        for ref in self.assignment_refs:
             entry = self.requests[int(ref.split(':')[1]) - 1]
             if entry.get('attachment_paths'):
                 entry['attachments_delivered'] = True
@@ -59,7 +59,7 @@ class ConversationContext:
         if not threshold:
             return messages
         result = messages.copy()
-        active = self.active_refs or [self.current_ref]
+        active = self.assignment_refs
         for index, ref in self.request_positions.items():
             entry = self.requests[int(ref.split(':')[1]) - 1]
             if ref in active or not entry.get('attachments_delivered'):
@@ -90,9 +90,13 @@ class ConversationContext:
         return entry.get("execution_input", entry["text"])
 
     @property
+    def assignment_refs(self) -> list[str]:
+        """The current assignment includes all its continuations, in order."""
+        return self.active_refs or ([self.current_ref] if self.requests else [])
+
+    @property
     def active_inputs(self) -> dict[str, str]:
-        refs = self.active_refs or ([self.current_ref] if self.requests else [])
-        entries = (self.requests[int(ref.split(':')[1]) - 1] for ref in refs)
+        entries = (self.requests[int(ref.split(':')[1]) - 1] for ref in self.assignment_refs)
         return {entry['ref']: entry.get('execution_input', entry['text']) for entry in entries}
 
     def original_text(self, ref: str) -> str:

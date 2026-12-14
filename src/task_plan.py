@@ -110,18 +110,29 @@ def _normalize_evidence(steps, records, previous):
                 and all(candidate is record for candidate in identifiers.get(ref, ())))
 
     def invalid_evidence(references):
-        choices = []
+        # A bare number still means a command id. Show a possible receipt
+        # explicitly, alongside distinct operations even after a long read batch.
+        recent = {}
+        by_tool = {}
         for record in reversed(records):
-            if record.tool == 'update_plan' or not usable_alias(record):
+            if record.tool != 'update_plan' and usable_alias(record):
+                recent[record.evidence_ref] = record
+                by_tool.setdefault(record.tool, record.evidence_ref)
+        matches = (f"receipt:{ref}" for ref in references if ref.isdecimal())
+        ranked = dict.fromkeys((*matches, *by_tool.values(), *recent))
+        choices = []
+        for reference in ranked:
+            if reference not in recent:
                 continue
-            reference = record.evidence_ref
-            path = ' '.join((getattr(record, 'path', None) or getattr(record, 'dest', None) or '').split())
+            record = recent[reference]
+            path = ' '.join((getattr(record, 'dest', None) or getattr(record, 'path', None) or '').split())
             path = path if len(path) <= 60 else '…' + path[-59:]
-            choices.append(f'{reference}/{record.tool}' + (f'/{path}' if path else ''))
+            identity = f" (id={record.id})" if record.id.isdecimal() else ""
+            choices.append(f'{reference}/{record.tool}' + (f'/{path}' if path else '') + identity)
             if len(choices) == 6:
                 break
         invalid = ', '.join(dict.fromkeys(references))
-        available = ', '.join(reversed(choices)) or '无'
+        available = ', '.join(choices) or '无'
         return ValueError('无效或有歧义的工具回执引用：' + invalid + '。最近成功回执：' + available)
 
     for step in steps:

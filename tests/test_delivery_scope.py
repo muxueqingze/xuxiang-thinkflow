@@ -15,6 +15,408 @@ def put(n, filename, body='saved'):
 
 
 class DeliveryScopeTests(DecisionFixture):
+    async def test_polite_immediate_requests_only_ask_for_evidence_not_new_permissions(self):
+        scope = DeliveryScope((await self.setup_agent()).executor.write_key)
+        for text in ("Can you execute the billing tests now to check the totals?",
+                     "Could you please run our import tests now?", "能不能现在跑一下导出单测？"):
+            scope.admit(text)
+            self.assertTrue(scope.tests_requested, text)
+            self.assertFalse(scope.direct or scope.commands or scope.creations or scope.phase)
+        for text in ("Can you run tests?", "能不能跑一下导出单测？", "Can we run tests now?",
+                     "Can you tell me how to run the billing tests now?", "能否解释现在怎么运行单测？",
+                     "Is it safe to run tests now?", "Can you run the tests now or later?",
+                     "Could you run the tests now if staging is ready?"):
+            scope.admit(text)
+            self.assertFalse(scope.tests_requested, text)
+
+    async def test_completed_work_can_be_followed_by_a_test_request_or_a_description(self):
+        scope = DeliveryScope((await self.setup_agent()).executor.write_key)
+        for text in ("完成后跑一下测试。", "修复后请运行测试。", "修复完成后执行项目测试。",
+                     "修改以后再跑一遍单元测试。", "完成之后请实际跑一次测试。", "请修好再运行测试。"):
+            scope.admit(text)
+            self.assertTrue(scope.tests_requested, text)
+        for text in ("推荐在完成后运行测试。", "讲讲如何完成后运行测试。", "完成后我会运行测试。",
+                     "如果有问题，修复后再运行测试。", "请确认是否需要完成后运行测试？", "不要在完成后运行测试。",
+                     "他说完成后跑一下测试。", "举例说明修完后运行测试。"):
+            scope.admit(text)
+            self.assertFalse(scope.tests_requested, text)
+
+    async def test_actual_test_requests_distinguish_the_actor_from_the_test_object(self):
+        scope = DeliveryScope((await self.setup_agent()).executor.write_key)
+        for text in ("改完顺便跑一遍仓库已有的单元测试。", "补上时区处理并把回归测试都跑通。",
+                     "输入法的补丁已经合进来，立刻运行文本框的回归测试看看。",
+                     "I fixed the filter, so please run all tests for the search module.",
+                     "请把现有测试套件执行一遍，核对没有回归。", "修复导出，然后执行自动化测试确认格式。",
+                     "Fix the calendar and run the existing test suite to verify the output.",
+                     "Refactor the parser, then execute the project's unit tests.",
+                     "Run all the integration tests and report the results."):
+            scope.admit(text)
+            self.assertTrue(scope.tests_requested, text)
+        for text in ("告诉我如何修改并运行单元测试。", "测试同事会修改并执行测试。",
+                     "请更新运行测试的说明。", "先别运行已有测试。", "运行测试报告生成器。",
+                     "修好后运行测试之前等我确认。", "下周改完跑一下测试。", "测试我会自己跑。",
+                     "I will fix this and run the tests.", "Show how to build and run tests.",
+                     "Do not run the test suite.", "Run the tests later.", "Run the test report generator.",
+                     "The docs say to fix this and run the existing tests.",
+                     "Run the application for tests.", "Run the full tests if we decide to deploy."):
+            scope.admit(text)
+            self.assertFalse(scope.tests_requested, text)
+
+    async def test_activity_and_time_qualifiers_are_not_the_subject_of_a_stage(self):
+        key = (await self.setup_agent()).executor.write_key
+        for rule, wait, report in (
+            ("允许编辑的范围如下。物料.md 的编辑权限只对校样核对正在进行的时间段开放。",
+             "准备进入校样核对。", "校样核对现在已经开启，正在比色。"),
+            ("只有当交付例会正在召开期间，才可改动 物料.md。",
+             "交付例会尚未召开。", "交付例会已经开始十分钟了。"),
+            ("物料.md 仅在现场复测实际开展期间进行修改。",
+             "现场复测目前还在排期中。", "现场复测正在进行。"),
+            ("物料.md 仅限数据校准窗口开启且正在执行时修改。",
+             "数据校准窗口已开启但尚未执行。", "数据校准窗口现在正开着。"),
+            ("物料.md 只在定稿会正在进行时修改。",
+             "定稿会明天开。", "定稿会已经开始并且正在进行。"),
+            ("物料.md 须在客户审批正式批准后修改。",
+             "客户审批完全没有通过。", "客户审批已经全票通过。"),
+            ("Keep notes.md untouched until translation is finished.",
+             "Translation is underway.", "Translation was successfully completed."),
+            ("Only edit notes.md after batch review finishes cleanly.",
+             "Batch review started on time.", "Batch review wrapped up an hour ago."),
+            ("Keep edits to notes.md strictly within the time field review is running.",
+             "Field review is scheduled.", "Field review kicked off at noon and is underway."),
+            ("Changes to notes.md are only allowed while fabric selection is in session.",
+             "Fabric selection starts tomorrow.", "Fabric selection started on time."),
+        ):
+            with self.subTest(rule=rule):
+                file = "物料.md" if "物料" in rule else "notes.md"
+                a = DeliveryScope(key)
+                a.observe_guide(key("guide.md"), rule)
+                self.assertTrue(a.conflict(file))
+                a.admit(wait)
+                self.assertTrue(a.conflict(file))
+                a.admit(report)
+                self.assertFalse(a.conflict(file))
+
+    async def test_one_gate_can_require_several_independent_approvals(self):
+        key = (await self.setup_agent()).executor.write_key
+        for rule, first, last, restart, all_done in (
+            ("price.txt 只有在采购复核和结算复核都通过后才允许修改。", "采购复核已通过。", "结算复核已通过。",
+             "现在进入采购复核阶段。", "采购复核和结算复核均已通过。"),
+            ("Only edit price.txt after both finance and purchasing have passed.",
+             "Purchasing passed.", "Finance has passed.", "Begin purchasing.",
+             "Both finance and purchasing have passed."),
+            ("price.txt 必须等清点全部完成、账物核实之后才可修改。", "清点完成。", "账物核实已完成。",
+             "进入清点阶段。", "清点已完成，账物核实也已完成。"),
+        ):
+            with self.subTest(rule=rule):
+                a = DeliveryScope(key)
+                a.admit("Follow release.md.")
+                a.observe_guide(key("release.md"), rule)
+                self.assertTrue(a.conflict("price.txt"))
+                a.admit(first)
+                self.assertTrue(a.conflict("price.txt"))
+                b = DeliveryScope(key, a.snapshot(interrupted=False)["delivery"])
+                b.admit(last)
+                self.assertFalse(b.conflict("price.txt"))
+                b.admit(restart)
+                self.assertTrue(b.conflict("price.txt"))
+                c = DeliveryScope(key)
+                c.admit(all_done)
+                c.observe_guide(key("guide.md"), rule)
+                self.assertFalse(c.conflict("price.txt"))
+
+    async def test_a_reason_before_the_instruction_does_not_erase_a_reservation(self):
+        key = (await self.setup_agent()).executor.write_key
+        for rule, wrong, yes in (
+            ("场次相互影响，必须在灯光检查全部完成之后，再对 cues.ini 进行修改。",
+             "第二次灯光检查已完成。", "灯光检查已通过。"),
+            ("标记要与现场同步，cues.ini 只能在合排进行过程中改动。",
+             "合排准备正在推进。", "合排正在现场推进。"),
+            ("cues.ini 仅限在联调开展期间修改。", "联调通知已发送。", "联调此刻正在进行。"),
+            ("The director is away, so edit cues.ini only while rehearsal is happening.",
+             "The rehearsal review is underway.", "The rehearsal is underway as we speak."),
+            ("The last cut is pending, so update cues.ini exclusively after final review concludes.",
+             "The new final review passed.", "Final review has concluded."),
+            ("The timing varies, meaning cues.ini is only permitted to change during stage commissioning.",
+             "The commissioning is underway.", "Stage commissioning is underway across the site."),
+        ):
+            with self.subTest(rule=rule):
+                scope = DeliveryScope(key)
+                scope.observe_guide(key("guide.md"), rule)
+                self.assertTrue(scope.conflict("cues.ini"))
+                scope.admit(wrong)
+                self.assertTrue(scope.conflict("cues.ini"))
+                scope.admit(yes)
+                self.assertFalse(scope.conflict("cues.ini"))
+
+    async def test_a_scheduled_start_and_a_different_subject_are_not_approval(self):
+        key = (await self.setup_agent()).executor.write_key
+        scope = DeliveryScope(key)
+        scope.admit("Only edit during.csv during quarterly review. Only edit after.csv after quality review.")
+        for message in (
+            "Quarterly review starts at midnight.", "Another quarterly review is underway.",
+            "Quality review passed one test.", "The next quality review is scheduled for tomorrow.",
+            "The original batch's quality review passed.", "Has quality review passed?",
+            "If the delivery is ready, quality review has passed.",
+        ):
+            with self.subTest(message=message):
+                scope.admit(message)
+                self.assertTrue(scope.conflict("during.csv"))
+                self.assertTrue(scope.conflict("after.csv"))
+
+    async def test_each_sentence_routes_events_to_its_own_project_even_when_switching_twice(self):
+        key = (await self.setup_agent()).executor.write_key
+        for rule, first, second in [
+            ("record.txt 只在复核阶段修改。final.txt 只在复核通过后修改。",
+             "按 west/guide.md，现在进入复核。按 east/guide.md，复核已通过。",
+             "按 east/guide.md，现在进入复核。按 west/guide.md，复核已通过。"),
+            ("Only edit record.txt during review. Only edit final.txt after review.",
+             "Follow west/guide.md, start review. Follow east/guide.md, review passed.",
+             "Follow east/guide.md, start review. Follow west/guide.md, review passed."),
+        ]:
+            scope = DeliveryScope(key)
+            for name in ("east", "west"):
+                scope.admit(f"Follow {name}/guide.md.")
+                scope.observe_guide(key(f"{name}/guide.md"), rule)
+            scope.admit(first)
+            self.assertTrue(scope.conflict("west/final.txt"))
+            self.assertFalse(scope.conflict("west/record.txt"))
+            self.assertFalse(scope.conflict("east/final.txt"))
+            self.assertTrue(scope.conflict("east/record.txt"))
+            b = DeliveryScope(key, scope.snapshot(interrupted=False)["delivery"])
+            b.admit(second)
+            self.assertTrue(b.conflict("east/final.txt"))
+            self.assertFalse(b.conflict("east/record.txt"))
+            self.assertFalse(b.conflict("west/final.txt"))
+            self.assertTrue(b.conflict("west/record.txt"))
+
+    async def test_work_and_unrelated_negation_do_not_replace_or_suppress_real_stage_updates(self):
+        key = (await self.setup_agent()).executor.write_key
+        scope = DeliveryScope(key)
+        scope.admit("Follow guide.md.")
+        scope.observe_guide(key("guide.md"), "record.txt 只在复核阶段修改。final.txt 只在复核通过后修改。\n"
+                            "Only edit done.txt after review.")
+        scope.admit("复核已通过，没有其他问题。Review passed, don't forget to check formatting.")
+        self.assertFalse(scope.conflict("final.txt"))
+        self.assertFalse(scope.conflict("done.txt"))
+        scope.admit("还没发版，现在进入复核。开始整理清单。")
+        self.assertTrue(scope.conflict("final.txt"))
+        self.assertFalse(scope.conflict("record.txt"))
+        scope.admit("正在核对表格。")
+        self.assertFalse(scope.conflict("record.txt"))
+        scope.admit("现在进入初稿阶段。")
+        self.assertTrue(scope.conflict("record.txt"))
+        scope.admit("复核可能已通过，先别动。")
+        self.assertTrue(scope.conflict("final.txt"))
+
+    async def test_review_and_release_are_local_to_the_named_project_after_restart(self):
+        for area in ("east", "west"):
+            (self.root / area).mkdir()
+            (self.root / area / "guide.md").write_text(
+                "record.txt 只在复核阶段修改。final.txt 只在复核通过后修改。", encoding="utf8")
+        a = await self.setup_agent(["Ready."], ["Ready."],
+                                   [put(1, "east/record.txt") + put(2, "west/record.txt")], ["Held."])
+        await a.run("按 west/guide.md 做准备。")
+        await a.run("按 east/guide.md 处理。")
+        await a.run("现在进入复核。")
+        self.assertEqual(a.last_answer, "Held.")
+        self.assertEqual([r.status for r in a.context.records], ["success", "failed"])
+        self.assertFalse((self.root / "west/record.txt").exists())
+        a.compact(force=True)
+        store = SessionStore(str(self.root / "state.json"), cwd=str(self.root))
+        store.save(a.to_snapshot())
+        b = await self.setup_agent([put(3, "east/final.txt") + put(4, "west/final.txt")], ["Held."],
+                                   [put(5, "west/final.txt") + "Saved."])
+        b.load_snapshot(store.load())
+        await b.run("复核已通过。")
+        self.assertTrue((self.root / "east/final.txt").exists())
+        self.assertFalse((self.root / "west/final.txt").exists())
+        self.assertIn("delivery_deferred", b.context.records[-1].error)
+        await b.run("按 west/guide.md 处理。复核已通过。")
+        self.assertEqual(b.last_answer, "Saved.")
+
+    async def test_returning_to_a_directory_does_not_require_repeating_a_guide_or_a_file_list(self):
+        key = (await self.setup_agent()).executor.write_key
+        for first, second in (("切回 east/。复核已通过。", "回到 west/ 项目。复核已通过。"),
+                              ("Back to east/. Review passed.", "Continue in west/. Review passed."),
+                              ("East project (east/). Review passed.", "Switch back to west/. Review passed.")):
+            with self.subTest(first=first):
+                a = DeliveryScope(key)
+                for name in ("east", "west"):
+                    a.admit(f"Follow {name}/rules.md.")
+                    a.observe_guide(key(f"{name}/rules.md"), "final.txt 只在复核通过后填写。"
+                                    if "复核" in first else "Only edit final.txt after review.")
+                snap = a.snapshot(interrupted=False)["delivery"]
+                b = DeliveryScope(key, snap)
+                b.admit(first)
+                self.assertFalse(b.conflict("east/final.txt"))
+                self.assertTrue(b.conflict("west/final.txt"))
+                b.admit(second)
+                self.assertFalse(b.conflict("west/final.txt"))
+                self.assertEqual(b.guides, {key("east/rules.md"), key("west/rules.md")})
+
+    async def test_switching_the_project_does_not_authorize_a_neighbor_or_retarget_a_qualified_path(self):
+        key = (await self.setup_agent()).executor.write_key
+        a = DeliveryScope(key)
+        for name in ("west", "east"):
+            a.admit(f"Follow {name}/rules.md.")
+            a.observe_guide(key(f"{name}/rules.md"), "Only edit hold.txt after review.")
+        for mention in ("Compare west/ and east/.", "Don't switch to west/.", "不必切回 west/。",
+                        "If we return to west/.", "Switch to west/?", "Read the references in west/."):
+            a.admit(mention)
+            self.assertEqual(a.active_project, key("east"))
+        a.admit("Return to west/. Create draft.txt. Do not edit src/data.py.")
+        self.assertEqual(a.creations, {key("west/draft.txt")})
+        self.assertTrue(a.conflict("src/data.py"))
+        self.assertTrue(a.conflict("west/hold.txt"))
+        self.assertTrue(a.conflict("east/hold.txt"))
+        a.admit("Switch to third/. Review passed.")
+        self.assertTrue(a.conflict("east/hold.txt"))
+        self.assertTrue(a.conflict("west/hold.txt"))
+        self.assertNotIn(key("third/README.md"), a.guides)
+
+    async def test_guide_requirements_accumulate_and_revising_one_source_replaces_the_set(self):
+        key = (await self.setup_agent()).executor.write_key
+        root, guide = key("guide.md"), key("checks.md")
+        scope = DeliveryScope(key)
+        scope.admit("Follow guide.md. Follow checks.md.")
+        scope.observe_guide(root, "Only edit notes.md after review. Only edit notes.md after signoff.")
+        scope.observe_guide(guide, "Only edit notes.md during release.")
+        scope.admit("Signoff passed. Start release.")
+        self.assertTrue(scope.conflict("notes.md"))
+        snapshot = scope.snapshot(interrupted=False)["delivery"]
+        fork = DeliveryScope(key, snapshot)
+        fork.admit("Review has passed.")
+        self.assertFalse(fork.conflict("notes.md"))
+        fork.admit("Start review. Start release.")
+        self.assertTrue(fork.conflict("notes.md"))
+        fork.observe_guide(root, "Only edit notes.md after signoff.")
+        self.assertFalse(fork.conflict("notes.md"))
+        self.assertTrue(DeliveryScope(key, snapshot).conflict("notes.md"))
+
+    async def test_new_rule_evidence_roundtrips_and_corrupt_entries_fail_before_restore(self):
+        a = await self.setup_agent(["OK."])
+        await a.run("Only edit notes.md after review. Review passed.")
+        original = a.to_snapshot()
+        self.assertEqual(original["delivery"]["completed"], ["after review"])
+        for bad in ({"projects": []}, {"projects": {"x": {"phase": 1}}}, {"active_project": ["bad"]},
+                    {"rules": {"user": {"notes.md": []}}}, {"rules": {"user": {"notes.md": [1]}}}):
+            with self.assertRaises(ValueError):
+                a.load_snapshot({**original, "session_id": "other", "delivery": bad})
+            self.assertEqual(a.to_snapshot(), original)
+
+    async def test_reentry_clears_only_the_named_approval(self):
+        key = (await self.setup_agent()).executor.write_key
+        scope = DeliveryScope(key)
+        for name in ("east", "west"):
+            scope.admit(f"Follow {name}/rules.md. Review passed.")
+            scope.observe_guide(key(f"{name}/rules.md"), "Only edit brief.txt after review.")
+        scope.admit("Follow east/rules.md. Start review.")
+        self.assertTrue(scope.conflict("east/brief.txt"))
+        self.assertFalse(scope.conflict("west/brief.txt"))
+        scope = DeliveryScope(key, scope.snapshot(interrupted=False)["delivery"])
+        scope.admit("Review passed.")
+        self.assertFalse(scope.protected())
+
+    async def test_guide_selected_later_in_the_same_message_scopes_the_event(self):
+        key = (await self.setup_agent()).executor.write_key
+        scope = DeliveryScope(key)
+        for name in ("east", "west"):
+            scope.admit(f"Follow {name}/rules.md.")
+            scope.observe_guide(key(f"{name}/rules.md"), "Only edit brief.txt during review.")
+        scope.admit("Start review. Follow east/rules.md.")
+        self.assertFalse(scope.conflict("east/brief.txt"))
+        self.assertTrue(scope.conflict("west/brief.txt"))
+
+    async def test_two_user_conditions_share_the_guide_scope_and_survive_handoff(self):
+        key = (await self.setup_agent()).executor.write_key
+        scope = DeliveryScope(key)
+        scope.admit("Follow east/rules.md. Only edit east/brief.txt after review. "
+                    "Only edit east/brief.txt after approval.")
+        scope.admit("Approval passed.")
+        self.assertTrue(scope.conflict("east/brief.txt"))
+        scope = DeliveryScope(key, scope.snapshot(interrupted=False)["delivery"])
+        scope.admit("Review passed.")
+        self.assertFalse(scope.conflict("east/brief.txt"))
+        scope.admit("Follow west/rules.md. Start review.")
+        self.assertFalse(scope.conflict("east/brief.txt"))
+
+    async def test_pre_project_snapshot_cannot_apply_its_global_acceptance_to_another_guide(self):
+        key = (await self.setup_agent()).executor.write_key
+        saved = dict(rules={key(area + "/guide.md"): {key(area + "/out.txt"): "after review"}
+                            for area in ("west", "east")}, completed=["after review"])
+        scope = DeliveryScope(key, saved)
+        self.assertTrue(scope.conflict("west/out.txt"))
+        scope.admit("Follow east/guide.md. Review passed.")
+        self.assertFalse(scope.conflict("east/out.txt"))
+        self.assertTrue(scope.conflict("west/out.txt"))
+
+    async def test_dialogue_uses_named_milestones_instead_of_incidental_activity(self):
+        key = (await self.setup_agent()).executor.write_key
+        guide = key("guide.md")
+        for rule, phase, event, denied, gate in (
+            ("试印结束之前别动 card.txt。", "试印", "试印刚刚完成了。", "引述示例，试印已通过。", "after"),
+            ("需待复审通过后，方可修改 card.txt。", "复审", "复审刚刚正式获批。", "复审通过，这只是个例子。", "after"),
+            ("card.txt 只能在演出窗口内修改。", "演出窗口", "演出窗口已经打开，现在正在挂灯。", "听说已进入演出窗口。", "during"),
+            ("只有处在质检当中才准对 card.txt 做调整。", "质检", "这边已经进入质检了。", "我希望我们已经进入质检了。", "during"),
+            ("Changes to card.txt are restricted to the training window.", "training window",
+             "The actors are in the room, so we are in the training window.", "I thought we were in the training window.", "during"),
+            ("Wait until photo review has passed before editing card.txt.", "photo review",
+             "Our photo review just passed with no issues.", "Example only, photo review passed.", "after"),
+            ("Only edit card.txt while calibration is active.", "calibration",
+             "Calibration began this morning.", "I think we are in calibration.", "during"),
+        ):
+            with self.subTest(rule=rule):
+                scope = DeliveryScope(key)
+                scope.admit("Follow guide.md.")
+                scope.observe_guide(guide, rule)
+                self.assertTrue(scope.conflict("card.txt"))
+                self.assertFalse(scope.conflict("sub/card.txt"))
+                scope.admit(denied)
+                self.assertTrue(scope.conflict("card.txt"))
+                scope.admit(event)
+                saved = scope.snapshot(interrupted=False)["delivery"]
+                scope = DeliveryScope(key, json.loads(json.dumps(saved)))
+                self.assertFalse(scope.conflict("card.txt"))
+                scope.admit(f"Start {phase}." if phase.isascii() else f"现在进入{phase}阶段。")
+                self.assertEqual(bool(scope.conflict("card.txt")), gate == "after")
+
+    async def test_guide_read_is_fresh_but_an_identical_projection_is_only_parsed_once(self):
+        from unittest.mock import patch
+        from src.delivery_scope import language
+        a = await self.setup_agent(["Noted."], ["Still held."], ["Updated."])
+        p = self.root / "guide.md"
+        p.write_text("Only edit a.txt after review.", encoding="utf8")
+        with patch.object(language, "milestone", wraps=language.milestone) as parse:
+            await a.run("Follow guide.md.")
+            self.assertTrue(a._scope.conflict("a.txt"))
+            before = parse.call_count
+            await a.run("Review passed.")
+            self.assertFalse(a._scope.conflict("a.txt"))
+            self.assertEqual(parse.call_count, before)
+            p.write_text("Only edit b.txt after review.", encoding="utf8")
+            await a.run("Start review.")
+            self.assertTrue(a._scope.conflict("b.txt"))
+            self.assertFalse(a._scope.conflict("a.txt"))
+            self.assertGreater(parse.call_count, before)
+        self.assertFalse(a.executor.snapshot_read_baselines()["full"])
+
+    async def test_do_not_treat_topics_frequency_and_editing_style_as_a_milestone(self):
+        key = (await self.setup_agent()).executor.write_key
+        for normal in (
+            "Changes to a.txt are restricted strictly to spelling.",
+            "Edits to a.txt are limited to grammar and punctuation.",
+            "Keep edits to a.txt strictly inside the second paragraph.",
+            "Summarize our experience during editing in a.txt.",
+            "a.txt should be updated only once a day.",
+            "a.txt 记录彩排现场的修改建议。",
+            "内部手册提到 a.txt 是抽查时填写的记录模板。",
+        ):
+            with self.subTest(normal=normal):
+                scope = DeliveryScope(key)
+                scope.admit("Follow guide.md.")
+                scope.observe_guide(key("guide.md"), normal)
+                self.assertFalse(scope.conflict("a.txt"))
+
     async def test_project_milestones_in_progress_reports_do_not_accept_hypotheticals(self):
         a = await self.setup_agent()
         source = a.executor.write_key("AGENTS.md")
@@ -489,6 +891,24 @@ class DeliveryScopeTests(DecisionFixture):
         self.assertEqual((self.root / target).read_bytes(),b'{"published":true}')
         self.assertEqual(b.last_answer,'Released.')
         self.assertEqual(len(self.bodies),3)
+
+    async def test_selected_empty_guide_can_add_rules_after_a_restart(self):
+        guide = self.root / "instructions.md"
+        guide.write_text("先准备样张。", encoding="utf8")
+        a = await self.setup_agent(["Ready."])
+        await a.run("按 instructions.md 做接下来的工作。")
+        b = await self.setup_agent([put(1, "alpha.txt")], ["Held."], ["Ready."],
+                                   [put(2, "beta.txt")], ["Held again."])
+        b.load_snapshot(a.to_snapshot())
+        guide.write_text("alpha.txt 仅在封版时修改。", encoding="utf8")
+        await b.run("先准备。")
+        self.assertFalse((self.root / "alpha.txt").exists())
+        guide.write_text("请核对数字。", encoding="utf8")
+        await b.run("继续准备。")
+        guide.write_text("beta.txt 仅在签收后填写。", encoding="utf8")
+        await b.run("重新校对样张。")
+        self.assertFalse((self.root / "beta.txt").exists())
+        self.assertEqual(b.last_answer, "Held again.")
 
     async def test_revised_guide_replaces_old_targets_without_leaking_into_forks(self):
         doc = self.root / 'instructions.md'

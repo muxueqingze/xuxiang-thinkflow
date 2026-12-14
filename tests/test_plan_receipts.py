@@ -32,6 +32,23 @@ def receipt(identifier, reference, *, status='success'):
 
 
 class PlanReceiptTests(unittest.TestCase):
+    def test_failed_numeric_id_is_not_an_alias_but_the_matching_receipt_is_discoverable(self):
+        context = ContextManager()
+        record(context, "100", tool="edit", path="target.py")
+        record(context, "1", status="failed")
+        record(context, "101", tool="bash")
+        for n in range(25):
+            record(context, f"read-{n}", tool="read", path=f"extra-{n}.txt")
+        with self.assertRaises(ValueError) as conflict:
+            validate_plan(plan("1"), records=context.records)
+        text = str(conflict.exception)
+        self.assertIn("receipt:1/edit/target.py", text)
+        self.assertIn("receipt:3/bash", text)
+        self.assertIn("extra-24.txt", text)
+        self.assertNotIn("receipt:2/", text)
+        self.assertLessEqual(text.count("receipt:"), 6)
+        self.assertEqual(validate_plan(plan("receipt:1"), records=context.records), plan("100"))
+
     def test_model_schema_has_the_same_limits_as_validation(self):
         from src.task_plan import PLAN_SCHEMA
 

@@ -1,6 +1,7 @@
 /* Explicit development or portable smoke test. All requests stay on a local SSE fixture. */
 const { _electron: electron } = require('playwright');
 const { waitForState } = require('./wait-state.cjs');
+const captureClipboard = require('./clipboard.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -109,15 +110,10 @@ async function main() {
     assert.equal(await progress.locator('..').locator(':scope > .message-body').innerText(),'已经读取。');
     await progress.locator('summary').click();
     assert.match(await progress.innerText(),/先读取新日志。/);
-    // Capture the actual IPC payload without replacing the user's clipboard.
-    await app.evaluate(({clipboard})=>{
-      const capture = text => { globalThis.copiedReply = text; };
-      clipboard.writeText = capture;
-      if (clipboard.writeText !== capture) throw new Error('Unable to isolate clipboard');
-    });
+    const copiedText = await captureClipboard(app);
     await progress.locator('..').locator('.message-copy').click();
     await page.getByText('已复制消息',{exact:true}).waitFor({timeout:5000});
-    assert.equal(await app.evaluate(()=>globalThis.copiedReply),'已经读取。');
+    assert.equal(await copiedText(),'已经读取。');
     await progress.locator('summary').click();
     await page.screenshot({path:path.join(work,'progress.png')});
     fs.writeFileSync(path.join(cwd,'build.log'),'external line\nERROR in fixture');
@@ -227,7 +223,7 @@ async function main() {
       return getComputedStyle(el).pointerEvents === 'none' && rect.bottom < composer.top &&
         rect.left >= composer.left && rect.right <= composer.right;
     }), 'handoff notice must leave the composer and controls accessible');
-    const command = await app.evaluate(()=>globalThis.copiedReply);
+    const command = await copiedText();
     assert.match(command,/^\/resume /);
     const branch = command.slice('/resume '.length);
     assert.ok(path.resolve(branch).startsWith(path.resolve(profile,'.thinkflow')+path.sep));

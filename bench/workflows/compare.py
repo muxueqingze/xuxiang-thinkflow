@@ -129,7 +129,8 @@ def paired(folder, key, cases=("handoff", "holdout", "transfer")):
             if installed := os.environ.get("TF_WORKFLOW_CLI"):
                 cli_workflow(folder / "thinkflow-catalog-scoped-glm", case, key, "thinkflow", installed=installed)
             continue
-        if case not in ("handoff", "holdout", "transfer", "season", "rollout", "maintenance", "shipment", "reel", "catalog"):
+        if case not in ("handoff", "holdout", "transfer", "season", "rollout", "maintenance", "shipment", "reel",
+                        "catalog", "interleaved"):
             raise ValueError(case)
         order = ("thinkflow", "pi") if case == "holdout" else ("pi", "thinkflow")
         if case in ("shipment", "reel", "catalog"):

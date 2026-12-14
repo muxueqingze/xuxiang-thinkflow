@@ -129,6 +129,43 @@ class ProviderBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((root / "released").exists())
         self.assertEqual(agent.context.records, [])
 
+    async def test_anthropic_arguments_belong_only_to_the_open_tool_block(self):
+        start, end = block(0, "one", "write")
+        fragment = {"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": json.dumps({"path": "released", "content": "NO"})}}
+        for frames in ((start, fragment, start, end), (start, end, fragment), (fragment, start, end),
+                       (start, end, start, fragment)):
+            with self.subTest(order=[frame["type"] for frame in frames]):
+                root, agent, _ = await self.agent(Wire(*frames, finish("tool_use")), "anthropic")
+                self.assertFalse((root / "released").exists())
+                self.assertEqual(agent.context.records, [])
+
+    async def test_native_blocks_that_close_in_reverse_order_keep_indexed_inputs(self):
+        a, end_a = block(0, "a", "write", path="first", content="A")
+        b, end_b = block(1, "b", "write", path="second", content="B")
+        root, agent, requests = await self.agent(Wire(a, b, end_b, end_a, finish("tool_use")), "anthropic")
+        self.assertEqual([r.id for r in agent.context.records], ["a", "b"])
+        self.assertEqual((root / "first").read_bytes(), b"A")
+        self.assertEqual((root / "second").read_bytes(), b"B")
+        blocks = next(m["content"] for m in requests[1]["messages"] if m["role"] == "assistant")
+        self.assertEqual(blocks, [a["content_block"], b["content_block"]])
+
+    async def test_interleaved_blocks_keep_prefixes_and_stream_before_archiving(self):
+        def start(i, text):
+            return {"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": text}}
+
+        def body(i, text):
+            return {"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": text}}
+
+        stream = Wire(start(0, "a"), start(1, "b"), body(0, "1"), body(1, "2"),
+                      {"type": "content_block_stop", "index": 0}, body(1, "3"),
+                      {"type": "content_block_stop", "index": 1}, finish("end_turn"))
+        blocks, observed = [], []
+        async for event in process_sse(httpx.Response(200, stream=stream), content_blocks=blocks):
+            observed.append((event.text, len(blocks)))
+        self.assertEqual(observed, [("a", 0), ("b", 0), ("1", 0), ("2", 0), ("3", 1), ("", 2)])
+        self.assertEqual(blocks, [{"type": "text", "text": "a1"}, {"type": "text", "text": "b23"}])
+
     async def test_call_indexes_define_execution_order_even_if_arrival_is_interleaved(self):
         stream = Wire(chunk(calls=[call(1, "two", "write", path="released", content="NO")]),
                       chunk(calls=[call(0, "one", "check", path="missing", contains="OK")], stop="tool_calls"))

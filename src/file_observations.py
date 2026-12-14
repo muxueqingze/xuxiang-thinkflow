@@ -15,6 +15,23 @@ class PendingRead(NamedTuple):
     start: int
     end: int
     full: bool
+    extra: tuple = ()
+
+
+def visible_ranges(original, shown, offset):
+    """A masked line contributes no coverage, including its delimiters."""
+    if original.count('\n') != shown.count('\n'):
+        return []
+    ranges, stop = [], offset + len(original)
+    for raw, visible in zip(original.split('\n'), shown.split('\n')):
+        end = min(stop, offset + len(raw) + 1)
+        if raw == visible and end > offset:
+            if ranges and ranges[-1][1] == offset:
+                ranges[-1] = ranges[-1][0], end
+            else:
+                ranges.append((offset, end))
+        offset = end
+    return ranges
 
 
 @dataclass
@@ -22,11 +39,11 @@ class ReadObservation:
     revision: str
     ranges: list[tuple[int, int]] = field(default_factory=list)
 
-    def include(self, start: int, end: int) -> None:
-        if start == end:
-            return
+    def include(self, start: int, end: int, extra=()) -> None:
         merged = []
-        for left, right in sorted([*self.ranges, (start, end)]):
+        for left, right in sorted([*self.ranges, (start, end), *map(tuple, extra)]):
+            if left == right:
+                continue
             if merged and left <= merged[-1][1]:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], right))
             else:

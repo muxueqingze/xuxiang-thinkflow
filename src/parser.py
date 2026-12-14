@@ -484,7 +484,8 @@ class StreamingParser:
 
         if tool in ("write", "append") or tool in self.json_tools:
             # Only an unambiguous directory query may omit the JSON body.
-            if not (tool == "list_files" and content is None and attrs.keys() <= {"id", "path", "need_result"}):
+            if not (tool == "list_files" and not (content or "").strip()
+                    and attrs.keys() <= {"id", "path", "need_result"}):
                 command.content = _unescape_command_tags(content or "")
         elif tool == "edit":
             if not content:
@@ -576,6 +577,9 @@ def parse_attributes(attrs: str) -> dict[str, str]:
             value_chars.append(ch)
         else:
             raise ValueError(f"属性 {name} 没有闭合引号。")
+        if i < n and not attrs[i].isspace():
+            entity = "&quot;" if quote == '"' else "&apos;"
+            raise ValueError(f"属性结束引号后缺少空格，未执行。值中嵌套的 {quote} 应写成 {entity}，只转义内部引号。")
         entities = {'quot': '"', 'apos': "'", 'lt': '<', 'gt': '>', 'amp': '&'}
         result[name] = re.sub(r'&(quot|apos|lt|gt|amp);',
                               lambda match: entities[match.group(1)], ''.join(value_chars))
