@@ -105,10 +105,12 @@ def _script_argument(args) -> Path | None:
     return None
 
 
-def executed_script(cmd: str, cwd: str) -> Path | None:
+def executed_script(cmd: str, cwd: str | Path, *, recorded: str | None = None) -> Path | None:
     """Only direct invocations identify a script. Compound shell calls need a separate run."""
-    if target := _script_argument(direct_arguments(cmd)):
-        return (Path(cwd) / target).resolve()
+    if target := recorded or _script_argument(direct_arguments(cmd)):
+        path = Path(cwd) / target
+        # Windows receipts keep the workspace's original short or long name.
+        return Path(os.path.abspath(path)) if os.name == "nt" else path.resolve()
 
 
 _EMPTY_NODE_TESTS = re.compile(

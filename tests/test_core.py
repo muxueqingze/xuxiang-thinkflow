@@ -1508,6 +1508,7 @@ def test_agent_auto_continues_after_runnable_script_write_without_execution():
                                    auto_verify_runnable_artifacts=True) as (agent, seen_bodies, tmp):
             await agent.run("write generator")
             assert len(seen_bodies) == 3
+            assert agent.stopped_reason == "completed", agent.last_error
             assert any(
                 "THINKFLOW DELIVERY VERIFY REQUIRED" in message.get("content", "")
                 and "gen_report.py" in message.get("content", "")

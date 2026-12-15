@@ -34,7 +34,10 @@ def _declares_build(project: Path) -> bool:
 
 def package_projects(cwd: str, changed_paths: set[Path], *, failed=()) -> list[Path]:
     """Build changed packages before failed ancestors that depend on their output."""
-    root = Path(cwd).resolve()
+    # Compare ledger paths in the executor's spelling. Resolving the root alone
+    # expands Windows short names and silently drops every changed file.
+    root = Path(os.path.abspath(cwd))
+    physical_root = root.resolve()
     projects = set()
     affected = {parent for parent in failed if any(path.is_relative_to(parent) for path in changed_paths)}
     for path in changed_paths | affected:
@@ -43,7 +46,7 @@ def package_projects(cwd: str, changed_paths: set[Path], *, failed=()) -> list[P
         directory = path if path.is_dir() else path.parent
         while directory.is_relative_to(root):
             manifest = directory / "package.json"
-            if manifest.is_file() and manifest.resolve().is_relative_to(root):
+            if manifest.is_file() and manifest.resolve().is_relative_to(physical_root):
                 projects.add(directory)
                 break
             if directory == root:
@@ -909,7 +912,7 @@ class DeliveryChecks:
         for r in records:
             if r.denied and r.tool == "bash" and r.request_ref in refs:
                 base = Path(cwd) / (r.path or "")
-                path = (base / r.shell["script"]).resolve() if "script" in r.shell else executed_script(r.cmd or "", base)
+                path = executed_script(r.cmd or "", base, recorded=r.shell.get("script"))
                 if path and (key := self.scope.output_path(path)) in scripts:
                     refused[key] = r.id
         return refused

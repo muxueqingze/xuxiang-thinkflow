@@ -6,7 +6,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import httpx
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -22,6 +21,7 @@ from src.parser import Command
 from src.provider import ProviderConfig, ProviderProfileConfig
 from src.session import SessionStore
 from src.tui import MAX_OUTPUT_CHARS, TuiState, run_tui
+from tests.stream_fixtures import Wire, scripted_client
 
 
 async def wait_for(predicate, *, timeout=3):
@@ -403,29 +403,16 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
         ):
             for provider, steps in cases:
                 requests = []
-
-                async def send(request):
-                    requests.append(json.loads(request.content))
-                    if provider.format == "anthropic":
-                        records = [
-                            {"type": "content_block_delta", "index": 0,
-                             "delta": {"type": "text_delta", "text": "ok"}},
-                            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
-                            {"type": "message_stop"},
-                        ]
-                    else:
-                        records = [{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}]
-                    return httpx.Response(200, text="".join(f"data: {json.dumps(record)}\n\n" for record in records))
-
-                agent = AgentLoop(AgentConfig(cwd=root, provider=provider))
+                replies = (Wire(["ok"], provider.format) for _ in steps)
+                agent = AgentLoop(AgentConfig(cwd=root, provider=provider),
+                                  client_factory=scripted_client(requests, replies))
                 try:
-                    await agent.client.aclose()
-                    agent.client = httpx.AsyncClient(base_url=provider.base_url, transport=httpx.MockTransport(send))
                     controller = InteractiveController(agent, None, False, lambda: None)
                     for command, expected, label in steps:
                         handle_slash_command(command, agent)
                         await agent.run("fixture")
-                        self.assertEqual(agent.stopped_reason, "completed")
+                        self.assertEqual(agent.stopped_reason, "completed", (command, agent.last_error))
+                        self.assertEqual(agent.last_answer, "ok")
                         options = {key: requests[-1][key] for key in ("thinking", "reasoning_effort") if key in requests[-1]}
                         self.assertEqual(options, expected, command)
                         self.assertIn(f"思考 {label}", controller.status_line(120, "workspace-write"))
