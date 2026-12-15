@@ -1,6 +1,6 @@
 {
   "name": "xuxiang-agent",
-  "version": "0.13.0-rc.3",
+  "version": "0.13.0",
   "description": "Xuxiang / ThinkFlow streaming execution agent harness.",
   "author": "沐雪清泽",
   "license": "MIT",

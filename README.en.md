@@ -1,4 +1,4 @@
-> ThinkFlow 0.12.0 adds searchable requests, session recovery and conditional file edits. Read the [upgrade notes (Chinese)](docs/release-0.12.0.md).
+> ThinkFlow 0.13.0 checks delivery against the current files and test results by default. Read the [upgrade notes (Chinese)](docs/release-0.13.0.md).
 
 # Xuxiang ThinkFlow
 
@@ -6,11 +6,11 @@ Language: [中文](README.md) | [English](README.en.md)
 
 [![CI](https://github.com/muxueqingze/xuxiang-thinkflow/actions/workflows/ci.yml/badge.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.12.0-blue.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/releases)
+[![Version](https://img.shields.io/badge/version-0.13.0-blue.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/releases)
 
 > Predictable tool calls do not have to interrupt model reasoning.
 
-**Development build 0.13.0-rc.3** · Describe the task as usual. ThinkFlow tracks explicit milestones separately for each selected subproject. Say “Continue” in the same session to resume with the original assignment, corrections, file versions and verification receipts. See the [delivery checks](docs/configuration.md#默认交付检查), [10,000-row catalog trial](bench/workflows/README.md#万行清册和分阶段写入) and [candidate notes](docs/unreleased.md) in Chinese.
+**Long tasks** · Describe the task as usual. ThinkFlow tracks explicit milestones separately for each selected subproject. Say “Continue” in the same session to resume with the original assignment, corrections, file versions and verification receipts. See the [delivery checks](docs/configuration.md#默认交付检查) and [10,000-row catalog trial](bench/workflows/README.md#万行清册和分阶段写入) in Chinese.
 
 **File edits** · Apply multiple replacements to one file in a single edit. Each match must be unique, observed and disjoint in the original version. A verified search hit supports an exact edit. SDK hosts can bind file conditions to a destination for a single run and check the final reply via `agent.last_answer`. [Examples and SDK extensions (Chinese)](docs/conditional-execution.md)
 
@@ -66,7 +66,7 @@ The 2026-11-11 review follow-up unifies exact read projection across text and bo
 
 `main` is the active development and release branch. See [unreleased changes](docs/unreleased.md), [contributing](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/CONTRIBUTING.en.md), [repository management](docs/repository-management.md), or [report a vulnerability privately](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new).
 
-On Windows, download the [installer](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/ThinkFlow-0.12.0-Windows-x64-Setup.exe), install for your user and open ThinkFlow from the Start menu. It includes Electron/Python and needs no administrator access, Node.js or Python installation. The [portable ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/ThinkFlow-0.12.0-Windows-x64.zip) runs after extracting the complete folder. [SHA-256 checksums](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/SHA256SUMS.txt)
+On Windows, download the [installer](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/ThinkFlow-0.13.0-Windows-x64-Setup.exe), install for your user and open ThinkFlow from the Start menu. It includes Electron/Python and needs no administrator access, Node.js or Python installation. The [portable ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/ThinkFlow-0.13.0-Windows-x64.zip) runs after extracting the complete folder. [SHA-256 checksums](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/SHA256SUMS.txt)
 
 Install the CLI from npm and check the available commands.
 
@@ -76,7 +76,7 @@ thinkflow --help
 xuxiang --help
 ```
 
-To pin the CLI to this release, use `npm install -g xuxiang-agent@0.12.0`. The default installation uses `latest`.
+To pin the CLI to this release, use `npm install -g xuxiang-agent@0.13.0`. The default installation uses `latest`.
 
 CLI requirements:
 

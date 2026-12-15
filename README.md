@@ -4,19 +4,17 @@ Language: [中文](README.md) | [English](README.en.md)
 
 [![CI](https://github.com/muxueqingze/xuxiang-thinkflow/actions/workflows/ci.yml/badge.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.12.0-blue.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/releases)
+[![Version](https://img.shields.io/badge/version-0.13.0-blue.svg)](https://github.com/muxueqingze/xuxiang-thinkflow/releases)
 
 > 可预测式工具调用不需要打断模型的推理与思考。
 
-**开发中的 0.13.0-rc.3**　照常交办即可。项目说明里已写明「交接时再填」的文件，续想会在写入前核对阶段。同一会话里可以交替推进多个子项目，各自保留进度。中断后说「继续」，续想会接上原任务和中途修订，核对当前文件与验收回执。见[默认交付检查](docs/configuration.md#默认交付检查)、[万行清册实测](bench/workflows/README.md#万行清册和分阶段写入)和[候选版变化](docs/unreleased.md)。
-
-**0.12.0**　旧会话升级、长任务恢复和文件条件的用法见[版本说明](docs/release-0.12.0.md)。
+**0.13.0**　照常交办即可。项目说明里已写明「交接时再填」的文件，续想会在写入前核对阶段。同一会话里可以交替推进多个子项目，各自保留进度。中断后说「继续」，续想会接上原任务和中途修订，核对当前文件与验收回执。见[默认交付检查](docs/configuration.md#默认交付检查)、[万行清册实测](bench/workflows/README.md#万行清册和分阶段写入)和[升级说明](docs/release-0.13.0.md)。
 
 **长任务**　忘了第几次改过要求时，直接在桌面「执行」中搜原话，或在命令行输入 `/cmds requests --find 关键词`，再用 `/cmds request:2` 查对应操作。压缩后仍可检索早期要求。中断后保留已写入和待核对的回执，宿主可读取[任务停点](docs/configuration.md#恢复中断任务)。[十阶段接力实测](bench/workflows/README.md#十阶段接力与旧要求检索)
 
 **文件操作**　唯一搜索命中可直接局部编辑。同一文件的多处替换能一次提交，任何一处不匹配就保持原文。已有全文版本过期时，续想按权限重读。SDK 宿主可把文件条件绑定到本次任务的写入目标，并用 `agent.last_answer` 验收答复。[用法和扩展](docs/conditional-execution.md)
 
-**安装 0.12.0** [Windows 桌面安装版](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/ThinkFlow-0.12.0-Windows-x64-Setup.exe) · [便携 ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/ThinkFlow-0.12.0-Windows-x64.zip) · CLI `npm install -g xuxiang-agent`。桌面自带运行时，npm 只安装 CLI。[SHA-256 校验值](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.12.0/SHA256SUMS.txt)
+**安装 0.13.0** [Windows 桌面安装版](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/ThinkFlow-0.13.0-Windows-x64-Setup.exe) · [便携 ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/ThinkFlow-0.13.0-Windows-x64.zip) · CLI `npm install -g xuxiang-agent`。桌面自带运行时，npm 只安装 CLI。[SHA-256 校验值](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/SHA256SUMS.txt)
 
 日常开发与发布使用 `main`。[待发布改动](docs/unreleased.md) · [参与贡献](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/CONTRIBUTING.md) · [仓库管理](docs/repository-management.md) · [私密漏洞报告](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new)
 
@@ -112,7 +110,7 @@ thinkflow --help
 xuxiang --help
 ```
 
-固定安装 0.12.0 可用 `npm install -g xuxiang-agent@0.12.0`。默认安装使用 `latest` 通道。
+固定安装 0.13.0 可用 `npm install -g xuxiang-agent@0.13.0`。默认安装使用 `latest` 通道。
 
 CLI 要求：
 

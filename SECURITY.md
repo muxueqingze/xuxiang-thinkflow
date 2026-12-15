@@ -3,13 +3,13 @@
 ## Supported Versions
 
 The current source is on `main`. Security fixes target `main` and the current
-CLI and Windows desktop release, 0.12.0.
+CLI and Windows desktop release, 0.13.0.
 
 | Version | Supported |
 |---|---|
 | `main` | Yes |
-| `0.12.0` CLI / Desktop | Yes |
-| Earlier releases | Upgrade to 0.12.0 |
+| `0.13.0` CLI / Desktop | Yes |
+| Earlier releases | Upgrade to 0.13.0 |
 
 ## Reporting a Vulnerability
 
