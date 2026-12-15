@@ -64,7 +64,7 @@
 | 接口 | `/thinking` 的选项与请求行为 |
 | --- | --- |
 | DeepSeek 的 OpenAI 兼容接口 | `off` 明确关闭思考。`low`、`high`、`max` 开启思考并发送相应的 `reasoning_effort`。 |
-| Anthropic Messages | `off` 关闭手动预算。可选 `light`、`medium`、`deep`、`max` 或填写数字。正预算从 1,024 tokens 起，且小于 `max_tokens`。状态行显示具体预算。 |
+| Anthropic Messages | `off` 关闭手动预算。可选 `light`、`medium`、`deep`、`max` 或填写数字。正预算从 1,024 tokens 起，且小于 `max_tokens`。也可用 `/thinking adaptive:low|medium|high|max`（或 `/thinking adaptive high`）发送 `thinking.type=adaptive` 与 `output_config.effort`，按强度而非 token 预算控制思考。状态行显示具体预算或 adaptive 档位。 |
 | 其他 OpenAI 兼容接口 | `default` 使用模型默认行为。显式选择 `none`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max` 时，发送对应的 `reasoning_effort`。档位需由所选模型支持。 |
 
 接口契约见 [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)、[Anthropic 手动思考预算](https://platform.claude.com/docs/en/build-with-claude/extended-thinking)和 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)。

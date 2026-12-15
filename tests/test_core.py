@@ -981,7 +981,8 @@ def test_write_config_template_creates_starter_config_without_key():
         assert parsed["max_auto_continues"] == 64
         assert parsed["delivery_verify"] is False
         assert parsed["auto_verify_runnable_artifacts"] is False
-        assert parsed["compaction"]["max_chars"] == 200000
+        assert parsed["compaction"]["max_chars"] == 1000000
+        assert parsed["compaction"]["max_input_tokens"] == 100000
         assert "opencode.ai" not in data
         assert '"compaction"' in data
         try:
@@ -1152,7 +1153,8 @@ def test_create_agent_accepts_native_tool_string_or_list_config():
         assert agent.config.max_auto_continues == 64
         assert agent.config.delivery_verify is False
         assert agent.config.auto_verify_runnable_artifacts is False
-        assert agent.config.compaction.max_chars == 200000
+        assert agent.config.compaction.max_chars == 1000000
+        assert agent.config.compaction.max_input_tokens == 100000
     finally:
         asyncio.run(agent.close())
 
@@ -1594,6 +1596,8 @@ def test_agent_auto_continues_after_transport_error():
             await agent.run("continue test")
             assert len(agent.usage.turns) == 2
             assert agent.usage.turns[0].abort_reason == "length"
+            assert agent.usage.turns[0].usage_reported is False
+            assert agent.usage.turns[0].usage_incomplete_reason == "stream_aborted:length"
             assert broken.closed
             assert agent.stopped_reason == "completed"
             assert not agent.last_error

@@ -193,10 +193,138 @@ class RuntimeUsageTests(unittest.IsolatedAsyncioTestCase):
                                  (30 + (cache_write or 0), 7 if final else 1, 20))
                 self.assertEqual(turn.cache_write_tokens, cache_write)
                 self.assertEqual(turn.usage_reported, expected)
+                self.assertEqual(turn.input_complete, expected)
+                self.assertEqual(turn.usage_final, final)
                 self.assertEqual(totals["usage_complete"], expected)
                 self.assertEqual(totals["partial_usage_requests"], int(not expected))
                 self.assertEqual(totals["unknown_usage_requests"], 0)
-                self.assertEqual(totals["cache_hit_ratio"], None if cache_write is None else 20 / 34)
+                self.assertEqual(totals["cache_hit_ratio"], 20 / 34 if expected else None)
+
+    async def test_zero_placeholder_interrupted_stream_is_unknown_not_known_zero(self):
+        zero = {"input_tokens": 0, "output_tokens": 0,
+                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        content = sse({"type": "message_start", "message": {"usage": zero}})
+        content += sse({"type": "content_block_start", "index": 0,
+                        "content_block": {"type": "text", "text": ""}})
+        content += sse({"type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": "partial answer"}})
+        content += sse({"type": "content_block_stop", "index": 0})
+        agent = await self.run_fixture(lambda _: httpx.Response(200, content=content), "anthropic")
+        turn = agent.usage.turns[0]
+        totals = agent.usage.totals()
+        self.assertFalse(turn.usage_present)
+        self.assertFalse(turn.usage_reported)
+        self.assertFalse(turn.input_complete)
+        self.assertFalse(turn.input_reported)
+        self.assertFalse(turn.usage_final)
+        self.assertTrue(turn.usage_incomplete_reason.startswith("stream_aborted:"))
+        self.assertEqual(turn.raw_usage["input_tokens"], 0)
+        self.assertFalse(totals["usage_complete"])
+        self.assertEqual(totals["reported_turns"], 0)
+        self.assertEqual(totals["partial_usage_requests"], 0)
+        self.assertEqual(totals["unknown_usage_requests"], 1)
+        self.assertEqual((totals["prompt_tokens"], totals["cache_denominator_tokens"],
+                          totals["cache_input_tokens"]), (0, 0, 0))
+        table = agent.usage.per_turn_table()
+        row = next(line for line in table.splitlines() if line.strip().startswith("1 "))
+        self.assertIn("—", row)
+        self.assertNotIn("≥ 0", row)
+        self.assertIn("stream_aborted:", row)
+
+    async def test_anthropic_message_stop_finalizes_pending_usage(self):
+        start = {"input_tokens": 10, "output_tokens": 1,
+                 "cache_read_input_tokens": 20, "cache_creation_input_tokens": 0}
+        content = sse({"type": "message_start", "message": {"usage": start}})
+        content += sse({"type": "content_block_start", "index": 0,
+                        "content_block": {"type": "text", "text": ""}})
+        content += sse({"type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": "complete answer"}})
+        content += sse({"type": "content_block_stop", "index": 0})
+        content += sse({"type": "message_stop"})
+        agent = await self.run_fixture(lambda _: httpx.Response(200, content=content), "anthropic")
+        turn = agent.usage.turns[0]
+        totals = agent.usage.totals()
+        self.assertTrue(turn.usage_final)
+        self.assertFalse(turn.final_output_observed)
+        self.assertFalse(turn.usage_reported)
+        self.assertTrue(turn.input_complete)
+        self.assertFalse(turn.output_reported)
+        self.assertEqual((turn.prompt_tokens, turn.completion_tokens, turn.cached_tokens), (30, 1, 20))
+        self.assertEqual(turn.usage_incomplete_reason, "usage_missing:end_turn")
+        self.assertFalse(totals["usage_complete"])
+        self.assertEqual((totals["reported_turns"], totals["partial_usage_requests"],
+                          totals["unknown_usage_requests"]), (0, 1, 0))
+        self.assertEqual(totals["cache_hit_ratio"], 20 / 30)
+
+    async def test_anthropic_delta_usage_then_stop_completes_usage(self):
+        start = {"input_tokens": 10, "output_tokens": 1,
+                 "cache_read_input_tokens": 20, "cache_creation_input_tokens": 0}
+        content = sse({"type": "message_start", "message": {"usage": start}})
+        content += sse({"type": "content_block_start", "index": 0,
+                        "content_block": {"type": "text", "text": ""}})
+        content += sse({"type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": "complete answer"}})
+        content += sse({"type": "content_block_stop", "index": 0})
+        content += sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                        "usage": {"output_tokens": 7}})
+        content += sse({"type": "message_stop"})
+        agent = await self.run_fixture(lambda _: httpx.Response(200, content=content), "anthropic")
+        turn = agent.usage.turns[0]
+        totals = agent.usage.totals()
+        self.assertTrue(turn.usage_final)
+        self.assertTrue(turn.final_output_observed)
+        self.assertTrue(turn.usage_reported)
+        self.assertTrue(turn.input_complete)
+        self.assertTrue(turn.output_reported)
+        self.assertEqual(turn.completion_tokens, 7)
+        self.assertEqual(turn.usage_incomplete_reason, "")
+        self.assertTrue(totals["usage_complete"])
+
+    async def test_anthropic_zero_input_placeholder_with_output_one_is_unknown(self):
+        start = {"input_tokens": 0, "output_tokens": 1,
+                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        content = sse({"type": "message_start", "message": {"usage": start}})
+        content += sse({"type": "content_block_start", "index": 0,
+                        "content_block": {"type": "text", "text": ""}})
+        content += sse({"type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": "partial"}})
+        content += sse({"type": "content_block_stop", "index": 0})
+        agent = await self.run_fixture(lambda _: httpx.Response(200, content=content), "anthropic")
+        turn = agent.usage.turns[0]
+        totals = agent.usage.totals()
+        self.assertFalse(turn.input_reported)
+        self.assertFalse(turn.output_reported)
+        self.assertFalse(turn.usage_reported)
+        self.assertFalse(totals["usage_complete"])
+        self.assertEqual((totals["partial_usage_requests"], totals["unknown_usage_requests"]), (0, 1))
+
+    async def test_openai_normal_stream_without_usage_reports_usage_missing(self):
+        content = sse({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})
+        content += b"data: [DONE]\n\n"
+        agent = await self.run_fixture(lambda _: httpx.Response(200, content=content), "openai")
+        turn = agent.usage.turns[0]
+        self.assertFalse(turn.usage_present)
+        self.assertFalse(turn.usage_reported)
+        self.assertEqual(turn.usage_incomplete_reason, "usage_missing:end_turn")
+
+    async def test_anthropic_zero_placeholder_normal_stop_has_reason(self):
+        zero = {"input_tokens": 0, "output_tokens": 0,
+                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        content = sse({"type": "message_start", "message": {"usage": zero}})
+        content += sse({"type": "content_block_start", "index": 0,
+                        "content_block": {"type": "text", "text": ""}})
+        content += sse({"type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": "done"}})
+        content += sse({"type": "content_block_stop", "index": 0})
+        content += sse({"type": "message_stop"})
+        agent = await self.run_fixture(lambda _: httpx.Response(200, content=content), "anthropic")
+        turn = agent.usage.turns[0]
+        self.assertTrue(turn.usage_final)
+        self.assertFalse(turn.usage_reported)
+        self.assertTrue(turn.usage_incomplete_reason)
+        self.assertEqual(turn.usage_incomplete_reason, "usage_missing:end_turn")
+        totals = agent.usage.totals()
+        self.assertEqual((totals["partial_usage_requests"], totals["unknown_usage_requests"]), (0, 1))
 
     async def test_anthropic_start_placeholders_do_not_fill_missing_counters(self):
         zero = {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}

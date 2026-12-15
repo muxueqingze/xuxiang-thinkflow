@@ -21,6 +21,7 @@ class ConversationContext:
     summary_entries: list[str] = field(default_factory=list)
     summary_owner: str = ""
     summary: str = ""
+    summary_blocks: list[str] = field(default_factory=list)
     compacted_messages: int = 0
     active_refs: list[str] = field(default_factory=list)
     pending_feedback_from: int | None = None
@@ -147,6 +148,7 @@ class ConversationContext:
             "summary_entries": list(self.summary_entries),
             **({"summary_owner": self.summary_owner} if self.summary_owner else {}),
             "summary": self.summary,
+            "summary_blocks": list(self.summary_blocks),
             "compacted_messages": self.compacted_messages,
             **({"active_refs": list(self.active_refs)} if self.active_refs else {}),
             **({"pending_feedback_from": self.pending_feedback_from}
@@ -155,12 +157,19 @@ class ConversationContext:
 
     @classmethod
     def from_dict(cls, data: dict) -> "ConversationContext":
+        blocks = [str(block) for block in data.get("summary_blocks", []) or []]
+        summary = str(data.get("summary", "") or "")
+        if not blocks and summary:
+            blocks = [summary]
+        if not summary and blocks:
+            summary = blocks[0]
         return cls(
             requests=snapshot_tree(data.get("requests", [])),
             request_positions={int(key): value for key, value in data.get("request_positions", {}).items()},
             summary_entries=list(data.get("summary_entries", [])),
             summary_owner=data.get("summary_owner", ""),
-            summary=data.get("summary", ""),
+            summary=summary,
+            summary_blocks=blocks,
             compacted_messages=data.get("compacted_messages", 0),
             active_refs=list(data.get('active_refs', [])),
             pending_feedback_from=data.get('pending_feedback_from'),

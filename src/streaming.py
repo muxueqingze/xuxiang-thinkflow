@@ -299,6 +299,8 @@ async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | 
                 if tails and event.type == EventType.MESSAGE_STOP:
                     yield StreamEvent(EventType.ERROR, error="Incomplete Unicode character in SSE data.")
                     return
+                if event.type == EventType.MESSAGE_STOP and turn_usage is not None:
+                    turn_usage.finalize_usage(anthropic=True)
                 yield event
                 if event.type in (EventType.MESSAGE_STOP, EventType.ERROR):
                     return

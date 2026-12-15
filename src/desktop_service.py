@@ -350,8 +350,13 @@ class DesktopService:
             raise ValueError("模型协议须为 openai 或 anthropic。")
         if config["security_profile"] not in ("balanced", "read-only", "open"):
             raise ValueError("无效权限模式。")
-        if config["reasoning_effort"] not in OPENAI_EFFORTS:
-            raise ValueError("无效推理强度。")
+        if config["thinking_mode"] not in ("disabled", "enabled", "adaptive") or config["reasoning_effort"] not in OPENAI_EFFORTS:
+            raise ValueError("无效思考模式或推理强度。")
+        if config["thinking_mode"] == "adaptive":
+            if config["provider"] != "anthropic":
+                raise ValueError("adaptive 思考模式仅支持 anthropic 协议。")
+            if config["reasoning_effort"] not in ("low", "medium", "high", "max"):
+                raise ValueError("Anthropic adaptive 推理强度须为 low、medium、high 或 max。")
         if type(config['thinking_budget']) is not int or config['thinking_budget'] < 0:
             raise ValueError('思考预算须为非负整数。')
         for field in ("base_url", "api_path", "model", "api_key", "system_prompt"):
@@ -369,7 +374,7 @@ class DesktopService:
         if config["provider"] == "anthropic" and budget is None:
             raise ValueError("Anthropic 必须设置正整数 max_tokens，不支持省略输出预算。")
         config["max_tokens"] = budget
-        if config['provider'] == 'anthropic':
+        if config['provider'] == 'anthropic' and config['thinking_mode'] != 'adaptive':
             validate_thinking_budget(provider, config['thinking_budget'])
         for name, maximum in (("max_run_turns", 1000), ("max_run_seconds", 86400)):
             value = config[name]

@@ -24,11 +24,13 @@
     "compaction": {
         "enabled": true,
         "max_messages": 80,
-        "max_chars": 200000,
+        "max_chars": 1000000,
         "keep_recent_messages": 30,
         "max_summary_chars": 16000,
         "max_item_chars": 900,
-        "max_input_tokens": 0,
+        "max_summary_blocks": 4,
+        "max_summary_entries": 1000,
+        "max_input_tokens": 100000,
         "keep_recent_tokens": 0,
         "prior_attachment_chars": 8000
     },

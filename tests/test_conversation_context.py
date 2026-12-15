@@ -66,8 +66,10 @@ class CompactionHistoryTests(unittest.TestCase):
         self.assertEqual([item['text'] for item in history.requests], [original, revision])
         self.assertEqual(sum(m.get('content') == revision for m in messages), 1)
         self.assertNotIn(original, [m.get('content') for m in messages])
+        summary_text = "\n".join(m['content'] for m in messages
+                                  if m.get('role') == 'user' and COMPACTION_HEADER in m['content'])
         self.assertIn('request:1', messages[0]['content'])
-        self.assertIn('request:2', messages[0]['content'])
+        self.assertIn('request:2', summary_text)
         self.assertIn('ORIGINAL_MIDDLE_RULE', history.recall('request:1', 6990, 80))
         self.assertIn(revision, history.recall('request:2'))
 

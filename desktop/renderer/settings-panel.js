@@ -29,19 +29,24 @@ function updateThinkingSettings() {
   const form = $('settings-form'), anthropic = form.elements.provider.value === 'anthropic';
   const model = form.elements.model.value.split('/').pop();
   const deepseek = /^deepseek(?:-|$)/i.test(model) || /^https?:\/\/api\.deepseek\.com(?:[/:]|$)/i.test(form.elements.base_url.value);
-  $('thinking-settings-fields').hidden = anthropic; $('thinking-budget-field').hidden = !anthropic;
-  $('thinking-mode-label').textContent = deepseek ? '思考模式' : '推理方式';
-  form.elements.thinking_mode.options[0].textContent = deepseek ? '关闭' : '跟随模型默认';
-  form.elements.thinking_mode.options[1].textContent = deepseek ? '启用' : '指定思考强度';
+  if (!anthropic && form.elements.thinking_mode.value === 'adaptive') form.elements.thinking_mode.value = 'disabled';
+  const mode = form.elements.thinking_mode.value;
+  const adaptive = anthropic && mode === 'adaptive';
+  if (adaptive && !['low','medium','high','max'].includes(form.elements.reasoning_effort.value)) form.elements.reasoning_effort.value = 'high';
+  $('thinking-settings-fields').hidden = false; $('thinking-budget-field').hidden = !anthropic || mode !== 'enabled';
+  $('thinking-mode-label').textContent = anthropic || deepseek ? '思考模式' : '推理方式';
+  form.elements.thinking_mode.options[0].textContent = anthropic ? '关闭' : deepseek ? '关闭' : '跟随模型默认';
+  form.elements.thinking_mode.options[1].textContent = anthropic ? '预算模式' : deepseek ? '启用' : '指定思考强度';
+  form.elements.thinking_mode.options[2].hidden = !anthropic; form.elements.thinking_mode.options[2].disabled = !anthropic;
   const effort = form.elements.reasoning_effort, aliases = state.thinking.deepseek_aliases;
-  for (const option of effort.options) option.hidden = deepseek && Object.hasOwn(aliases, option.value);
+  for (const option of effort.options) option.hidden = (deepseek && Object.hasOwn(aliases, option.value)) || (adaptive && !['low','medium','high','max'].includes(option.value));
   if (deepseek && aliases[effort.value]) {
     const choice = aliases[effort.value];
     if (choice === 'off') form.elements.thinking_mode.value = 'disabled';
     effort.value = choice === 'off' ? 'high' : choice;
   }
-  form.elements.reasoning_effort.disabled = form.elements.thinking_mode.value !== 'enabled';
-  $('thinking-settings-hint').textContent = anthropic ? '0 关闭；启用时至少 1024 token，且小于「上下文与运行」中的输出上限。' : deepseek ? '关闭、低、高、最高，按所选档位发送到 DeepSeek。' : '默认不覆盖模型设置；指定后按该接口的 reasoning_effort 参数发送。';
+  form.elements.reasoning_effort.disabled = anthropic ? !adaptive : form.elements.thinking_mode.value !== 'enabled';
+  $('thinking-settings-hint').textContent = adaptive ? 'Adaptive 按所选强度发送 thinking.type=adaptive 与 output_config.effort，不受 token 预算限制。' : anthropic ? '0 关闭；启用时至少 1024 token，且小于「上下文与运行」中的输出上限；或在思考模式选择 Adaptive。' : deepseek ? '关闭、低、高、最高，按所选档位发送到 DeepSeek。' : '默认不覆盖模型设置；指定后按该接口的 reasoning_effort 参数发送。';
 }
 function initializeSettingsPanel() {
   function searchSettings() {

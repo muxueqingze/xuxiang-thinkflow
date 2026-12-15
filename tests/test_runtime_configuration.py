@@ -84,7 +84,9 @@ class RuntimeConfigurationTests(unittest.TestCase):
         levels = [o.text for o in complete(Document('/thinking '), None)]
         self.assertIn('light', levels)
         self.assertIn('12000', levels)
-        self.assertTrue(all(thinking_preset_value(value) is not None for value in levels))
+        self.assertTrue(all(
+            (value.startswith('adaptive:') and value.split(':', 1)[1] in ('low', 'medium', 'high', 'max'))
+            or thinking_preset_value(value) is not None for value in levels))
         with patch("src.cli.renderer.render_error") as error:
             handle_slash_command('/sandbox unknown', agent)
         self.assertIn('read-only', error.call_args.args[0])

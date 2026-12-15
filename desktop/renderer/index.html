@@ -829,6 +829,7 @@
                   ><select name="thinking_mode">
                     <option value="disabled">关闭（默认）</option>
                     <option value="enabled">启用</option>
+                    <option value="adaptive">Adaptive（按强度）</option>
                   </select></label
                 ><label
                   ><span id="thinking-effort-label">思考强度</span
@@ -919,7 +920,7 @@
                     >输入 token 触发预算<input
                       data-runtime-path="compaction.max_input_tokens"
                       min="0"
-                      placeholder="默认 0 · 不启用 token 阈值"
+                      placeholder="默认 100000 token；0 关闭"
                       type="number"
                   /></label>
                   <label

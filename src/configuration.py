@@ -67,10 +67,30 @@ def validate_runtime_settings(config: dict) -> None:
         value = config.get(section) or {}
         if 'enabled' in value and type(value['enabled']) is not bool:
             raise ValueError(f'{section}.enabled must be boolean')
-    for key in ('max_input_tokens', 'keep_recent_tokens', 'prior_attachment_chars'):
+    for key in ('max_input_tokens', 'keep_recent_tokens', 'prior_attachment_chars',
+                'max_summary_blocks', 'max_summary_entries'):
         value = (config.get('compaction') or {}).get(key, 0)
         if type(value) is not int or value < 0:
             raise ValueError(f'compaction.{key} must be a non-negative integer')
+    if 'thinking_mode' in config and config['thinking_mode'] not in ('disabled', 'enabled', 'adaptive'):
+        raise ValueError('thinking_mode must be disabled, enabled or adaptive')
+    if config.get('thinking_mode') == 'adaptive':
+        provider_format = config.get('provider')
+        providers = config.get('providers')
+        active = str(config.get('active_provider') or '')
+        if isinstance(providers, dict):
+            profile = providers.get(active)
+            if isinstance(profile, dict) and profile.get('provider'):
+                provider_format = profile['provider']
+        if provider_format is None:
+            # Runtime defaults to openai when provider is omitted.
+            provider_format = 'openai'
+        if provider_format != 'anthropic':
+            raise ValueError('thinking_mode=adaptive requires provider anthropic')
+        if 'reasoning_effort' in config:
+            effort = config['reasoning_effort']
+            if not isinstance(effort, str) or effort.strip().lower() not in ('low', 'medium', 'high', 'max'):
+                raise ValueError('adaptive reasoning_effort must be low, medium, high or max')
 
 
 def merge_settings(base: dict, override: dict) -> dict:

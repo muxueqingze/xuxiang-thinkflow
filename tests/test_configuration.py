@@ -1,4 +1,5 @@
 """User defaults, project overrides, CLI edits and the public runtime agree."""
+import asyncio
 import contextlib
 import io
 import json
@@ -15,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.configuration import (Configuration, load_configuration, merge_settings,
                                read_config, redact_config, write_config)
-from src.provider import (ProviderConfig, openai_thinking_options, thinking_kind,
-                          thinking_setting)
+from src.provider import (AnthropicProvider, ProviderConfig, anthropic_thinking_options,
+                          openai_thinking_options, thinking_kind, thinking_label, thinking_setting)
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -264,6 +265,104 @@ class ThinkingKindTests(unittest.TestCase):
                                         thinking_mode='enabled', reasoning_effort='none')
                 self.assertEqual(thinking_setting(config), 'off')
                 self.assertEqual(openai_thinking_options(config), options)
+
+    def test_anthropic_adaptive_thinking_options_and_labels(self):
+        config = ProviderConfig(format='anthropic', base_url='https://example.test', model='claude',
+                                max_tokens=8192, thinking_mode='adaptive', reasoning_effort='low',
+                                thinking_budget=512)
+        self.assertEqual(anthropic_thinking_options(config),
+                         {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'low'}})
+        self.assertEqual(thinking_setting(config), 'low')
+        self.assertEqual(thinking_label(config), 'adaptive · low')
+        self.assertEqual(thinking_kind(config), 'anthropic')
+        config.reasoning_effort = 'high'
+        self.assertEqual(anthropic_thinking_options(config),
+                         {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'high'}})
+        self.assertEqual(thinking_label(config), 'adaptive · high')
+
+    def test_anthropic_enabled_budget_and_disabled_semantics_unchanged(self):
+        config = ProviderConfig(format='anthropic', base_url='https://example.test', model='claude',
+                                max_tokens=8192, thinking_mode='enabled', thinking_budget=1024,
+                                reasoning_effort='low')
+        self.assertEqual(anthropic_thinking_options(config),
+                         {'thinking': {'type': 'enabled', 'budget_tokens': 1024}})
+        self.assertEqual(thinking_setting(config), 1024)
+        self.assertEqual(thinking_label(config), '1,024 tokens')
+        config.thinking_budget = 0
+        config.thinking_mode = 'disabled'
+        self.assertEqual(anthropic_thinking_options(config), {})
+        self.assertEqual(thinking_setting(config), 0)
+        self.assertEqual(thinking_label(config), '关闭')
+
+    def test_adaptive_validation_rejects_wrong_format_and_invalid_efforts(self):
+        with self.assertRaises(ValueError):
+            ProviderConfig(format='openai', base_url='https://example.test', model='gpt', thinking_mode='adaptive')
+        for effort in ('none', 'off', 'minimal', 'xhigh', 'bogus', ''):
+            with self.subTest(effort=effort), self.assertRaises(ValueError):
+                ProviderConfig(format='anthropic', base_url='https://example.test', model='claude',
+                               max_tokens=8192, thinking_mode='adaptive', reasoning_effort=effort)
+        from src.runtime import build_agent_config
+        with self.assertRaises(ValueError):
+            build_agent_config({'provider': 'openai', 'base_url': 'https://example.test', 'model': 'gpt',
+                                'thinking_mode': 'adaptive'}, system_prompt='')
+        with self.assertRaises(ValueError):
+            build_agent_config({'provider': 'anthropic', 'base_url': 'https://example.test', 'model': 'claude',
+                                'max_tokens': 8192, 'thinking_mode': 'adaptive', 'reasoning_effort': 'none'},
+                               system_prompt='')
+        runtime = build_agent_config({'provider': 'anthropic', 'base_url': 'https://example.test',
+                                      'model': 'claude', 'max_tokens': 8192, 'thinking_mode': 'adaptive',
+                                      'reasoning_effort': 'max'}, system_prompt='')
+        self.assertEqual(anthropic_thinking_options(runtime.provider),
+                         {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'max'}})
+
+    def test_anthropic_provider_stream_create_sends_adaptive_body(self):
+        import httpx
+        config = ProviderConfig(format='anthropic', base_url='https://example.test', model='claude',
+                                max_tokens=8192, thinking_mode='adaptive', reasoning_effort='medium',
+                                anthropic_prompt_cache=True)
+        bodies = []
+
+        async def scenario():
+            provider = AnthropicProvider(config)
+            async def send(request):
+                bodies.append(json.loads(request.content))
+                return httpx.Response(200, text='')
+            await provider.client.aclose()
+            provider.client = httpx.AsyncClient(base_url=config.base_url, transport=httpx.MockTransport(send))
+            try:
+                response = await provider.stream_create([{'role': 'user', 'content': 'hi'}], 'system')
+                await response.aclose()
+            finally:
+                await provider.close()
+        asyncio.run(scenario())
+        self.assertEqual(bodies[0]['thinking'], {'type': 'adaptive'})
+        self.assertEqual(bodies[0]['output_config'], {'effort': 'medium'})
+        self.assertEqual(bodies[0]['max_tokens'], 8192)
+        self.assertEqual(bodies[0]['cache_control'], {'type': 'ephemeral'})
+
+    def test_runtime_adaptive_validation_defaults_provider_and_normalizes_effort(self):
+        from src.configuration import validate_runtime_settings
+        with self.assertRaises(ValueError):
+            validate_runtime_settings({'thinking_mode': 'adaptive'})
+        with self.assertRaises(ValueError):
+            validate_runtime_settings({'provider': 'openai', 'thinking_mode': 'adaptive'})
+        validate_runtime_settings({'provider': 'anthropic', 'thinking_mode': 'adaptive',
+                                   'reasoning_effort': 'HIGH'})
+        for effort in ('none', 'NONE', 'xhigh', 'bogus', None):
+            with self.subTest(effort=effort), self.assertRaises(ValueError):
+                validate_runtime_settings({'provider': 'anthropic', 'thinking_mode': 'adaptive',
+                                           'reasoning_effort': effort})
+
+    def test_desktop_validation_accepts_only_anthropic_adaptive(self):
+        from src.desktop_service import DEFAULT_CONFIG, DesktopService
+        base = {**DEFAULT_CONFIG, 'provider': 'anthropic', 'base_url': 'https://example.test',
+                'model': 'claude', 'max_tokens': 8192, 'thinking_mode': 'adaptive', 'reasoning_effort': 'high'}
+        candidate = dict(base)
+        DesktopService._validate_config(candidate)
+        for patch in ({'provider': 'openai', 'thinking_mode': 'adaptive'},
+                      {'reasoning_effort': 'xhigh'}, {'reasoning_effort': 'none'}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                DesktopService._validate_config({**base, **patch})
 
 
 if __name__ == '__main__':

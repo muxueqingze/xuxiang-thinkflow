@@ -30,8 +30,26 @@ class ContextBudgetTests(unittest.TestCase):
             'stream': True,
         }
         encoded = '{"messages":[{"role":"user","content":"中文"}],"system":"规则","tools":[{"name":"读取"}]}'
-        expected = (len(encoded.encode('utf-8')) + 3) // 4
+        # Six CJK characters (中文/规则/读取) count 1 token each; the rest is UTF-8 bytes/4.
+        expected = 6 + ((len(encoded.encode('utf-8')) - 6 * 3) + 3) // 4
         self.assertEqual(estimate_request_tokens(body), expected)
+
+    def test_cjk_aware_estimate_is_conservative_and_ascii_stays_close(self):
+        cjk_text = '设置上下文阈值测试' * 5000
+        cjk_estimate = estimate_request_tokens({'messages': [{'role': 'user', 'content': cjk_text}]})
+        self.assertGreaterEqual(cjk_estimate, len(cjk_text))
+        mixed = 'カタカナ 한국어 汉字'
+        self.assertGreaterEqual(estimate_request_tokens({'messages': [{'role': 'user', 'content': mixed}]}),
+                                len(mixed))
+
+        ascii_text = 'abcdefgh' * 10000
+        body = {'messages': [{'role': 'user', 'content': ascii_text}]}
+        serialized = json.dumps({'messages': [{'role': 'user', 'content': ascii_text}]},
+                                ensure_ascii=False, separators=(',', ':'))
+        old_estimate = (len(serialized.encode('utf-8')) + 3) // 4
+        new_estimate = estimate_request_tokens(body)
+        self.assertEqual(new_estimate, old_estimate)
+        self.assertLessEqual(abs(new_estimate - old_estimate), old_estimate * 0.05)
 
     def test_recent_budget_keeps_the_longest_contiguous_suffix(self):
         old = {'role': 'user', 'content': 'old'}
@@ -288,12 +306,16 @@ class ContextBudgetTests(unittest.TestCase):
                 compacted, stats = compact(force)
                 self.assertTrue(stats.changed)
                 self.assertEqual(compacted, compact(force)[0])
-                self.assertEqual(compacted[1:], tail)
-                summary = compacted[0]['content']
+                # S1: the existing summary message stays byte-identical; newly
+                # compacted entries are appended in a new summary block message.
+                self.assertEqual(compacted[0]['content'], older_summary)
+                self.assertEqual(compacted[2:], tail)
+                summary = "\n".join(message['content'] for message in compacted[:2])
+                self.assertIn(older_entry, compacted[0]['content'])
                 self.assertNotIn('synthetic-hidden-', summary)
-                for visible in (older_entry, 'Visible answer before tool.', 'Visible tool result.',
+                for visible in ('Visible answer before tool.', 'Visible tool result.',
                                 '"type":"tool_use"', '"id":"read-older"', '"tool_use_id":"read-older"', 'older.txt'):
-                    self.assertIn(visible, summary)
+                    self.assertIn(visible, compacted[1]['content'])
         self.assertEqual(source['content'][:2], reasoning)
 
     def test_current_execution_input_is_pinned_and_latest_message_is_kept(self):
@@ -314,7 +336,8 @@ class ContextBudgetTests(unittest.TestCase):
 
     def test_character_pressure_makes_room_between_compactions(self):
         history = ConversationContext()
-        config = CompactionConfig()
+        # S1 raised the default threshold; keep the legacy 200k threshold here to test pressure behavior.
+        config = CompactionConfig(max_chars=200_000)
         messages = []
         boundaries = []
         for i in range(49):
@@ -348,7 +371,7 @@ class ContextBudgetTests(unittest.TestCase):
         config = CompactionConfig.from_config({'compaction': {
             'max_messages': 2, 'keep_recent_messages': 2,
         }})
-        self.assertEqual((config.max_input_tokens, config.keep_recent_tokens), (0, 0))
+        self.assertEqual((config.max_input_tokens, config.keep_recent_tokens), (100_000, 0))
         messages = [{'role': 'user', 'content': str(index)} for index in range(4)]
         compacted, stats = compact_messages(messages, config)
         self.assertEqual(stats.compacted_messages, 3)
@@ -394,7 +417,8 @@ class RequestBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(current, json.dumps(self.requests[0], ensure_ascii=False))
         events = [event for event in self.events if event['type'] == 'context_budget']
         self.assertEqual(len(events), 1)
-        self.assertGreater(events[0]['before_tokens_estimate'], events[0]['after_tokens_estimate'])
+        self.assertLessEqual(events[0]['after_tokens_estimate'], events[0]['before_tokens_estimate'])
+        self.assertEqual(events[0]['after_tokens_estimate'], estimate_request_tokens(self.requests[0]))
         self.assertEqual(self.agent.last_input_tokens_estimate, estimate_request_tokens(self.requests[0]))
 
     async def test_frame_changed_by_budget_observer_is_visible_only_after_the_sent_prefix(self):

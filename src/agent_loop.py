@@ -39,6 +39,7 @@ from .streaming import REJECTED_STOPS, TRUNCATED_STOPS, CheckOrder, EventType, p
 from .native_calls import InvalidNativeBatch, NativeCalls
 from .deepseek_dsml import DeepSeekToolFallback, has_unexecuted_markup, is_reasoning_calls_batch
 from .provider import ProviderConfig, is_deepseek, request_headers, request_path, stream_body
+from .http_env import normalize_no_proxy_environment
 from .prompts import build_protocol_prompt
 from .task_plan import PLAN_SCHEMA, validate_plan
 from .security import SecurityPolicy
@@ -670,6 +671,7 @@ class AgentLoop:
     @cached_property
     def client(self) -> httpx.AsyncClient:
         """Opening a workspace or restoring a session needs no HTTP connection."""
+        normalize_no_proxy_environment()
         return self._client_factory(
             base_url=self.config.provider.base_url,
             headers=self._build_headers(),
@@ -808,8 +810,11 @@ class AgentLoop:
         return self.config.security.redact_text(self.executor.redact_output(text))
 
     def _projected_history(self, messages, reasoning_source, *, report: bool = True) -> list[dict]:
-        complete_reads = {record.id: record.output_chars for record in self.context.records
-                          if record.tool == 'read' and record.status == 'success' and not record.truncated}
+        complete_reads = {
+            record.id: (record.output_chars,
+                        hashlib.sha1(record.stdout.encode("utf-8")).hexdigest())
+            for record in self.context.records
+            if record.tool == 'read' and record.status == 'success' and not record.truncated}
         history = self._attachment_view(messages)
         # Strip foreign reasoning before deciding whether it can stand in for
         # a file body. Only content actually sent can justify deduplication.
@@ -981,7 +986,7 @@ class AgentLoop:
                 self.view.render_error(self.last_error)
             if self.last_answer is not None and self.stopped_reason == 'completed' and not self.last_error:
                 self.conversation.finish_attachments()
-            self.compact(force=False)
+            self.compact(force=False, request_size=self._current_request_size())
         except asyncio.CancelledError:
             cancelled = True
             self.stopped_reason = "cancelled"
@@ -1278,6 +1283,19 @@ class AgentLoop:
         """Run deterministic compaction and keep stats for status output."""
         return self._compact_history(self.config.compaction, force=force, request_size=request_size)
 
+    def _current_request_size(self) -> tuple[int, list[int]]:
+        """Estimate current messages for boundary compaction calls."""
+        reasoning_source = self._reasoning_source()
+        request_format = self.config.provider.format
+        anthropic_source = reasoning_source if request_format == 'anthropic' else None
+        history = self._messages_with_runtime_status()
+        projected = self._projected_history(history, reasoning_source, report=False)
+        costs = [sum(estimate_message_tokens(item) for item in project_messages(
+                     self._attach_saved_runtime(message), request_format,
+                     anthropic_source=anthropic_source))
+                 for message in projected[:len(self.messages)]]
+        return estimate_request_tokens({"messages": projected}), costs
+
     def _refocus_assignment(self):
         # A compacted task can accumulate a tail of rejected progress claims.
         # Pin the original requests and the fresh index instead of replaying that tail.
@@ -1348,7 +1366,7 @@ class AgentLoop:
             await self._delivery.prepare(
                 self.executor, self.workspace_guides, self.events.emit,
                 read=not self.tool_registry.is_override("read") and self.tool_registry.is_available("read"))
-        compact_stats = self.compact(force=False)
+        compact_stats = self.compact(force=False, request_size=self._current_request_size())
         # Deduplicate against the history that will actually reach the provider.
         # Pending receipt payloads survive compact_history until this injection.
         self._append_pending_injection()
@@ -1783,6 +1801,11 @@ class AgentLoop:
             # Keep historical diagnostics without routing an empty stop through
             # syntax recovery or enabling a different tool protocol.
             usage.abort_reason = AbortReason.TOOL_FAILED
+        if not usage.usage_reported:
+            if usage.abort_reason in (AbortReason.END_TURN, "stop", ""):
+                usage.usage_incomplete_reason = f"usage_missing:{usage.abort_reason or 'end_turn'}"
+            else:
+                usage.usage_incomplete_reason = f"stream_aborted:{usage.abort_reason}"
         response_at = len(self.messages)
 
         if turn.reason == AbortReason.TOOL_USE:
@@ -2135,6 +2158,10 @@ class AgentLoop:
                 if retryable and attempt + 1 < attempts:
                     await asyncio.sleep(self.config.retry_backoff_seconds * (2 ** attempt))
                     continue
+                self.last_error = f"API 调用失败: {e}"
+                self.view.render_error(self.last_error)
+                return None
+            except Exception as e:
                 self.last_error = f"API 调用失败: {e}"
                 self.view.render_error(self.last_error)
                 return None

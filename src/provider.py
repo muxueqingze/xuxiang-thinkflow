@@ -11,10 +11,14 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .http_env import normalize_no_proxy_environment
+
 
 DEEPSEEK_EFFORTS = ("low", "high", "max")
 OPENAI_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 DEEPSEEK_EFFORT_ALIASES = {"none": "off", "minimal": "low", "medium": "high", "xhigh": "high", "ultra": "max"}
+ADAPTIVE_EFFORTS = ("low", "medium", "high", "max")
+THINKING_MODES = ("disabled", "enabled", "adaptive")
 THINKING_PRESETS = [
     ("off", 0, "关闭手动思考预算"),
     ("light", 1024, "轻量思考"),
@@ -49,8 +53,7 @@ def output_budget_options(config, provider_format: Optional[str] = None) -> dict
 
 
 def _validate_provider_settings(config) -> None:
-    if config.thinking_mode not in ("disabled", "enabled"):
-        raise ValueError("thinking_mode 须为 disabled 或 enabled")
+    validate_thinking_settings(config)
     if config.prompt_cache_key is not None and not isinstance(config.prompt_cache_key, str):
         raise ValueError('prompt_cache_key must be a string or null')
     if type(config.anthropic_prompt_cache) is not bool:
@@ -210,6 +213,7 @@ class _StreamProvider:
 
     def __init__(self, config: ProviderConfig):
         self.config = config
+        normalize_no_proxy_environment()
         self.client = httpx.AsyncClient(
             base_url=config.base_url, headers=request_headers(self.protocol, config.api_key),
             timeout=httpx.Timeout(300.0, connect=30.0),
@@ -265,6 +269,7 @@ def thinking_choices(config: ProviderConfig) -> list[str | int]:
         choices = [n for _, n, _ in THINKING_PRESETS if not n or config.max_tokens and n < config.max_tokens]
         if config.thinking_budget not in choices:
             choices.append(config.thinking_budget)
+        choices.extend(f"adaptive:{effort}" for effort in ADAPTIVE_EFFORTS)
         return choices
     return ["off", *DEEPSEEK_EFFORTS] if kind == "deepseek" else ["default", *OPENAI_EFFORTS]
 
@@ -273,6 +278,8 @@ def thinking_setting(config: ProviderConfig) -> str | int:
     """Return the budget or effort that applies to the selected wire format."""
     kind = thinking_kind(config)
     if kind == "anthropic":
+        if config.thinking_mode == "adaptive":
+            return normalize_thinking_effort(config.reasoning_effort)
         return config.thinking_budget
     if kind == "deepseek":
         if config.thinking_mode == "disabled":
@@ -283,6 +290,8 @@ def thinking_setting(config: ProviderConfig) -> str | int:
 
 def thinking_label(config: ProviderConfig) -> str:
     setting = thinking_setting(config)
+    if thinking_kind(config) == "anthropic" and config.thinking_mode == "adaptive":
+        return f"adaptive · {setting}"
     if setting == 0 or setting == "off":
         return "关闭"
     if setting == "default":
@@ -290,6 +299,26 @@ def thinking_label(config: ProviderConfig) -> str:
     if isinstance(setting, int):
         return f"{setting:,} tokens"
     return setting
+
+
+def normalize_thinking_effort(value) -> str:
+    effort = str(value or "").strip().lower()
+    if effort not in ADAPTIVE_EFFORTS:
+        raise ValueError("Anthropic adaptive 思考强度须为 " + "/".join(ADAPTIVE_EFFORTS))
+    return effort
+
+
+def validate_thinking_effort(config: ProviderConfig) -> None:
+    normalize_thinking_effort(config.reasoning_effort)
+
+
+def validate_thinking_settings(config) -> None:
+    if config.thinking_mode not in THINKING_MODES:
+        raise ValueError("thinking_mode 须为 disabled、enabled 或 adaptive")
+    if config.thinking_mode == "adaptive":
+        if config.format != "anthropic":
+            raise ValueError("thinking_mode=adaptive 仅支持 anthropic 协议")
+        validate_thinking_effort(config)
 
 
 def validate_thinking_budget(config: ProviderConfig, budget: int) -> None:
@@ -302,6 +331,11 @@ def validate_thinking_budget(config: ProviderConfig, budget: int) -> None:
 
 
 def anthropic_thinking_options(config: ProviderConfig) -> dict:
+    if config.format != "anthropic":
+        raise ValueError("Anthropic thinking options require anthropic format")
+    if config.thinking_mode == "adaptive":
+        effort = normalize_thinking_effort(config.reasoning_effort)
+        return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
     budget = config.thinking_budget
     validate_thinking_budget(config, budget)
     return {"thinking": {"type": "enabled", "budget_tokens": budget}} if budget else {}

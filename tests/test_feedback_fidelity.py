@@ -47,9 +47,12 @@ class FeedbackFidelityTests(unittest.IsolatedAsyncioTestCase):
         async def steer():
             return [incoming.pop()] if incoming else []
 
+        # The S1 default thresholds (1M chars / 100k tokens) intentionally no longer
+        # compact this fixture; set the legacy character threshold explicitly.
         agent, requests = await self.scripted(
             Wire(['<tf-read id="1" path="A" />\n<tf-read id="2" path="B" />']),
-            Wire(['Done.']), Wire(['Next answer.']), steering=steer)
+            Wire(['Done.']), Wire(['Next answer.']), steering=steer,
+            compaction=CompactionConfig(max_chars=200_000))
         await agent.run('Read both.')
         self.assertEqual(len(requests), 2)
         first = json.dumps(requests[1]['messages'])

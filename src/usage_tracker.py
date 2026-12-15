@@ -55,6 +55,9 @@ class TurnUsage:
     non_cached_input_tokens: int | None = None
     raw_usage: dict = field(default_factory=dict)
     input_complete: bool = False
+    usage_final: bool = False
+    final_output_observed: bool = False
+    usage_incomplete_reason: str = ""
 
     @property
     def total_tokens(self) -> int:
@@ -78,9 +81,11 @@ class TurnUsage:
                 self.raw_usage[key] = value
         counts = self.raw_usage
         if anthropic:
-            prompt = _token_count(counts.get("input_tokens"))
-            completion = _token_count(counts.get("output_tokens"))
             final_output = _token_count(usage.get("output_tokens"))
+        else:
+            final_output = _token_count(usage.get("completion_tokens"), usage.get("output_tokens"), usage.get("output"))
+        if anthropic:
+            prompt = _token_count(counts.get("input_tokens"))
             cached = _token_count(counts.get("cache_read_input_tokens"))
             cache_write = _token_count(counts.get("cache_creation_input_tokens"))
             if not (prompt or cached or cache_write):
@@ -88,14 +93,31 @@ class TurnUsage:
                 # Keep the raw frame but never carry its zeros into a real delta.
                 if not final or not final_output:
                     return
-                prompt = cached = cache_write = None
+        # Only the final event's own usage payload proves the final output count;
+        # message_start placeholders must not be promoted by finalize_usage().
+        if final and final_output is not None:
+            self.final_output_observed = True
+        self._recompute_usage(anthropic=anthropic, final=final)
+
+    def _recompute_usage(self, *, anthropic: bool, final: bool) -> None:
+        counts = self.raw_usage
+        if anthropic:
+            prompt = _token_count(counts.get("input_tokens"))
+            completion = _token_count(counts.get("output_tokens"))
+            cached = _token_count(counts.get("cache_read_input_tokens"))
+            cache_write = _token_count(counts.get("cache_creation_input_tokens"))
+            if not (prompt or cached or cache_write) and not self.final_output_observed:
+                # Keep a zero-input placeholder frame unclassified: no output
+                # counter is promoted from it, even when finalize_usage() runs.
+                if final:
+                    self.usage_final = True
+                return
             self.cache_write_tokens = cache_write
             self.non_cached_input_tokens = None if prompt is None else prompt + (cache_write or 0)
             self.prompt_tokens = (prompt or 0) + (cached or 0) + (cache_write or 0)
         else:
             prompt = _token_count(counts.get("prompt_tokens"), counts.get("input_tokens"), counts.get("input"))
             completion = _token_count(counts.get("completion_tokens"), counts.get("output_tokens"), counts.get("output"))
-            final_output = _token_count(usage.get("completion_tokens"), usage.get("output_tokens"), usage.get("output"))
             cache_miss = _token_count(counts.get("prompt_cache_miss_tokens"))
             cached = _token_count(
                 counts.get("prompt_tokens_details", {}).get("cached_tokens"),
@@ -120,21 +142,46 @@ class TurnUsage:
                 self.non_cached_input_tokens = prompt - cached
             self.prompt_tokens = prompt or 0
         self.usage_present = True
+        if final:
+            self.usage_final = True
         input_complete = prompt is not None
         if anthropic:
             self.input_reported = input_complete or cached is not None or cache_write is not None
             input_complete = input_complete and cached is not None and cache_write is not None
+            if (prompt or 0) + (cached or 0) + (cache_write or 0) == 0:
+                # message_start placeholders (all-zero input) are not known input.
+                input_complete = False
+                self.input_reported = False
+                self.cache_read_reported = False
+                self.non_cached_input_tokens = None
+            elif not self.usage_final:
+                input_complete = False
         else:
             self.input_reported = input_complete
+        if anthropic and not self.usage_final:
+            input_complete = False
         self.input_complete = input_complete
-        self.output_reported = completion is not None
-        self.cache_read_reported = cached is not None
+        if anthropic:
+            # An output placeholder is never reported output until a final event
+            # explicitly carries output_tokens.
+            self.output_reported = bool(self.usage_final and self.final_output_observed
+                                        and completion is not None)
+        else:
+            self.output_reported = completion is not None
+        if not anthropic or (prompt or 0) + (cached or 0) + (cache_write or 0) != 0:
+            self.cache_read_reported = cached is not None
         self.cached_tokens = cached or 0
         self.completion_tokens = completion or 0
         self.reasoning_tokens = _token_count(counts.get("completion_tokens_details", {}).get("reasoning_tokens")) or 0
         # A partial stream can report reasoning before the output total.
         self.text_tokens = max(0, self.completion_tokens - self.reasoning_tokens)
-        self.usage_reported = final and input_complete and final_output is not None
+        self.usage_reported = bool(final and input_complete and self.final_output_observed)
+
+    def finalize_usage(self, *, anthropic: bool = False) -> None:
+        """Finalize pending usage without promoting a message_start output placeholder."""
+        if self.usage_final or not self.raw_usage:
+            return
+        self._recompute_usage(anthropic=anthropic, final=True)
 
     def to_dict(self) -> dict:
         # Only raw_usage contains mutable (and sometimes nested) mappings.
@@ -246,7 +293,11 @@ class SessionUsage:
         tracked = [t for t in self.turns if t.http_attempts is not None]
         successful = [t for t in tracked if t.successful_responses]
         reported = sum(t.usage_reported for t in successful)
-        partial = sum(t.usage_present and not t.usage_reported for t in successful)
+        partial = sum(
+            t.usage_present and not t.usage_reported
+            and (t.input_reported or t.output_reported or t.cache_read_reported or (t.cache_write_tokens or 0) > 0)
+            for t in successful
+        )
         # Reports and checkpoint totals share these reductions even when
         # the provider omits some counters or the session spans many runs.
         attempts = self.api_calls
@@ -349,9 +400,12 @@ class SessionUsage:
             output = t.completion_tokens if t.output_reported or t.completion_tokens > 0 else None
             complete = t.http_attempts == 1 and t.usage_reported
             attempts = "—" if t.http_attempts is None else str(t.http_attempts)
+            reason = t.abort_reason
+            if t.usage_incomplete_reason:
+                reason = f"{reason} {t.usage_incomplete_reason}".strip()
             lines.append(
                 f"{t.turn:>3} {attempts:>4} {_display_tokens(prompt, complete):>8} "
-                f"{_display_tokens(output, complete):>8} {t.commands_executed:>4} {t.abort_reason}"
+                f"{_display_tokens(output, complete):>8} {t.commands_executed:>4} {reason}"
             )
         return "\n".join(lines)
 

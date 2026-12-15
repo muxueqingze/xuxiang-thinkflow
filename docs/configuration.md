@@ -158,15 +158,17 @@ CLI 可在命名配置中为不同端点设置缓存。单端点可直接在配�
 |---|---:|---|
 | `compaction.enabled` | true | 自动压缩开关 |
 | `compaction.max_messages` | 80 | 历史消息数触发条件，0关闭此条件 |
-| `compaction.max_chars` | 200000 | 历史字符触发条件，0关闭此条件 |
-| `compaction.max_input_tokens` | 0 | 按实际待发输入估算的额外触发阈值，0关闭 |
+| `compaction.max_chars` | 1000000 | 历史字符触发条件，0关闭此条件 |
+| `compaction.max_input_tokens` | 100000 | 按实际待发输入估算的 token 触发阈值，0关闭。默认假设模型上下文 ≥128k；更小上下文的模型请调低 |
 | `compaction.keep_recent_messages` | 30 | 按消息数保留近期历史 |
 | `compaction.keep_recent_tokens` | 0 | 大于0时改为按估算token保留连续近期历史 |
 | `compaction.prior_attachment_chars` | 8000 | 已交付任务的显式冻结附件超出此字符数时，下个任务以文件名和原文引用代替重复发送。0 关闭；当前任务与运行中补充保留全文。 |
 | `compaction.max_summary_chars` | 16000 | 摘录摘要的字符预算 |
 | `compaction.max_item_chars` | 900 | 摘要中单条记录的摘录预算。最近一条旧交办可使用要求区的余量 |
+| `compaction.max_summary_blocks` | 4 | 摘要块上限；达到上限时用合并后的条目重建为单个块（约每 4 次压缩重置一次前缀缓存，换取有界摘要块） |
+| `compaction.max_summary_entries` | 1000 | 摘要条目上限；超过时把最旧 200 条合并为一个保留全部 receipt 引用的条目 |
 
-输入估算在待反馈工具结果加入、请求投影完成之后进行，包括实际messages、system和tools，使用紧凑JSON的UTF-8字节数÷4向上取整。触发后只做一次本地整理并重新构建请求，不增加摘要API。供应商reported usage独立保存，不用旧轮用量冒充当前请求大小。`/status`显示最近待发请求估算；这是近似计数。
+输入估算在待反馈工具结果加入、请求投影完成之后进行，包括实际messages、system和tools：CJK 字符（中文、假名、韩文）按 1 token/字，其余按紧凑 JSON 的 UTF-8 字节数÷4向上取整；整体为保守高估方向（早压缩）。触发后只做一次本地整理并重新构建请求，不增加摘要API。供应商reported usage独立保存，不用旧轮用量冒充当前请求大小。`/status`显示最近待发请求估算；这是近似计数。
 
 自动整理为后续消息留出约四分之一预算。当前任务的完整输入、已接纳的补充要求和末条原生工具批次优先保留。单项内容已经超限时，仍给后续短消息留出滚动空间，避免逐轮重写摘要。模型窗口、摘要预算和任务所需近期内容应一起选择。仅由思考内容组成的最新消息，如果单独超过字符或输入阈值，且没有关联工具调用、待送达反馈或文件操作引用，会让位给先前的操作与读取结果。
 
