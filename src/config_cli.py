@@ -40,7 +40,13 @@ def main(argv=None) -> int:
                 parser.error('set需要字段和值；unset需要字段')
             data = read_config(target) if target.exists() else {}
             if args.action == 'set':
-                set_setting(data, args.key, parse_setting_value(args.value))
+                value = parse_setting_value(args.value)
+                set_setting(data, args.key, value)
+                if args.key.split('.')[-1] == 'thinking_mode' and value == 'disabled':
+                    parent = data
+                    for part in args.key.split('.')[:-1]:
+                        parent = parent[part]
+                    parent['thinking_budget'] = 0
             else:
                 unset_setting(data, args.key)
             validate_runtime_settings(data)

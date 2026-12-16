@@ -74,15 +74,21 @@ def validate_runtime_settings(config: dict) -> None:
             raise ValueError(f'compaction.{key} must be a non-negative integer')
     if 'thinking_mode' in config and config['thinking_mode'] not in ('disabled', 'enabled', 'adaptive'):
         raise ValueError('thinking_mode must be disabled, enabled or adaptive')
-    if config.get('thinking_mode') == 'adaptive':
-        provider_format = merge_active_provider(config).get('provider')
+    effective = merge_active_provider(config)
+    effective_mode = effective.get('thinking_mode')
+    if effective_mode is not None and effective_mode not in ('disabled', 'enabled', 'adaptive'):
+        raise ValueError('thinking_mode must be disabled, enabled or adaptive')
+    for settings, mode in ((config, config.get('thinking_mode')), (effective, effective_mode)):
+        if mode != 'adaptive':
+            continue
+        provider_format = effective.get('provider')
         if provider_format is None:
             # Runtime defaults to openai when provider is omitted.
             provider_format = 'openai'
         if provider_format != 'anthropic':
             raise ValueError('thinking_mode=adaptive requires provider anthropic')
-        if 'reasoning_effort' in config:
-            effort = config['reasoning_effort']
+        if 'reasoning_effort' in settings:
+            effort = settings['reasoning_effort']
             if not isinstance(effort, str) or effort.strip().lower() not in ('low', 'medium', 'high', 'max'):
                 raise ValueError('adaptive reasoning_effort must be low, medium, high or max')
 
@@ -98,7 +104,7 @@ def merge_settings(base: dict, override: dict) -> dict:
 
 
 def migrate_legacy_thinking_settings(config: dict) -> dict:
-    """Old Anthropic configs used thinking_budget even when thinking_mode was disabled."""
+    """Old Anthropic configs used thinking_budget when thinking_mode was disabled or omitted."""
     if not isinstance(config, dict):
         return config
     def migrate(entry, provider_hint=None):
@@ -107,7 +113,7 @@ def migrate_legacy_thinking_settings(config: dict) -> dict:
         mode = entry.get('thinking_mode')
         budget = entry.get('thinking_budget', 0)
         provider = entry.get('provider') or provider_hint
-        if (mode == 'disabled' and provider == 'anthropic'
+        if (mode in (None, 'disabled') and provider == 'anthropic'
                 and type(budget) is int and budget > 0):
             return {**entry, 'thinking_mode': 'enabled'}
         return entry
@@ -117,6 +123,16 @@ def migrate_legacy_thinking_settings(config: dict) -> dict:
         result['providers'] = {name: migrate(profile, hint)
                                for name, profile in result['providers'].items()}
     return result
+
+
+def explicit_thinking_mode(layer: dict | None, selected: str | None = None) -> tuple[bool, str | None]:
+    """Inspect the effective thinking_mode explicitly provided by an invocation layer."""
+    if not isinstance(layer, dict):
+        return False, None
+    effective = merge_provider_layer(layer, selected)
+    if 'thinking_mode' not in effective:
+        return False, None
+    return True, effective.get('thinking_mode')
 
 
 def _migrate_resolved_thinking_settings(config: dict) -> dict:
@@ -291,7 +307,11 @@ class Configuration:
                 merged['_provider_defaults']['api_key'] = overrides['api_key']
             for key, _ in leaf_paths(overrides):
                 sources[key] = 'command line'
-        if not (overrides and 'thinking_mode' in overrides):
+        explicit_mode, mode = explicit_thinking_mode(overrides, selected)
+        if explicit_mode:
+            if mode == 'disabled':
+                merged['thinking_budget'] = 0
+        else:
             merged = _migrate_resolved_thinking_settings(merged)
         # /model uses the stored profiles. Apply the same layer precedence as a
         # fresh invocation selecting that profile, including explicit null/false.

@@ -368,6 +368,44 @@ class ThinkingKindTests(unittest.TestCase):
                 validate_runtime_settings({'provider': 'anthropic', 'thinking_mode': 'adaptive',
                                            'reasoning_effort': effort})
 
+    def test_adaptive_validation_uses_effective_profile_mode_and_effort(self):
+        from src.configuration import validate_runtime_settings
+        valid = {'active_provider': 'p', 'providers': {'p': {
+            'provider': 'anthropic', 'model': 'm', 'base_url': 'https://example.test',
+            'thinking_mode': 'adaptive', 'reasoning_effort': 'low'}}}
+        validate_runtime_settings(valid)
+        validate_runtime_settings({'active_provider': 'p', 'providers': {'p': {
+            'provider': 'anthropic', 'model': 'm', 'base_url': 'https://example.test',
+            'thinking_mode': 'adaptive'}}})
+        for raw in (
+            {'active_provider': 'p', 'providers': {'p': {
+                'provider': 'anthropic', 'model': 'm', 'base_url': 'https://example.test',
+                'thinking_mode': 'adaptive', 'reasoning_effort': 'none'}}},
+            {'active_provider': 'p', 'providers': {'p': {
+                'provider': 'anthropic', 'model': 'm', 'base_url': 'https://example.test',
+                'reasoning_effort': 'none'}}, 'thinking_mode': 'adaptive'},
+            {'active_provider': 'p', 'providers': {'p': {
+                'provider': 'openai', 'model': 'm', 'base_url': 'https://example.test',
+                'thinking_mode': 'adaptive', 'reasoning_effort': 'low'}}},
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                validate_runtime_settings(raw)
+
+    def test_config_set_thinking_mode_disabled_zeroes_budget_and_stays_disabled(self):
+        from src.config_cli import main as config_main
+        with tempfile.TemporaryDirectory(prefix='thinkflow-config-set-') as root:
+            root = Path(root).resolve()
+            path = root / 'config.json'
+            write_config(path, {'provider': 'anthropic', 'base_url': 'https://fixture.invalid', 'model': 'm',
+                                'max_tokens': 8192, 'thinking_mode': 'enabled', 'thinking_budget': 4096})
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(config_main(['set', 'thinking_mode', 'disabled',
+                                              '--config', str(path), '--cwd', str(root)]), 0)
+            saved = read_config(path)
+            self.assertEqual((saved.get('thinking_mode'), saved.get('thinking_budget')), ('disabled', 0))
+            resolved, _ = Configuration(root, [('file', saved)]).resolve(use_env=False)
+            self.assertEqual((resolved.get('thinking_mode'), resolved.get('thinking_budget')), ('disabled', 0))
+
     def test_adaptive_validation_uses_the_effective_provider(self):
         from src.configuration import validate_runtime_settings
         from src.runtime import build_agent_config

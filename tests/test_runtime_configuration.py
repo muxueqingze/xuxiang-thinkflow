@@ -232,7 +232,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         config, _ = layers.resolve(use_env=False)
         self.assertEqual((config['thinking_mode'], config['thinking_budget']), ('enabled', 4096))
         overridden, _ = layers.resolve({'thinking_mode': 'disabled'}, use_env=False)
-        self.assertEqual((overridden['thinking_mode'], overridden['thinking_budget']), ('disabled', 4096))
+        self.assertEqual((overridden['thinking_mode'], overridden['thinking_budget']), ('disabled', 0))
         direct = Configuration(self.root, [('user', legacy)])
         migrated, _ = direct.resolve(use_env=False)
         self.assertEqual(migrated['thinking_mode'], 'enabled')
@@ -248,7 +248,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         self.assertEqual((config['thinking_mode'], config['thinking_budget'], config['max_tokens']),
                          ('enabled', 4096, 8192))
         overridden, _ = split.resolve({'thinking_mode': 'disabled'}, use_env=False)
-        self.assertEqual((overridden['thinking_mode'], overridden['thinking_budget']), ('disabled', 4096))
+        self.assertEqual((overridden['thinking_mode'], overridden['thinking_budget']), ('disabled', 0))
         overridden_enabled, _ = split.resolve({'thinking_mode': 'enabled'}, use_env=False)
         self.assertEqual((overridden_enabled['thinking_mode'], overridden_enabled['thinking_budget']),
                          ('enabled', 4096))
@@ -264,7 +264,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         provider = build_agent_config(dict(config, model='claude', base_url='https://fixture.invalid'), '', self.root).provider
         self.assertEqual((provider.thinking_mode, provider.thinking_budget), ('enabled', 4096))
         overridden, _ = omitted.resolve({'thinking_mode': 'disabled'}, use_env=False)
-        self.assertEqual((overridden['thinking_mode'], overridden['thinking_budget']), ('disabled', 4096))
+        self.assertEqual((overridden['thinking_mode'], overridden['thinking_budget']), ('disabled', 0))
         openai = Configuration(self.root, [
             ('global', {'provider': 'openai', 'thinking_mode': 'disabled'}),
             ('project', {'thinking_budget': 4096}),
@@ -279,7 +279,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         for flags, expected in (
             (['--thinking-budget', '4096'], ('enabled', 4096)),
             (['--thinking-budget', '0'], ('disabled', 0)),
-            (['--thinking-budget', '4096', '--set', 'thinking_mode=disabled'], ('disabled', 4096)),
+            (['--thinking-budget', '4096', '--set', 'thinking_mode=disabled'], ('disabled', 0)),
             (['--thinking-budget', '0', '--set', 'thinking_mode=enabled'], ('enabled', 0)),
         ):
             argv = ['thinkflow', '--cwd', str(self.root), '--doctor', *flags]
@@ -290,6 +290,88 @@ class RuntimeConfigurationTests(unittest.TestCase):
                     main()
                 config = inspect.call_args.args[0]
                 self.assertEqual((config['thinking_mode'], config['thinking_budget']), expected)
+
+    def test_nested_profile_override_disables_without_migration_and_zeroes_budget(self):
+        layers = Configuration(self.root, [('global', {
+            'active_provider': 'p',
+            'providers': {'p': {'provider': 'anthropic', 'base_url': 'https://fixture.invalid', 'model': 'm'}},
+            'thinking_mode': 'disabled', 'thinking_budget': 4096,
+        })])
+        disabled, _ = layers.resolve({'providers': {'p': {'thinking_mode': 'disabled'}}}, use_env=False)
+        self.assertEqual((disabled['thinking_mode'], disabled['thinking_budget']), ('disabled', 0))
+        enabled, _ = layers.resolve({'providers': {'p': {'thinking_mode': 'enabled'}}}, use_env=False)
+        self.assertEqual((enabled['thinking_mode'], enabled['thinking_budget']), ('enabled', 4096))
+
+    def test_cli_flags_migrate_after_merge_and_nested_set_is_explicit(self):
+        def inspect(layers, flags):
+            argv = ['thinkflow', '--cwd', str(self.root), '--doctor', *flags]
+            with patch('sys.argv', argv), patch('src.cli.load_configuration', return_value=layers), \
+                    patch('src.cli.render_doctor', return_value=0) as doctor:
+                with self.assertRaisesRegex(SystemExit, '0'):
+                    main()
+            return doctor.call_args.args[0]
+
+        old_openai = {'provider': 'openai', 'base_url': 'https://fixture.invalid', 'model': 'm',
+                      'thinking_mode': 'disabled', 'thinking_budget': 4096}
+        for flags, expected in (
+            (['--provider', 'anthropic'], ('enabled', 4096)),
+            (['--set', 'provider=anthropic'], ('enabled', 4096)),
+            (['--provider', 'anthropic', '--set', 'thinking_mode=disabled'], ('disabled', 0)),
+        ):
+            with self.subTest(flags=flags):
+                config = inspect(Configuration(self.root, [('fixture', old_openai)]), flags)
+                self.assertEqual((config['thinking_mode'], config['thinking_budget']), expected)
+        prof_raw = {'active_provider': 'p', 'providers': {
+            'p': {'provider': 'anthropic', 'base_url': 'https://fixture.invalid', 'model': 'm'}},
+            'thinking_mode': 'disabled', 'thinking_budget': 4096}
+        for flags, expected in (
+            (['--set', 'providers.p.thinking_mode=disabled'], ('disabled', 0)),
+            (['--thinking-budget', '4096', '--set', 'providers.p.thinking_mode=disabled'], ('disabled', 0)),
+            (['--set', 'providers.p.thinking_mode=enabled'], ('enabled', 4096)),
+        ):
+            with self.subTest(flags=flags):
+                config = inspect(Configuration(self.root, [('fixture', prof_raw)]), flags)
+                self.assertEqual((config['thinking_mode'], config['thinking_budget']), expected)
+
+    def test_sdk_entries_and_read_config_migrate_legacy_and_profile_settings(self):
+        from src.configuration import load_configuration, read_config
+        legacy = {'provider': 'anthropic', 'base_url': 'https://fixture.invalid', 'model': 'm',
+                  'max_tokens': 8192, 'thinking_mode': 'disabled', 'thinking_budget': 4096}
+        omitted = {key: value for key, value in legacy.items() if key != 'thinking_mode'}
+        for raw in (legacy, omitted):
+            provider = build_agent_config(raw, '', self.root).provider
+            self.assertEqual((provider.thinking_mode, provider.thinking_budget), ('enabled', 4096))
+        resolved, _ = Configuration(self.root, [('global', legacy)]).resolve(
+            {'thinking_mode': 'disabled'}, use_env=False)
+        self.assertEqual((resolved['thinking_mode'], resolved['thinking_budget']), ('disabled', 0))
+        provider = build_agent_config(resolved, '', self.root).provider
+        self.assertEqual((provider.thinking_mode, provider.thinking_budget), ('disabled', 0))
+
+        async def created(raw):
+            agent = create_agent(raw, '', self.root)
+            try:
+                return (agent.config.provider.thinking_mode, agent.config.provider.thinking_budget)
+            finally:
+                await agent.close()
+
+        self.assertEqual(asyncio.run(created(legacy)), ('enabled', 4096))
+        path = self.root / 'config.json'
+        path.write_text(json.dumps(omitted), encoding='utf-8')
+        loaded = read_config(path)
+        self.assertEqual(loaded['thinking_mode'], 'enabled')
+        provider = build_agent_config(loaded, '', self.root).provider
+        self.assertEqual((provider.thinking_mode, provider.thinking_budget), ('enabled', 4096))
+        config, _ = load_configuration(self.root, config_path=path).resolve(use_env=False)
+        self.assertEqual((config['thinking_mode'], config['thinking_budget']), ('enabled', 4096))
+
+        raw_profiles = {'active_provider': 'p', 'max_tokens': 8192, 'providers': {
+            'p': {'provider': 'anthropic', 'model': 'm', 'base_url': 'https://x.invalid', 'thinking_budget': 4096},
+            'q': {'provider': 'anthropic', 'model': 'n', 'base_url': 'https://x.invalid', 'thinking_budget': 4096}}}
+        config, _ = Configuration(self.root, [('global', raw_profiles)]).resolve(use_env=False)
+        for profile_config in (config, raw_profiles):
+            profiles = build_agent_config(profile_config, '', self.root).provider.provider_profiles
+            self.assertEqual([(profile.name, profile.thinking_mode, profile.thinking_budget) for profile in profiles],
+                             [('p', 'enabled', 4096), ('q', 'enabled', 4096)])
 
     def test_doctor_reports_invalid_security_settings_as_configuration_errors(self):
         for value in ('security.write_roots=out', 'security.approval_mode=unknown', 'security=oops'):

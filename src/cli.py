@@ -24,6 +24,7 @@ from .feedback import project_receipt_echo
 from .interactive_controller import InteractiveController, add_input_bindings, clip_line, save_unbound_session, slash_parts
 from .model_registry import (
     discover_openai_models,
+    merge_provider_layer,
     provider_catalog,
     resolve_auto_model,
 )
@@ -39,7 +40,8 @@ from .runtime_context import thinkflow_home
 from .runtime import resolve_system_prompt, build_provider_profiles, create_agent, effective_config
 from .configuration import (load_configuration, apply_env_defaults,
                             read_config as load_config, merge_settings, parse_setting_value,
-                            set_setting, string_list, validate_runtime_settings)
+                            set_setting, string_list, validate_runtime_settings,
+                            explicit_thinking_mode, migrate_legacy_thinking_settings)
 from . import renderer
 
 
@@ -1231,6 +1233,15 @@ def _resolve_cli_settings(args):
         files = string_list((config.get("context") or {}).get("files"))
         set_setting(flags, "context.files", files + args.context_file)
     config = merge_settings(merge_settings(config, flags), overrides)
+    selected = config.get("active_provider")
+    if overrides:
+        config = merge_settings(config, merge_provider_layer(overrides, selected))
+    explicit_mode, mode = explicit_thinking_mode(merge_settings(flags, overrides), selected)
+    if explicit_mode:
+        if mode == "disabled":
+            config["thinking_budget"] = 0
+    else:
+        config = migrate_legacy_thinking_settings(config)
     validate_runtime_settings(config)
     return config
 
