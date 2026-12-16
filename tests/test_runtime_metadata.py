@@ -171,7 +171,9 @@ class RuntimeUsageTests(unittest.IsolatedAsyncioTestCase):
                 interfaces.executor.close()
 
     async def test_anthropic_usage_requires_final_output_and_known_input_components(self):
-        for final, cache_write, expected in ((False, 4, False), (True, None, False), (True, 4, True)):
+        for final, cache_write, expected, gap in (
+            (False, 4, False, "stream_aborted"), (True, None, False, "usage_missing"), (True, 4, True, ""),
+        ):
             with self.subTest(final=final, cache_write=cache_write):
                 start = {"input_tokens": 10, "output_tokens": 1, "cache_read_input_tokens": 20}
                 if cache_write is not None:
@@ -190,13 +192,53 @@ class RuntimeUsageTests(unittest.IsolatedAsyncioTestCase):
                 turn = agent.usage.turns[0]
                 totals = agent.usage.totals()
                 self.assertEqual((turn.prompt_tokens, turn.completion_tokens, turn.cached_tokens),
-                                 (30 + (cache_write or 0), 7 if final else 1, 20))
+                                 (30 + (cache_write or 0), 7 if final else 0, 20))
+                self.assertEqual(turn.raw_usage["output_tokens"], 7 if final else 1)
+                self.assertEqual((turn.output_reported, totals["output_reported"]), (final, final))
+                self.assertEqual(turn.usage_incomplete_reason, gap)
                 self.assertEqual(turn.cache_write_tokens, cache_write)
                 self.assertEqual(turn.usage_reported, expected)
                 self.assertEqual(totals["usage_complete"], expected)
                 self.assertEqual(totals["partial_usage_requests"], int(not expected))
                 self.assertEqual(totals["unknown_usage_requests"], 0)
                 self.assertEqual(totals["cache_hit_ratio"], None if cache_write is None else 20 / 34)
+
+    async def test_anthropic_start_output_is_raw_until_a_delta_reports_it(self):
+        start = {"input_tokens": 10, "output_tokens": 1,
+                 "cache_read_input_tokens": 20, "cache_creation_input_tokens": 0}
+        for initial, delta, final, output, complete in (
+            (1, None, None, None, False), (0, None, {}, None, False),
+            (1, 6, {"input_tokens": 10}, 6, False),
+            (1, None, {"output_tokens": 0}, 0, True), (1, None, {"output_tokens": 1}, 1, True),
+            (1, 6, {"output_tokens": 7}, 7, True),
+        ):
+            with self.subTest(initial=initial, delta=delta, final=final):
+                content = sse({"type": "message_start", "message": {"usage": {**start, "output_tokens": initial}}})
+                content += sse({"type": "content_block_start", "index": 0,
+                                "content_block": {"type": "text", "text": "Done."}})
+                content += sse({"type": "content_block_stop", "index": 0})
+                if delta is not None:
+                    content += sse({"type": "message_delta", "delta": {}, "usage": {"output_tokens": delta}})
+                if final is not None:
+                    content += sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": final})
+                content += sse({"type": "message_stop"})
+                agent = await self.run_fixture(lambda _: httpx.Response(200, content=content), "anthropic")
+                usage = SessionUsage.from_dict(agent.usage.to_dict())
+                turn, totals = usage.turns[0], usage.totals()
+                self.assertEqual(turn.raw_usage["output_tokens"], initial if output is None else output)
+                self.assertEqual(turn.output_reported, output is not None)
+                self.assertEqual(totals["output_reported"], turn.output_reported)
+                self.assertEqual(totals["completion_tokens"], output or 0)
+                self.assertEqual(totals["total_tokens"], 30 + (output or 0))
+                self.assertEqual(totals["cache_hit_ratio"], 20 / 30)
+                self.assertEqual(totals["usage_complete"], complete)
+                self.assertEqual(turn.usage_incomplete_reason, "" if complete else "usage_missing")
+                if output is None:
+                    self.assertIn("out=—", usage.compact_summary())
+                    self.assertIn("结束时用量不全", usage.per_turn_table())
+                    desktop = DesktopService()
+                    desktop.agent = agent
+                    self.assertFalse(desktop.state()["usage"]["output_reported"])
 
     async def test_anthropic_start_placeholders_do_not_fill_missing_counters(self):
         zero = {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
@@ -291,6 +333,7 @@ class RuntimeUsageTests(unittest.IsolatedAsyncioTestCase):
         agent = await self.run_fixture(lambda _: httpx.Response(200, stream=Cutoff()), "openai")
         totals = agent.usage.totals()
         self.assertEqual(agent.usage.turns[0].abort_reason, "need_result")
+        self.assertEqual(agent.usage.turns[0].usage_incomplete_reason, "")
         self.assertEqual((totals["api_calls"], totals["successful_responses"], totals["unknown_usage_requests"]), (1, 1, 1))
         self.assertFalse(totals["input_reported"])
         self.assertFalse(totals["output_reported"])

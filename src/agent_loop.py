@@ -196,6 +196,7 @@ class _StreamTurn:
     error: str = ""
     finish: str = ""
     reason: str = AbortReason.NONE
+    stream_aborted: bool = False
 
 
 class AgentLoop:
@@ -1548,6 +1549,7 @@ class AgentLoop:
             self.last_error = f"stream interrupted: {exc}"
             self.view.render_info(f"连接中断，将尝试续写: {exc}")
             turn.finish = "transport_error"
+            turn.stream_aborted = True
             turn.reason = AbortReason.LENGTH
         finally:
             try:
@@ -1641,6 +1643,7 @@ class AgentLoop:
             elif kind == EventType.ERROR:
                 self.last_error = event.error or "stream event error"
                 self.view.render_error(self.last_error)
+                turn.stream_aborted = True
                 turn.reason = AbortReason.ERROR
                 break
 
@@ -1783,6 +1786,11 @@ class AgentLoop:
             # Keep historical diagnostics without routing an empty stop through
             # syntax recovery or enabling a different tool protocol.
             usage.abort_reason = AbortReason.TOOL_FAILED
+        if not usage.usage_reported:
+            if turn.stream_aborted:
+                usage.usage_incomplete_reason = "stream_aborted"
+            elif turn.finish:
+                usage.usage_incomplete_reason = "usage_missing"
         response_at = len(self.messages)
 
         if turn.reason == AbortReason.TOOL_USE:

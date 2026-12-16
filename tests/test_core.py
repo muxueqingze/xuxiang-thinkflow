@@ -1594,6 +1594,9 @@ def test_agent_auto_continues_after_transport_error():
             await agent.run("continue test")
             assert len(agent.usage.turns) == 2
             assert agent.usage.turns[0].abort_reason == "length"
+            assert [t.usage_incomplete_reason for t in agent.usage.turns] == ["stream_aborted", "usage_missing"]
+            assert "响应中断且用量不全 1 轮" in agent.usage.summary()
+            assert "结束时用量不全 1 轮" in agent.usage.summary()
             assert broken.closed
             assert agent.stopped_reason == "completed"
             assert not agent.last_error

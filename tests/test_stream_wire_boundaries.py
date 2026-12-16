@@ -144,6 +144,8 @@ class ProviderBoundaryTests(unittest.IsolatedAsyncioTestCase):
         a, end_a = block(0, "a", "write", path="first", content="A")
         b, end_b = block(1, "b", "write", path="second", content="B")
         root, agent, requests = await self.agent(Wire(a, b, end_b, end_a, finish("tool_use")), "anthropic")
+        self.assertEqual(agent.usage.turns[0].usage_incomplete_reason, "usage_missing")
+        self.assertEqual(agent.usage.turns[0].abort_reason, "tool_use")
         self.assertEqual([r.id for r in agent.context.records], ["a", "b"])
         self.assertEqual((root / "first").read_bytes(), b"A")
         self.assertEqual((root / "second").read_bytes(), b"B")

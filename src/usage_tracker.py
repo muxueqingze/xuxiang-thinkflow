@@ -2,9 +2,13 @@
 
 import json
 import time
+from collections import Counter
 from dataclasses import dataclass, field, fields
 
 from .session_delta import snapshot_tree
+
+
+_USAGE_GAPS = {"usage_missing": "结束时用量不全", "stream_aborted": "响应中断且用量不全"}
 
 
 def _token_count(*values) -> int | None:
@@ -55,6 +59,7 @@ class TurnUsage:
     non_cached_input_tokens: int | None = None
     raw_usage: dict = field(default_factory=dict)
     input_complete: bool = False
+    usage_incomplete_reason: str = ""
 
     @property
     def total_tokens(self) -> int:
@@ -65,7 +70,8 @@ class TurnUsage:
         """非缓存输入，包含已报的缓存写入。"""
         return self.non_cached_input_tokens
 
-    def observe_usage(self, usage: dict | None, *, anthropic: bool = False, final: bool = False) -> None:
+    def observe_usage(self, usage: dict | None, *, anthropic: bool = False,
+                      message_start: bool = False, final: bool = False) -> None:
         if not isinstance(usage, dict) or not usage:
             return
         # 事件携带累计值。后续快照覆盖同名分量，保留省略的分量。
@@ -79,14 +85,18 @@ class TurnUsage:
         counts = self.raw_usage
         if anthropic:
             prompt = _token_count(counts.get("input_tokens"))
-            completion = _token_count(counts.get("output_tokens"))
-            final_output = _token_count(usage.get("output_tokens"))
+            # A message_start output count is diagnostic only. A later delta
+            # may report a real cumulative count, including an explicit zero.
+            frame_output = None if message_start else _token_count(usage.get("output_tokens"))
+            completion = frame_output
+            if completion is None and self.output_reported:
+                completion = self.completion_tokens
             cached = _token_count(counts.get("cache_read_input_tokens"))
             cache_write = _token_count(counts.get("cache_creation_input_tokens"))
             if not (prompt or cached or cache_write):
                 # Gateways can repeat zero-input placeholders before the stop.
                 # Keep the raw frame but never carry its zeros into a real delta.
-                if not final or not final_output:
+                if not final or not frame_output:
                     return
                 prompt = cached = cache_write = None
             self.cache_write_tokens = cache_write
@@ -95,7 +105,7 @@ class TurnUsage:
         else:
             prompt = _token_count(counts.get("prompt_tokens"), counts.get("input_tokens"), counts.get("input"))
             completion = _token_count(counts.get("completion_tokens"), counts.get("output_tokens"), counts.get("output"))
-            final_output = _token_count(usage.get("completion_tokens"), usage.get("output_tokens"), usage.get("output"))
+            frame_output = _token_count(usage.get("completion_tokens"), usage.get("output_tokens"), usage.get("output"))
             cache_miss = _token_count(counts.get("prompt_cache_miss_tokens"))
             cached = _token_count(
                 counts.get("prompt_tokens_details", {}).get("cached_tokens"),
@@ -134,7 +144,7 @@ class TurnUsage:
         self.reasoning_tokens = _token_count(counts.get("completion_tokens_details", {}).get("reasoning_tokens")) or 0
         # A partial stream can report reasoning before the output total.
         self.text_tokens = max(0, self.completion_tokens - self.reasoning_tokens)
-        self.usage_reported = final and input_complete and final_output is not None
+        self.usage_reported = final and input_complete and frame_output is not None
 
     def to_dict(self) -> dict:
         # Only raw_usage contains mutable (and sometimes nested) mappings.
@@ -323,6 +333,10 @@ class SessionUsage:
             f"  已报推理: {_display_tokens(totals['reasoning_tokens'] or None, False)}",
             f"总计: {_display_tokens(tokens, complete)}",
         ]
+        gaps = Counter(t.usage_incomplete_reason for t in self.turns if t.usage_incomplete_reason)
+        for reason, label in _USAGE_GAPS.items():
+            if gaps[reason]:
+                lines.append(f"{label} {gaps[reason]} 轮")
         if legacy:
             lines.append(f"旧记录 {legacy} 轮缺少 HTTP 尝试与用量完整性记录。")
         lines.append(f"{'='*60}")
@@ -349,9 +363,11 @@ class SessionUsage:
             output = t.completion_tokens if t.output_reported or t.completion_tokens > 0 else None
             complete = t.http_attempts == 1 and t.usage_reported
             attempts = "—" if t.http_attempts is None else str(t.http_attempts)
+            gap = _USAGE_GAPS.get(t.usage_incomplete_reason)
+            reason = f"{t.abort_reason}  {gap}" if gap else t.abort_reason
             lines.append(
                 f"{t.turn:>3} {attempts:>4} {_display_tokens(prompt, complete):>8} "
-                f"{_display_tokens(output, complete):>8} {t.commands_executed:>4} {t.abort_reason}"
+                f"{_display_tokens(output, complete):>8} {t.commands_executed:>4} {reason}"
             )
         return "\n".join(lines)
 

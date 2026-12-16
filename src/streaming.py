@@ -293,7 +293,7 @@ async def process_sse(response: httpx.Response, *, content_blocks: list[dict] | 
             if kind in ("message_start", "message_delta") and turn_usage is not None:
                 usage = data.get("message", {}).get("usage") if kind == "message_start" else data.get("usage")
                 if isinstance(usage, dict) and usage:
-                    turn_usage.observe_usage(usage, anthropic=True,
+                    turn_usage.observe_usage(usage, anthropic=True, message_start=kind == "message_start",
                                              final=event is not None and event.type == EventType.MESSAGE_STOP)
             if event is not None:
                 if tails and event.type == EventType.MESSAGE_STOP:
