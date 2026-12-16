@@ -2130,7 +2130,9 @@ class AgentLoop:
                     stream=True,
                 )
             except Exception as e:
-                if attempt + 1 < attempts:
+                retryable = isinstance(e, httpx.TransportError) and not isinstance(
+                    e, (httpx.UnsupportedProtocol, httpx.LocalProtocolError))
+                if retryable and attempt + 1 < attempts:
                     await asyncio.sleep(self.config.retry_backoff_seconds * (2 ** attempt))
                     continue
                 self.last_error = f"API 调用失败: {e}"
@@ -2144,9 +2146,23 @@ class AgentLoop:
                 return response
 
             error_text = ""
-            async for chunk in response.aiter_text():
-                error_text += chunk
-            await response.aclose()
+            try:
+                async for chunk in response.aiter_text():
+                    error_text += chunk[:500 - len(error_text)]
+            except Exception as e:
+                # HTTPX marks the response closed before a transport's EOF cleanup.
+                if response.is_closed:
+                    error_text = error_text or str(e)
+                elif isinstance(e, httpx.HTTPError):
+                    error_text = str(e)
+                else:
+                    raise
+            finally:
+                if not response.is_closed:
+                    try:
+                        await response.aclose()
+                    except Exception as e:
+                        error_text = error_text or str(e)
 
             if response.status_code in retryable_status and attempt + 1 < attempts:
                 await asyncio.sleep(self.config.retry_backoff_seconds * (2 ** attempt))

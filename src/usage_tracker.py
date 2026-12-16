@@ -68,8 +68,9 @@ class TurnUsage:
     def observe_usage(self, usage: dict | None, *, anthropic: bool = False, final: bool = False) -> None:
         if not isinstance(usage, dict) or not usage:
             return
-        self.usage_present = True
         # 事件携带累计值。后续快照覆盖同名分量，保留省略的分量。
+        if not self.usage_present:
+            self.raw_usage = {}
         for key, value in _numeric_usage(usage).items():
             if isinstance(value, dict):
                 self.raw_usage.setdefault(key, {}).update(value)
@@ -82,6 +83,12 @@ class TurnUsage:
             final_output = _token_count(usage.get("output_tokens"))
             cached = _token_count(counts.get("cache_read_input_tokens"))
             cache_write = _token_count(counts.get("cache_creation_input_tokens"))
+            if not (prompt or cached or cache_write):
+                # Gateways can repeat zero-input placeholders before the stop.
+                # Keep the raw frame but never carry its zeros into a real delta.
+                if not final or not final_output:
+                    return
+                prompt = cached = cache_write = None
             self.cache_write_tokens = cache_write
             self.non_cached_input_tokens = None if prompt is None else prompt + (cache_write or 0)
             self.prompt_tokens = (prompt or 0) + (cached or 0) + (cache_write or 0)
@@ -112,6 +119,7 @@ class TurnUsage:
             if self.non_cached_input_tokens is None and prompt is not None and cached is not None:
                 self.non_cached_input_tokens = prompt - cached
             self.prompt_tokens = prompt or 0
+        self.usage_present = True
         input_complete = prompt is not None
         if anthropic:
             self.input_reported = input_complete or cached is not None or cache_write is not None

@@ -1,4 +1,5 @@
 import asyncio
+from functools import partial
 import json
 from pathlib import Path
 import sys
@@ -146,13 +147,11 @@ class RuntimeUsageTests(unittest.IsolatedAsyncioTestCase):
         asyncio.get_running_loop().slow_callback_duration = 2
         agent = AgentLoop(AgentConfig(
             cwd=str(Path(__file__).resolve().parents[1]),
-            provider=ProviderConfig(format=provider_format, max_tokens=4096, enable_native_tools=False),
+            provider=ProviderConfig(format=provider_format, base_url="https://fixture.invalid",
+                                    max_tokens=4096, enable_native_tools=False),
             retry_backoff_seconds=0, max_run_turns=1,
-        ), event_sink=lambda _: None)
-        await agent.client.aclose()
-        agent.client = httpx.AsyncClient(
-            base_url="https://fixture.invalid", transport=httpx.MockTransport(receive),
-        )
+        ), event_sink=lambda _: None,
+            client_factory=partial(httpx.AsyncClient, transport=httpx.MockTransport(receive)))
         self.addAsyncCleanup(agent.close)
         await agent.run("Check the requested information.")
         return agent
@@ -198,6 +197,39 @@ class RuntimeUsageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(totals["partial_usage_requests"], int(not expected))
                 self.assertEqual(totals["unknown_usage_requests"], 0)
                 self.assertEqual(totals["cache_hit_ratio"], None if cache_write is None else 20 / 34)
+
+    async def test_anthropic_start_placeholders_do_not_fill_missing_counters(self):
+        zero = {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        for initial_output, final, stop, expected in (
+            (0, None, False, (0, 0, 1)),
+            (1, None, True, (0, 0, 1)),
+            (1, {"output_tokens": 7}, True, (0, 1, 0)),
+            (1, {**zero, "output_tokens": 7}, True, (0, 1, 0)),
+            (1, {"input_tokens": 9, "output_tokens": 7}, True, (0, 1, 0)),
+            (1, {**zero, "cache_read_input_tokens": 12, "output_tokens": 7}, True, (1, 0, 0)),
+        ):
+            with self.subTest(initial_output=initial_output, final=final, stop=stop):
+                start = {**zero, "output_tokens": initial_output}
+                content = sse({"type": "message_start", "message": {"usage": start}})
+                content += sse({"type": "content_block_start", "index": 0,
+                                "content_block": {"type": "text", "text": "sample"}})
+                content += sse({"type": "content_block_stop", "index": 0})
+                if final:
+                    content += sse({"type": "message_delta", "delta": {}, "usage": start})
+                    content += sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                                    "usage": final})
+                if stop:
+                    content += sse({"type": "message_stop"})
+                agent = await self.run_fixture(lambda _: httpx.Response(200, content=content), "anthropic")
+                totals = agent.usage.totals()
+                self.assertEqual((totals["reported_turns"], totals["partial_usage_requests"],
+                                  totals["unknown_usage_requests"]), expected)
+                self.assertEqual(totals["completion_tokens"], 7 if final else 0)
+                self.assertEqual(totals["output_reported"], final is not None)
+                self.assertEqual(totals["input_reported"], bool((final or {}).get("input_tokens") or expected[0]))
+                self.assertEqual(totals["cache_read_reported"], bool(expected[0]))
+                self.assertEqual(agent.usage.turns[0].raw_usage, final or start)
+                self.assertEqual(SessionUsage.from_dict(agent.usage.to_dict()).totals(), totals)
 
     async def test_status_displays_cache_breakdown_from_compatible_stream(self):
         for details, expected in (({}, "未知"), ({"cached_tokens": 0}, "0.0%（0/10 tokens）")):
