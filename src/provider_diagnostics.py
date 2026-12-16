@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .model_registry import extract_model_ids, openai_models_path
-from .http_env import normalize_no_proxy_environment
+from .http_env import safe_async_client
 from .provider import request_headers, request_path
 
 
@@ -22,10 +22,9 @@ def _settings(config):
 
 async def _request(config, method, path, body=None):
     base, headers = _settings(config)
-    normalize_no_proxy_environment()
     try:
         async with asyncio.timeout(22):
-            async with httpx.AsyncClient(base_url=base, headers=headers,
+            async with safe_async_client(base_url=base, headers=headers,
                                          timeout=httpx.Timeout(20, connect=10), follow_redirects=False) as client:
                 async with client.stream(method, path, json=body) as response:
                     if response.status_code != 200:

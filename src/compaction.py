@@ -26,13 +26,13 @@ COMPACTION_HEADER = "[THINKFLOW COMPACTED CONTEXT]"
 class CompactionConfig:
     enabled: bool = True
     max_messages: int = 80
-    max_chars: int = 1_000_000
+    max_chars: int = 200_000
     keep_recent_messages: int = 30
     max_summary_chars: int = 16_000
     max_item_chars: int = 900
     max_summary_blocks: int = 4
     max_summary_entries: int = 1000
-    max_input_tokens: int = 100_000
+    max_input_tokens: int = 0
     keep_recent_tokens: int = 0
     prior_attachment_chars: int = 8000
 
@@ -42,13 +42,13 @@ class CompactionConfig:
         return cls(
             enabled=bool(raw.get("enabled", True)),
             max_messages=int(raw.get("max_messages", 80)),
-            max_chars=int(raw.get("max_chars", 1_000_000)),
+            max_chars=int(raw.get("max_chars", 200_000)),
             keep_recent_messages=int(raw.get("keep_recent_messages", 30)),
             max_summary_chars=int(raw.get("max_summary_chars", 16_000)),
             max_item_chars=int(raw.get("max_item_chars", 900)),
             max_summary_blocks=int(raw.get("max_summary_blocks", 4)),
             max_summary_entries=int(raw.get("max_summary_entries", 1000)),
-            max_input_tokens=int(raw.get("max_input_tokens", 100_000)),
+            max_input_tokens=int(raw.get("max_input_tokens", 0)),
             keep_recent_tokens=int(raw.get("keep_recent_tokens", 0)),
             prior_attachment_chars=int(raw.get("prior_attachment_chars", 8000)),
         )
@@ -391,7 +391,8 @@ def _summarize(messages, split_at, config, history, stats, recent_chars, must_sh
     new_block = None
     if merge_blocks:
         new_summary, _kept = _build_summary(entries, config, count=count, history=history,
-                                            has_expanded_requests=bool(expanded_requests), visible=visible)
+                                            has_expanded_requests=bool(expanded_requests), visible=visible,
+                                            authoritative_outputs=authoritative_outputs)
         new_block = {"role": "user", "content": new_summary}
         # Pinned messages stay in their relative order after the merged block.
         prefix = [new_block] + pinned_messages
@@ -400,7 +401,8 @@ def _summarize(messages, split_at, config, history, stats, recent_chars, must_sh
     else:
         if new_entries or not existing_blocks:
             new_summary, _kept = _build_summary(new_entries, config, count=count, history=history,
-                                                has_expanded_requests=bool(expanded_requests), visible=visible)
+                                                has_expanded_requests=bool(expanded_requests), visible=visible,
+                                                authoritative_outputs=authoritative_outputs)
             new_block = {"role": "user", "content": new_summary}
         if existing_blocks:
             prefix = list(retained_prefix)
@@ -603,7 +605,8 @@ def _budgeted_rows(entries: list[str], budget: int, *, owner="", item_chars=0) -
 
 def _build_summary(entries: list[str], config: CompactionConfig, *, count: int,
                    history: ConversationContext, has_expanded_requests: bool = False,
-                   visible: set[str] | None = None) -> tuple[str, list[str]]:
+                   visible: set[str] | None = None,
+                   authoritative_outputs: dict[str, int] | None = None) -> tuple[str, list[str]]:
     recall_hint = "Use recall(ref) for request:N:input and receipt:*:stdout output references."
     lines = [COMPACTION_HEADER, f"Compacted messages: {count}"]
     if history.requests:
@@ -653,7 +656,7 @@ def _build_summary(entries: list[str], config: CompactionConfig, *, count: int,
         omitted = [index for index in range(len(entries)) if index not in kept_set]
         used = sum(entry_costs[index] for index in kept)
     leftover = remaining - used
-    index_lines = _omission_index_lines(entries, omitted, leftover)
+    index_lines = _omission_index_lines(entries, omitted, leftover, authoritative_outputs)
     parts = [header_text]
     parts.extend(entries[index] for index in kept)
     parts.extend(index_lines)
@@ -725,15 +728,20 @@ def _compact_summary_entries(entries: list[str], limit: int, max_item_chars: int
     return entries
 
 
-def _entry_omission_ref(entry: str) -> str:
+def _authoritative_receipt_ref(candidate: str, authority: dict[str, int]) -> bool:
+    return candidate in authority or any(key.startswith(candidate + ":") for key in authority)
+
+
+def _entry_omission_ref(entry: str, authoritative_outputs: dict[str, int] | None = None) -> str:
     number = re.search(r"(?:^|\|\s*)(\d+(?:-\d+)?)\.\s+(?:[^|]*?\s)?role=", entry)
     number_text = number.group(1) if number else ""
+    authority = authoritative_outputs or {}
     refs = []
     for candidate in re.findall(r"receipt:[1-9][0-9]*(?::[A-Za-z0-9_]+)?", entry):
-        if candidate not in refs:
+        if candidate not in refs and _authoritative_receipt_ref(candidate, authority):
             refs.append(candidate)
     for candidate in re.findall(r'evidence_ref="([^"]+)"', entry):
-        if candidate not in refs:
+        if candidate not in refs and _authoritative_receipt_ref(candidate, authority):
             refs.append(candidate)
     if number_text and refs:
         return f"#{number_text} ({', '.join(refs)})"
@@ -744,12 +752,13 @@ def _entry_omission_ref(entry: str) -> str:
     return ""
 
 
-def _omission_index_lines(entries: list[str], omitted: list[int], budget: int) -> list[str]:
+def _omission_index_lines(entries: list[str], omitted: list[int], budget: int,
+                          authoritative_outputs: dict[str, int] | None = None) -> list[str]:
     if not omitted or budget <= 0:
         return []
     prefix = "Omitted older compacted entries (index; references remain recallable): "
     candidates = omitted[-20:]
-    refs = [_entry_omission_ref(entries[index]) for index in candidates]
+    refs = [_entry_omission_ref(entries[index], authoritative_outputs) for index in candidates]
     refs = [ref for ref in refs if ref]
     if not refs:
         return []

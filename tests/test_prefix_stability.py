@@ -190,20 +190,20 @@ class PrefixStabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(positions)
         self.assertEqual(compacted[positions[0]]['content'], 'Main')
 
-    def test_default_thresholds_no_longer_compact_at_forty_to_sixty_k_tokens(self):
+    def test_default_thresholds_keep_current_character_scope(self):
         config = CompactionConfig()
-        self.assertGreaterEqual(config.max_chars, 1_000_000)
-        self.assertGreaterEqual(config.max_input_tokens, 100_000)
+        self.assertEqual((config.max_chars, config.max_input_tokens), (200_000, 0))
         history = ConversationContext()
-        messages = [{'role': 'assistant', 'content': 'x' * 20_000} for _ in range(11)]
+        # Token pressure is off by default; a 55k-token request under the char cap stays intact.
+        messages = [{'role': 'assistant', 'content': 'x' * 20_000} for _ in range(8)]
         unchanged, stats = compact_messages(messages, config, history=history,
                                             request_size=(55_000, [5_000] * len(messages)))
         self.assertFalse(stats.changed)
         self.assertEqual(unchanged, messages)
-        # An explicit legacy threshold still applies (configuration semantics preserved).
-        legacy = CompactionConfig(max_chars=150_000, max_input_tokens=0)
-        compacted, legacy_stats = compact_messages(messages, legacy, history=ConversationContext())
-        self.assertTrue(legacy_stats.changed)
+        # Exceeding the current 200k-char default compacts the history.
+        bigger = [{'role': 'assistant', 'content': 'x' * 20_000} for _ in range(11)]
+        compacted, bigger_stats = compact_messages(bigger, config, history=ConversationContext())
+        self.assertTrue(bigger_stats.changed)
         self.assertEqual(compacted[0]['role'], 'user')
 
     def test_read_projection_after_compaction_is_explicit_not_silent(self):

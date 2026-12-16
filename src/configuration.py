@@ -103,13 +103,35 @@ def merge_settings(base: dict, override: dict) -> dict:
     return result
 
 
+def migrate_legacy_thinking_settings(config: dict) -> dict:
+    """Old Anthropic configs used thinking_budget even when thinking_mode was disabled."""
+    if not isinstance(config, dict):
+        return config
+    def migrate(entry, provider_hint=None):
+        if not isinstance(entry, dict):
+            return entry
+        mode = entry.get('thinking_mode')
+        budget = entry.get('thinking_budget', 0)
+        provider = entry.get('provider') or provider_hint
+        if (mode == 'disabled' and provider == 'anthropic'
+                and type(budget) is int and budget > 0):
+            return {**entry, 'thinking_mode': 'enabled'}
+        return entry
+    result = migrate(config)
+    if isinstance(result.get('providers'), dict):
+        hint = result.get('provider')
+        result['providers'] = {name: migrate(profile, hint)
+                               for name, profile in result['providers'].items()}
+    return result
+
+
 def read_config(path: str | Path) -> dict:
     path = Path(path).expanduser()
     with path.open(encoding='utf-8-sig') as stream:
         data = json.load(stream)
     if not isinstance(data, dict):
         raise ValueError(f'{path}: configuration must be a JSON object')
-    return data
+    return migrate_legacy_thinking_settings(data)
 
 
 def looks_like_thinkflow_config(data) -> bool:
@@ -219,8 +241,8 @@ class Configuration:
     def raw(self) -> dict:
         merged = {}
         for _, layer in self.layers:
-            merged = merge_settings(merged, layer)
-        return merged
+            merged = merge_settings(merged, migrate_legacy_thinking_settings(layer))
+        return migrate_legacy_thinking_settings(merged)
 
     def resolve(self, overrides: dict | None = None, *, use_env: bool = True) -> tuple[dict, dict[str, str]]:
         """Resolve the chosen provider at each layer, then apply invocation overrides."""
@@ -233,6 +255,8 @@ class Configuration:
         merged, sources = {}, {}
         layers = [*self.layers, *([('command line', overrides)] if overrides else [])]
         for origin, layer in layers:
+            if layer is not overrides:
+                layer = migrate_legacy_thinking_settings(layer)
             resolved_layer = merge_provider_layer(layer, selected)
             merged = merge_settings(merged, resolved_layer)
             for key, _ in leaf_paths(resolved_layer):

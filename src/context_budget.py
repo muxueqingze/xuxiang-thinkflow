@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 # CJK text is ~1 token per character; UTF-8 bytes/4 underestimates it by ~25%.
+# Every range is in the BMP, so each match occupies exactly 3 UTF-8 bytes.
 _CJK_RANGES = (
     (0x3400, 0x4DBF),
     (0x4E00, 0x9FFF),
@@ -13,11 +15,9 @@ _CJK_RANGES = (
     (0x3040, 0x30FF),
     (0xAC00, 0xD7AF),
 )
-
-
-def _is_cjk(character: str) -> bool:
-    code = ord(character)
-    return any(low <= code <= high for low, high in _CJK_RANGES)
+_CJK_PATTERN = re.compile(
+    "[" + "".join(f"{chr(low)}-{chr(high)}" for low, high in _CJK_RANGES) + "]+"
+)
 
 
 def clip_excerpt(text: str, max_chars: int, *, label: str = "THINKFLOW") -> str:
@@ -46,11 +46,7 @@ def estimate_message_tokens(message: dict[str, Any]) -> int:
 
 def _estimate_json_tokens(value: Any) -> int:
     serialized = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    cjk_chars = 0
-    other_bytes = 0
-    for character in serialized:
-        if _is_cjk(character):
-            cjk_chars += 1
-        else:
-            other_bytes += len(character.encode("utf-8"))
+    encoded_bytes = len(serialized.encode("utf-8"))
+    cjk_chars = sum(map(len, _CJK_PATTERN.findall(serialized)))
+    other_bytes = encoded_bytes - 3 * cjk_chars
     return cjk_chars + (other_bytes + 3) // 4

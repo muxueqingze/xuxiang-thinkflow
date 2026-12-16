@@ -42,8 +42,7 @@ function renderComposerControls() {
   $('context-retained').textContent = `${number(context.messages)} 条 · ${number(context.chars)} 字符`;
   $('context-compactions').textContent = `${number(context.compactions)} 次`;
   const compaction = state.runtime_config?.compaction || {};
-  const inputLimit = compaction.max_input_tokens ?? 100000;
-  $('context-budget').textContent = compaction.enabled === false ? '已关闭' : inputLimit > 0 ? `输入阈值 ${number(inputLimit)} token` : `${number(compaction.max_messages ?? 80)} 条 / ${number(compaction.max_chars ?? 1000000)} 字符`;
+  $('context-budget').textContent = compaction.enabled === false ? '已关闭' : compaction.max_input_tokens > 0 ? `输入阈值 ${number(compaction.max_input_tokens)} token` : `${number(compaction.max_messages ?? 80)} 条 / ${number(compaction.max_chars ?? 200000)} 字符`;
   $('context-compact').disabled = $('compact').disabled;
   $('context-settings').disabled = busy || running() || !connected;
   const windowed = state.transcript_window?.total > state.transcript_window?.shown;

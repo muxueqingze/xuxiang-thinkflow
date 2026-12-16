@@ -54,6 +54,23 @@ test('optional output budget follows provider protocol without injecting a defau
   assert.equal(normalizeConfig({ ...DEFAULTS, provider: 'anthropic', max_tokens: 8192 }).max_tokens, 8192);
 });
 
+test('legacy disabled anthropic budget loads as enabled while explicit off keeps budget zero', t => {
+  const directory = temporarySettings(t);
+  fs.writeFileSync(path.join(directory, 'settings.json'), JSON.stringify({
+    config: { ...DEFAULTS, provider: 'anthropic', max_tokens: 8192, thinking_mode: 'disabled', thinking_budget: 4096 },
+    encrypted_key: '',
+  }));
+  const store = new SettingsStore(directory, encrypted);
+  store.load();
+  assert.equal(store.backendConfig().thinking_mode, 'enabled');
+  assert.equal(store.backendConfig().thinking_budget, 4096);
+  const off = normalizeConfig({ ...DEFAULTS, provider: 'anthropic', max_tokens: 8192,
+    thinking_mode: 'disabled', thinking_budget: 0 });
+  assert.equal(off.thinking_mode, 'disabled');
+  assert.equal(off.thinking_budget, 0);
+  assert.equal(normalizeConfig({ ...DEFAULTS, thinking_mode: 'disabled', thinking_budget: 4096 }).thinking_mode, 'disabled');
+});
+
 test('tool and engineering guidance choices survive configure, save and restart', t => {
   const files = new Map();
   t.mock.method(fs, 'existsSync', file => files.has(file));

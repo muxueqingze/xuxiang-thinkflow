@@ -23,7 +23,7 @@ from .tool_registry import (
     ToolRegistry, ToolResult, ToolSpec, clipped_text, integer_argument,
 )
 from .executor import ExecutionCancelled, Executor, ExecutionResult
-from .http_env import normalize_no_proxy_environment
+from .http_env import safe_async_client
 
 
 _WEB_DISABLED = "网页工具未启用。请在 config.interfaces.web.enabled 打开。"
@@ -302,8 +302,7 @@ class ExternalInterfaces:
     async def _get_text(self, url: str, *, max_chars: int, web: WebInterfaceConfig) -> tuple[str, bool]:
         from . import __version__
 
-        normalize_no_proxy_environment()
-        async with httpx.AsyncClient(
+        async with safe_async_client(
             follow_redirects=False,
             timeout=httpx.Timeout(web.timeout_seconds, connect=10.0),
             headers={"user-agent": f"ThinkFlow/{__version__}"},
@@ -342,9 +341,8 @@ class ExternalInterfaces:
             token = os.environ.get(image.bearer_token_env, "")
             if token:
                 headers["authorization"] = f"Bearer {token}"
-        normalize_no_proxy_environment()
         try:
-            async with httpx.AsyncClient(timeout=image.timeout_seconds) as client:
+            async with safe_async_client(timeout=image.timeout_seconds) as client:
                 response = await client.post(image.webhook_url, json=payload, headers=headers)
             if response.status_code >= 400:
                 return ToolResult.failure(f"image_generate webhook HTTP {response.status_code}: {response.text[:500]}")

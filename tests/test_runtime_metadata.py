@@ -359,6 +359,35 @@ class RuntimeUsageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(agent.usage.turns[0].raw_usage, final or start)
                 self.assertEqual(SessionUsage.from_dict(agent.usage.to_dict()).totals(), totals)
 
+    async def test_normal_tool_use_turn_without_usage_is_usage_missing(self):
+        content = sse({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "call_1", "type": "function",
+             "function": {"name": "read", "arguments": '{"path":"README.md"}'}}]}}]})
+        content += sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        content += b"data: [DONE]\n\n"
+        agent = AgentLoop(AgentConfig(
+            cwd=str(Path(__file__).resolve().parents[1]),
+            provider=ProviderConfig(format="openai", base_url="https://fixture.invalid",
+                                    max_tokens=4096, enable_native_tools=True),
+            retry_backoff_seconds=0, max_run_turns=1,
+        ), event_sink=lambda _: None,
+            client_factory=partial(httpx.AsyncClient,
+                                   transport=httpx.MockTransport(lambda _: httpx.Response(200, content=content))))
+        self.addAsyncCleanup(agent.close)
+        await agent.run("Read README.md.")
+        turn = agent.usage.turns[0]
+        self.assertEqual(turn.abort_reason, "tool_use")
+        self.assertFalse(turn.usage_reported)
+        self.assertEqual(turn.usage_incomplete_reason, "usage_missing:tool_use")
+
+    async def test_interrupted_stream_without_completion_marker_is_stream_aborted(self):
+        content = sse({"choices": [{"index": 0, "delta": {"content": "partial"}}]})
+        agent = await self.run_fixture(lambda _: httpx.Response(200, content=content), "openai")
+        turn = agent.usage.turns[0]
+        self.assertEqual(turn.abort_reason, "error")
+        self.assertFalse(turn.usage_reported)
+        self.assertEqual(turn.usage_incomplete_reason, "stream_aborted:error")
+
     async def test_status_displays_cache_breakdown_from_compatible_stream(self):
         for details, expected in (({}, "未知"), ({"cached_tokens": 0}, "0.0%（0/10 tokens）")):
             with self.subTest(details=details):

@@ -32,7 +32,9 @@ const server = http.createServer(async (request, response) => {
   response.writeHead(200, { 'content-type': 'text/event-stream' });
   if (request.url === '/v1/messages') {
     const events = [
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'fixture complete' } },
+      { type: 'content_block_stop', index: 0 },
       { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
       { type: 'message_stop' },
     ];
@@ -75,10 +77,10 @@ async function showThinkingChoices(expected) {
   assert.deepEqual(choices, expected.map(String));
 }
 
-async function selectThinking(value, kind, label) {
+async function selectThinking(value, kind, label, setting = value) {
   await control('thinking-popover').locator(`[data-thinking-choice="${value}"]`).click();
   await control('thinking-popover').waitFor({ state: 'hidden' });
-  await verifyThinking(kind, value, label);
+  await verifyThinking(kind, setting, label);
 }
 
 async function turn(prompt, expected) {
@@ -199,7 +201,16 @@ async function verify() {
     options: { max_tokens: 8192, thinking: { type: 'enabled', budget_tokens: 3072 } } });
 
   await showThinkingChoices([0, 1024, 4096, 3072, 'adaptive:low', 'adaptive:medium', 'adaptive:high', 'adaptive:max']);
-  await selectThinking('adaptive:medium', 'anthropic', 'adaptive 中');
+  assert.equal(await page.locator('[data-thinking-choice="adaptive:medium"]').count(), 1);
+  await selectThinking('adaptive:medium', 'anthropic', 'adaptive 中', 'medium');
+  const adaptiveState = await state();
+  assert.equal(adaptiveState.thinking.setting, 'medium');
+  assert.equal(adaptiveState.config.thinking_mode, 'adaptive');
+  assert.equal(adaptiveState.config.reasoning_effort, 'medium');
+  await showThinkingChoices([0, 1024, 4096, 3072, 'adaptive:low', 'adaptive:medium', 'adaptive:high', 'adaptive:max']);
+  assert.equal(await page.locator('[data-thinking-choice="adaptive:medium"]').getAttribute('aria-pressed'), 'true');
+  await page.keyboard.press('Escape');
+  await control('thinking-popover').waitFor({ state: 'hidden' });
   assert.equal(requests.length, 6);
   await turn('Anthropic adaptive', { path: '/v1/messages', model: 'fixture-claude',
     options: { max_tokens: 8192, thinking: { type: 'adaptive' }, output_config: { effort: 'medium' } } });

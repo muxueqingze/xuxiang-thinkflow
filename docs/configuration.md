@@ -158,8 +158,8 @@ CLI 可在命名配置中为不同端点设置缓存。单端点可直接在配�
 |---|---:|---|
 | `compaction.enabled` | true | 自动压缩开关 |
 | `compaction.max_messages` | 80 | 历史消息数触发条件，0关闭此条件 |
-| `compaction.max_chars` | 1000000 | 历史字符触发条件，0关闭此条件 |
-| `compaction.max_input_tokens` | 100000 | 按实际待发输入估算的 token 触发阈值，0关闭。默认假设模型上下文 ≥128k；更小上下文的模型请调低 |
+| `compaction.max_chars` | 200000 | 历史字符触发条件，0关闭此条件 |
+| `compaction.max_input_tokens` | 0 | 按实际待发输入估算的额外触发阈值，0关闭 |
 | `compaction.keep_recent_messages` | 30 | 按消息数保留近期历史 |
 | `compaction.keep_recent_tokens` | 0 | 大于0时改为按估算token保留连续近期历史 |
 | `compaction.prior_attachment_chars` | 8000 | 已交付任务的显式冻结附件超出此字符数时，下个任务以文件名和原文引用代替重复发送。0 关闭；当前任务与运行中补充保留全文。 |

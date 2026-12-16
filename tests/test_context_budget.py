@@ -51,6 +51,36 @@ class ContextBudgetTests(unittest.TestCase):
         self.assertEqual(new_estimate, old_estimate)
         self.assertLessEqual(abs(new_estimate - old_estimate), old_estimate * 0.05)
 
+    def test_fast_cjk_estimate_matches_character_loop_on_mixed_samples(self):
+        import random
+        from src.context_budget import _CJK_RANGES
+
+        def reference(value):
+            serialized = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+            cjk_chars = 0
+            other_bytes = 0
+            for character in serialized:
+                code = ord(character)
+                if any(low <= code <= high for low, high in _CJK_RANGES):
+                    cjk_chars += 1
+                else:
+                    other_bytes += len(character.encode('utf-8'))
+            return cjk_chars + (other_bytes + 3) // 4
+
+        pool = [
+            'a', 'Z', '0', ' ', '\n', '"', '\\', '{', ',', 'é', '，', '…',
+            '\u3400', '\u4dbf', '\u4e00', '\u9fff', '\uf900', '\ufaff',
+            '\u3040', '\u30ff', '\uac00', '\ud7af', '\U0001f600', '\u2e80',
+        ]
+        rng = random.Random(20261215)
+        for _ in range(2000):
+            sample = ''.join(rng.choice(pool) for _ in range(rng.randint(0, 40)))
+            body = {'messages': [{'role': 'user', 'content': sample}], 'system': sample[:5]}
+            self.assertEqual(estimate_request_tokens(body), reference(body))
+        for sample in ('中文abc', 'カタカナ 한국어', '😀汉字', '', 'a"b\\c\nd'):
+            message = {'role': 'user', 'content': sample}
+            self.assertEqual(estimate_message_tokens(message), reference(message))
+
     def test_recent_budget_keeps_the_longest_contiguous_suffix(self):
         old = {'role': 'user', 'content': 'old'}
         large = {'role': 'assistant', 'content': 'large ' * 100}
@@ -371,7 +401,7 @@ class ContextBudgetTests(unittest.TestCase):
         config = CompactionConfig.from_config({'compaction': {
             'max_messages': 2, 'keep_recent_messages': 2,
         }})
-        self.assertEqual((config.max_input_tokens, config.keep_recent_tokens), (100_000, 0))
+        self.assertEqual((config.max_input_tokens, config.keep_recent_tokens), (0, 0))
         messages = [{'role': 'user', 'content': str(index)} for index in range(4)]
         compacted, stats = compact_messages(messages, config)
         self.assertEqual(stats.compacted_messages, 3)

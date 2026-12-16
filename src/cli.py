@@ -1196,6 +1196,10 @@ def _resolve_cli_settings(args):
                  "delivery_verify", "auto_verify_runnable_artifacts"):
         if (value := getattr(args, name)) is not None:
             flags[name] = value
+    if args.thinking_budget is not None:
+        # An explicit CLI budget selects the matching Anthropic mode; --set can
+        # still override thinking_mode because overrides are merged last.
+        flags["thinking_mode"] = "enabled" if args.thinking_budget > 0 else "disabled"
     if args.native_tool:
         flags.update(native_tools=args.native_tool, enable_native_tools=True)
     for key, value in (

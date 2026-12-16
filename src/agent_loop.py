@@ -39,7 +39,7 @@ from .streaming import REJECTED_STOPS, TRUNCATED_STOPS, CheckOrder, EventType, p
 from .native_calls import InvalidNativeBatch, NativeCalls
 from .deepseek_dsml import DeepSeekToolFallback, has_unexecuted_markup, is_reasoning_calls_batch
 from .provider import ProviderConfig, is_deepseek, request_headers, request_path, stream_body
-from .http_env import normalize_no_proxy_environment
+from .http_env import safe_async_client
 from .prompts import build_protocol_prompt
 from .task_plan import PLAN_SCHEMA, validate_plan
 from .security import SecurityPolicy
@@ -198,6 +198,7 @@ class _StreamTurn:
     error: str = ""
     finish: str = ""
     reason: str = AbortReason.NONE
+    stream_aborted: bool = False
 
 
 class AgentLoop:
@@ -672,12 +673,14 @@ class AgentLoop:
     @cached_property
     def client(self) -> httpx.AsyncClient:
         """Opening a workspace or restoring a session needs no HTTP connection."""
-        normalize_no_proxy_environment()
-        return self._client_factory(
+        options = dict(
             base_url=self.config.provider.base_url,
             headers=self._build_headers(),
             timeout=httpx.Timeout(600.0, connect=30.0),
         )
+        if self._client_factory is httpx.AsyncClient:
+            return safe_async_client(**options)
+        return self._client_factory(**options)
 
     def refresh_provider_client(self):
         self.set_output_secrets([self.config.provider.api_key,
@@ -1568,6 +1571,7 @@ class AgentLoop:
             self.last_error = f"stream interrupted: {exc}"
             self.view.render_info(f"连接中断，将尝试续写: {exc}")
             turn.finish = "transport_error"
+            turn.stream_aborted = True
             turn.reason = AbortReason.LENGTH
         finally:
             try:
@@ -1661,6 +1665,7 @@ class AgentLoop:
             elif kind == EventType.ERROR:
                 self.last_error = event.error or "stream event error"
                 self.view.render_error(self.last_error)
+                turn.stream_aborted = True
                 turn.reason = AbortReason.ERROR
                 break
 
@@ -1804,10 +1809,10 @@ class AgentLoop:
             # syntax recovery or enabling a different tool protocol.
             usage.abort_reason = AbortReason.TOOL_FAILED
         if not usage.usage_reported:
-            if usage.abort_reason in (AbortReason.END_TURN, "stop", ""):
-                usage.usage_incomplete_reason = f"usage_missing:{usage.abort_reason or 'end_turn'}"
+            if turn.stream_aborted:
+                usage.usage_incomplete_reason = f"stream_aborted:{usage.abort_reason or 'error'}"
             else:
-                usage.usage_incomplete_reason = f"stream_aborted:{usage.abort_reason}"
+                usage.usage_incomplete_reason = f"usage_missing:{usage.abort_reason or 'end_turn'}"
         response_at = len(self.messages)
 
         if turn.reason == AbortReason.TOOL_USE:

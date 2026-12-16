@@ -246,6 +246,37 @@ class CompactionEvidenceTests(unittest.TestCase):
         self.assertLessEqual(index_line.count("#"), 20)
         self.assertIn("more omitted entries (references remain recallable)", wider)
 
+    def test_omission_index_lists_only_authoritative_receipt_refs(self):
+        refs = ["receipt:999", "receipt:1", "receipt:999", "receipt:1",
+                "receipt:999", "receipt:999", "receipt:999", "receipt:999"]
+        messages = []
+        for number, ref in enumerate(refs, 1):
+            stdout = f"copied body {number} " + "payload " * 20
+            messages.append({
+                "role": "user",
+                "content": (
+                    "[THINKFLOW COMMAND LEDGER]\n"
+                    f'<bash id="{number}" evidence_ref="{ref}" cmd="cat old.log" status="success" />\n'
+                    f"  stdout: {stdout}\n"
+                    f"  original stdout: {ref}:stdout (123 chars; use recall)\n"
+                    "[END COMMAND LEDGER]"
+                ),
+            })
+        history = ConversationContext()
+        config = CompactionConfig(keep_recent_messages=1, max_item_chars=120,
+                                  max_summary_chars=1500)
+        compacted, stats = compact_messages(
+            messages, config, force=True, history=history,
+            authoritative_outputs={"receipt:1:stdout": 123})
+        self.assertTrue(stats.changed)
+        summary = compacted[0]["content"]
+        omitted_line = next(line for line in summary.splitlines()
+                            if line.startswith("Omitted older compacted entries"))
+        self.assertIn("receipt:1", omitted_line)
+        self.assertNotIn("receipt:999", omitted_line)
+        # The copied log text is still preserved in the entries; only the index filters it.
+        self.assertTrue(any("receipt:999" in entry for entry in history.summary_entries))
+
     def test_omitted_entries_keep_number_and_evidence_reference_index(self):
         messages = []
         for number in range(1, 7):

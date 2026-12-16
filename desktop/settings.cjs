@@ -39,6 +39,7 @@ function normalizeConfig(input, runtime = null) {
   if (!['disabled', 'enabled', 'adaptive'].includes(config.thinking_mode) || !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(config.reasoning_effort)) throw new Error('思考设置无效');
   if (config.thinking_mode === 'adaptive' && (config.provider !== 'anthropic' || !['low', 'medium', 'high', 'max'].includes(config.reasoning_effort))) throw new Error('adaptive 思考设置无效');
   if (!Number.isInteger(config.thinking_budget) || config.thinking_budget < 0) throw new Error('思考预算须为非负整数');
+  if (config.provider === 'anthropic' && config.thinking_mode === 'disabled' && config.thinking_budget > 0) config.thinking_mode = 'enabled';
   if (config.base_url) {
     let url;
     try { url = new URL(config.base_url); } catch { throw new Error('端点地址必须是完整 URL'); }

@@ -221,6 +221,43 @@ class RuntimeConfigurationTests(unittest.TestCase):
                 self.assertNotIn("*", policy.env_passthrough)
                 self.assertEqual(policy.bash_timeout_seconds, 9)
 
+    def test_legacy_disabled_anthropic_budget_migrates_when_loading_config(self):
+        from src.configuration import load_configuration, read_config
+        path = self.root / 'config.json'
+        legacy = {'provider': 'anthropic', 'base_url': 'https://fixture.invalid', 'model': 'claude',
+                  'max_tokens': 8192, 'thinking_mode': 'disabled', 'thinking_budget': 4096}
+        path.write_text(json.dumps(legacy), encoding='utf-8')
+        self.assertEqual(read_config(path)['thinking_mode'], 'enabled')
+        layers = load_configuration(self.root, config_path=path)
+        config, _ = layers.resolve(use_env=False)
+        self.assertEqual((config['thinking_mode'], config['thinking_budget']), ('enabled', 4096))
+        overridden, _ = layers.resolve({'thinking_mode': 'disabled'}, use_env=False)
+        self.assertEqual((overridden['thinking_mode'], overridden['thinking_budget']), ('disabled', 4096))
+        direct = Configuration(self.root, [('user', legacy)])
+        migrated, _ = direct.resolve(use_env=False)
+        self.assertEqual(migrated['thinking_mode'], 'enabled')
+        path.write_text(json.dumps({**legacy, 'thinking_budget': 0}), encoding='utf-8')
+        self.assertEqual(read_config(path)['thinking_mode'], 'disabled')
+
+    def test_cli_thinking_budget_syncs_mode_and_explicit_set_mode_wins(self):
+        raw = {'provider': 'anthropic', 'base_url': 'https://fixture.invalid', 'model': 'claude',
+               'max_tokens': 24000, 'api_key': 'key-fixture'}
+        layers = Configuration(self.root, [('fixture', raw)])
+        for flags, expected in (
+            (['--thinking-budget', '4096'], ('enabled', 4096)),
+            (['--thinking-budget', '0'], ('disabled', 0)),
+            (['--thinking-budget', '4096', '--set', 'thinking_mode=disabled'], ('disabled', 4096)),
+            (['--thinking-budget', '0', '--set', 'thinking_mode=enabled'], ('enabled', 0)),
+        ):
+            argv = ['thinkflow', '--cwd', str(self.root), '--doctor', *flags]
+            with self.subTest(flags=flags), patch('sys.argv', argv), \
+                    patch('src.cli.load_configuration', return_value=layers), \
+                    patch('src.cli.render_doctor', return_value=0) as inspect:
+                with self.assertRaisesRegex(SystemExit, '0'):
+                    main()
+                config = inspect.call_args.args[0]
+                self.assertEqual((config['thinking_mode'], config['thinking_budget']), expected)
+
     def test_doctor_reports_invalid_security_settings_as_configuration_errors(self):
         for value in ('security.write_roots=out', 'security.approval_mode=unknown', 'security=oops'):
             with self.subTest(value=value), patch("sys.argv", ["thinkflow", "--doctor", "--set", value]), \

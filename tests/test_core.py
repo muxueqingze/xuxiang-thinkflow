@@ -981,8 +981,8 @@ def test_write_config_template_creates_starter_config_without_key():
         assert parsed["max_auto_continues"] == 64
         assert parsed["delivery_verify"] is False
         assert parsed["auto_verify_runnable_artifacts"] is False
-        assert parsed["compaction"]["max_chars"] == 1000000
-        assert parsed["compaction"]["max_input_tokens"] == 100000
+        assert parsed["compaction"]["max_chars"] == 200000
+        assert parsed["compaction"]["max_input_tokens"] == 0
         assert "opencode.ai" not in data
         assert '"compaction"' in data
         try:
@@ -1154,8 +1154,8 @@ def test_create_agent_accepts_native_tool_string_or_list_config():
         assert agent.config.max_auto_continues == 64
         assert agent.config.delivery_verify is False
         assert agent.config.auto_verify_runnable_artifacts is False
-        assert agent.config.compaction.max_chars == 1000000
-        assert agent.config.compaction.max_input_tokens == 100000
+        assert agent.config.compaction.max_chars == 200000
+        assert agent.config.compaction.max_input_tokens == 0
     finally:
         asyncio.run(agent.close())
 
