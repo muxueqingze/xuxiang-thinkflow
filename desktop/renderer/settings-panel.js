@@ -28,9 +28,10 @@ function syncRuntimeFields() {
 function updateThinkingSettings() {
   const form = $('settings-form'), anthropic = form.elements.provider.value === 'anthropic';
   const model = form.elements.model.value.split('/').pop();
-  const deepseek = /^deepseek(?:-|$)/i.test(model) || /^https?:\/\/api\.deepseek\.com(?:[/:]|$)/i.test(form.elements.base_url.value);
+  const deepseek = !anthropic && (/^deepseek(?:-|$)/i.test(model) || /^https?:\/\/api\.deepseek\.com(?:[/:]|$)/i.test(form.elements.base_url.value));
   if (!anthropic && form.elements.thinking_mode.value === 'adaptive') form.elements.thinking_mode.value = 'disabled';
   const mode = form.elements.thinking_mode.value;
+  if (mode === 'disabled' && form.elements.thinking_budget) form.elements.thinking_budget.value = '0';
   const adaptive = anthropic && mode === 'adaptive';
   if (adaptive && !['low','medium','high','max'].includes(form.elements.reasoning_effort.value)) form.elements.reasoning_effort.value = 'high';
   $('thinking-settings-fields').hidden = false; $('thinking-budget-field').hidden = !anthropic || mode !== 'enabled';

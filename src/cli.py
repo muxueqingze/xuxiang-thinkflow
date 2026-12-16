@@ -326,9 +326,8 @@ def set_thinking(agent: AgentLoop, value: str | int):
             except ValueError as exc:
                 renderer.render_error(str(exc))
                 return
-            if provider.thinking_mode == "adaptive":
-                provider.thinking_mode = "enabled" if budget else "disabled"
             provider.thinking_budget = budget
+            provider.thinking_mode = "enabled" if budget else "disabled"
     else:
         mode_off, *efforts = thinking_choices(provider)
         level = str(value).strip().lower()

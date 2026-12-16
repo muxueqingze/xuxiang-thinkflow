@@ -7,6 +7,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.agent_loop import AgentConfig, AgentLoop
 from src.compaction import COMPACTION_HEADER, CompactionConfig, compact_messages
+from src.context_budget import estimate_message_tokens, estimate_request_tokens
 from src.conversation import ConversationContext
 from src.feedback import project_read_results
 from src.provider import ProviderConfig
@@ -45,6 +46,60 @@ class PrefixStabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(history.summary_blocks), 2)
         self.assertIn(COMPACTION_HEADER, history.summary_blocks[1])
         self.assertNotEqual(history.summary_blocks[1], first_summary)
+
+    def test_summary_blocks_merge_only_under_size_pressure(self):
+        history = ConversationContext()
+        history.record_request(0, 'req', 'req')
+        history.summary_entries = [f'{index}. role=user | content=' + '条' * 80
+                                   for index in range(1, 201)]
+        history.compacted_messages = 200
+        block = lambda name: (COMPACTION_HEADER + f'\n{name}\n' + '旧' * 45000
+                              + '\n[END COMPACTED CONTEXT]')
+        block1, block2 = block('B1'), block('B2')
+        history.summary_blocks = [block1, block2]
+        history.summary = block1
+        messages = [
+            {'role': 'user', 'content': block1},
+            {'role': 'user', 'content': block2},
+            {'role': 'assistant', 'content': '中' * 8500},
+            {'role': 'user', 'content': '果' * 12000},
+        ]
+        config = CompactionConfig(max_input_tokens=100_000, max_summary_chars=16_000,
+                                  max_chars=0, max_messages=0, keep_recent_messages=30)
+        costs = [estimate_message_tokens(message) for message in messages]
+        request_size = (sum(costs), costs)
+        self.assertGreater(request_size[0], config.max_input_tokens)
+
+        compacted, stats = compact_messages(messages, config, history=history,
+                                            request_size=request_size)
+        self.assertTrue(stats.changed)
+        self.assertEqual(len(history.summary_blocks), 1)
+        self.assertLessEqual(estimate_request_tokens({'messages': compacted}),
+                             config.max_input_tokens)
+        self.assertLessEqual(len(history.summary_blocks[0]), config.max_summary_chars)
+        self.assertIn('Omitted older compacted entries', compacted[0]['content'])
+        self.assertEqual(len(history.summary_entries), 200)
+
+        # Without pressure the existing blocks stay byte-identical.
+        relaxed = CompactionConfig(max_input_tokens=500_000, max_summary_chars=16_000,
+                                   max_chars=0, max_messages=0, keep_recent_messages=30)
+        calm_history = ConversationContext.from_dict(history.to_dict())
+        calm_history.summary_blocks = [block1, block2]
+        unchanged, calm_stats = compact_messages(messages, relaxed, history=calm_history,
+                                                 request_size=request_size)
+        self.assertFalse(calm_stats.changed)
+        self.assertEqual(unchanged, messages)
+        self.assertEqual(calm_history.summary_blocks, [block1, block2])
+
+        # Explicit force compaction also resolves the over-limit state.
+        forced_history = ConversationContext.from_dict(history.to_dict())
+        forced_history.summary_blocks = [block1, block2]
+        forced, forced_stats = compact_messages(messages, config, force=True,
+                                                history=forced_history, request_size=request_size)
+        self.assertTrue(forced_stats.changed)
+        self.assertEqual(len(forced_history.summary_blocks), 1)
+        self.assertLessEqual(estimate_request_tokens({'messages': forced}),
+                             config.max_input_tokens)
 
     async def test_second_compaction_keeps_provider_request_prefix_bytes(self):
         with tempfile.TemporaryDirectory(prefix='thinkflow-prefix-') as root:

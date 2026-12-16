@@ -43,7 +43,8 @@ from .http_env import normalize_no_proxy_environment
 from .prompts import build_protocol_prompt
 from .task_plan import PLAN_SCHEMA, validate_plan
 from .security import SecurityPolicy
-from .compaction import CompactionConfig, CompactionStats, compact_messages, estimate_message_chars, restore_summary
+from .compaction import (CompactionConfig, CompactionStats, authoritative_output_sizes,
+                         compact_messages, estimate_message_chars, restore_summary)
 from .context_budget import estimate_message_tokens, estimate_request_tokens
 from .text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter
 from .interfaces import ExternalInterfaces, InterfaceConfig
@@ -1294,7 +1295,7 @@ class AgentLoop:
                      self._attach_saved_runtime(message), request_format,
                      anthropic_source=anthropic_source))
                  for message in projected[:len(self.messages)]]
-        return estimate_request_tokens({"messages": projected}), costs
+        return sum(costs), costs
 
     def _refocus_assignment(self):
         # A compacted task can accumulate a tail of rejected progress claims.
@@ -1310,6 +1311,7 @@ class AgentLoop:
             force=force,
             history=self.conversation,
             request_size=request_size,
+            authoritative_outputs=authoritative_output_sizes(self.context.records),
         )
         if stats.changed:
             self.messages = compacted

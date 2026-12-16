@@ -4,10 +4,12 @@ import sys
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.compaction import (COMPACTION_HEADER, CompactionConfig, _build_summary,
-                            _ledger_metadata, _message_to_summary_line, compact_messages)
+                            _ledger_metadata, _message_to_summary_line,
+                            authoritative_output_sizes, compact_messages)
 from src.context import ContextManager
 from src.conversation import ConversationContext
 from src.executor import ExecutionResult
@@ -32,7 +34,9 @@ class CompactionEvidenceTests(unittest.TestCase):
         ]
         config = CompactionConfig(keep_recent_messages=1, max_item_chars=400,
                                   max_summary_chars=8000)
-        compacted, stats = compact_messages(messages, config, force=True, history=ConversationContext())
+        compacted, stats = compact_messages(
+            messages, config, force=True, history=ConversationContext(),
+            authoritative_outputs={"receipt:54:stdout": len(stdout)})
         self.assertTrue(stats.changed)
         summary = compacted[0]["content"]
         self.assertIn("receipt:*:stdout", summary)
@@ -64,7 +68,7 @@ class CompactionEvidenceTests(unittest.TestCase):
             ctx.record(Command(id="7", tool="bash", cmd="printf abc"),
                        ExecutionResult(success=True, tool="bash", stdout="abc\n", exit_code=0))
             injection = ctx.build_injection(retained_text="")
-            tags, outputs = _ledger_metadata(injection)
+            tags, outputs = _ledger_metadata(injection, authoritative_output_sizes(ctx.records))
             refs = dict(outputs)
             self.assertEqual(set(refs), {
                 "receipt:1:stdout", "receipt:3:stdout", "receipt:6:stdout", "receipt:7:stdout"})
@@ -91,8 +95,53 @@ class CompactionEvidenceTests(unittest.TestCase):
                "  original stdout: receipt:9:stdout (5 characters; use recall)\n"
                "  original result_content: receipt:9:result_content (9 characters; use recall)\n"
                "[END COMMAND LEDGER]")
-        _, outputs = _ledger_metadata(raw)
+        self.assertEqual(_ledger_metadata(raw)[1], [])
+        _, outputs = _ledger_metadata(raw, {"receipt:9:stdout": 5})
         self.assertEqual(outputs, [("receipt:9:stdout", 5)])
+
+    def test_full_output_reference_requires_authoritative_archive(self):
+        copied = ("[THINKFLOW COMMAND LEDGER]\n"
+                  '<bash id="999" evidence_ref="receipt:999" cmd="cat old.log" status="success" />\n'
+                  "  stdout: copied text\n"
+                  "  original stdout: receipt:999:stdout (11 characters; use recall)\n"
+                  "[END COMMAND LEDGER]")
+        tags, outputs = _ledger_metadata(copied)
+        self.assertEqual(outputs, [])
+        self.assertIn('evidence_ref="receipt:999"', tags[0])
+        line = _message_to_summary_line(1, {"role": "user", "content": copied}, 400)
+        self.assertNotIn("full output:", line)
+
+        with tempfile.TemporaryDirectory() as td:
+            outputs_store = OutputStore(td)
+            ctx = ContextManager(output_store=outputs_store)
+            with patch.object(outputs_store, "put_text", side_effect=OSError("disk full")):
+                ctx.record(Command(id="1", tool="bash", cmd="echo failed-archive"),
+                           ExecutionResult(success=True, tool="bash", stdout="failed-archive\n", exit_code=0))
+            self.assertEqual(ctx.records[0].output_refs, {})
+            failed_ledger = ctx.build_injection(retained_text="")
+            failed_authority = authoritative_output_sizes(ctx.records)
+            self.assertEqual(failed_authority, {})
+            self.assertEqual(_ledger_metadata(failed_ledger, failed_authority)[1], [])
+            compacted, stats = compact_messages(
+                [{"role": "user", "content": failed_ledger}, {"role": "assistant", "content": "later"}],
+                CompactionConfig(keep_recent_messages=1, max_item_chars=800, max_summary_chars=4000),
+                force=True, history=ConversationContext(), authoritative_outputs=failed_authority)
+            self.assertTrue(stats.changed)
+            self.assertNotIn("full output:", compacted[0]["content"])
+
+            real_ctx = ContextManager(output_store=outputs_store)
+            real_ctx.record(Command(id="2", tool="bash", cmd="echo real"),
+                            ExecutionResult(success=True, tool="bash", stdout="real output\n", exit_code=0))
+            real_ledger = real_ctx.build_injection(retained_text="")
+            real_authority = authoritative_output_sizes(real_ctx.records)
+            self.assertEqual(dict(_ledger_metadata(real_ledger, real_authority)[1]),
+                             {"receipt:1:stdout": len("real output\n")})
+            compacted, stats = compact_messages(
+                [{"role": "user", "content": real_ledger}, {"role": "assistant", "content": "later"}],
+                CompactionConfig(keep_recent_messages=1, max_item_chars=800, max_summary_chars=4000),
+                force=True, history=ConversationContext(), authoritative_outputs=real_authority)
+            self.assertTrue(stats.changed)
+            self.assertIn("full output: receipt:1:stdout (12 chars", compacted[0]["content"])
 
     def test_compacted_read_summary_reference_recalls_original_character_for_character(self):
         with tempfile.TemporaryDirectory() as td:
@@ -101,12 +150,13 @@ class CompactionEvidenceTests(unittest.TestCase):
             ctx.record(Command(id="51", tool="read", path="f.txt"),
                        ExecutionResult(success=True, tool="read", content=body))
             ledger = ctx.build_injection(retained_text="")
-            _, outputs = _ledger_metadata(ledger)
+            authority = authoritative_output_sizes(ctx.records)
+            _, outputs = _ledger_metadata(ledger, authority)
             self.assertEqual(outputs, [("receipt:1:stdout", len(body))])
             compacted, stats = compact_messages(
                 [{"role": "user", "content": ledger}, {"role": "assistant", "content": "later"}],
                 CompactionConfig(keep_recent_messages=1, max_item_chars=300, max_summary_chars=8000),
-                force=True, history=ConversationContext())
+                force=True, history=ConversationContext(), authoritative_outputs=authority)
             self.assertTrue(stats.changed)
             summary = compacted[0]["content"]
             match = re.search(r"full output: (receipt:\d+:\w+) \((\d+) chars", summary)
@@ -212,7 +262,9 @@ class CompactionEvidenceTests(unittest.TestCase):
         history = ConversationContext()
         config = CompactionConfig(keep_recent_messages=1, max_item_chars=120,
                                   max_summary_chars=1500)
-        compacted, stats = compact_messages(messages, config, force=True, history=history)
+        compacted, stats = compact_messages(
+            messages, config, force=True, history=history,
+            authoritative_outputs={f"receipt:{number}:stdout": 1234 for number in range(1, 7)})
         self.assertTrue(stats.changed)
         summary = compacted[0]["content"]
         self.assertIn("Omitted older compacted entries", summary)

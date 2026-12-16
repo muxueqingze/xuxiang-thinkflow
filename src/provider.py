@@ -278,6 +278,8 @@ def thinking_setting(config: ProviderConfig) -> str | int:
     """Return the budget or effort that applies to the selected wire format."""
     kind = thinking_kind(config)
     if kind == "anthropic":
+        if config.thinking_mode == "disabled":
+            return 0
         if config.thinking_mode == "adaptive":
             return normalize_thinking_effort(config.reasoning_effort)
         return config.thinking_budget
@@ -333,6 +335,8 @@ def validate_thinking_budget(config: ProviderConfig, budget: int) -> None:
 def anthropic_thinking_options(config: ProviderConfig) -> dict:
     if config.format != "anthropic":
         raise ValueError("Anthropic thinking options require anthropic format")
+    if config.thinking_mode == "disabled":
+        return {}
     if config.thinking_mode == "adaptive":
         effort = normalize_thinking_effort(config.reasoning_effort)
         return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}

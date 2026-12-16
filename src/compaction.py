@@ -72,6 +72,22 @@ def estimate_message_chars(messages: list[dict[str, Any]]) -> int:
     return sum(len(_stable_json(message)) for message in messages)
 
 
+def authoritative_output_sizes(records) -> dict[str, int]:
+    """Map full output refs that the context actually archived to their stored sizes."""
+    sizes: dict[str, int] = {}
+    for record in records or ():
+        refs = getattr(record, "output_refs", None)
+        record_sizes = getattr(record, "output_sizes", None)
+        if not isinstance(refs, dict) or not isinstance(record_sizes, dict):
+            continue
+        for name, ref in refs.items():
+            size = record_sizes.get(name)
+            if (isinstance(ref, str) and ref and isinstance(size, int)
+                    and not isinstance(size, bool) and size > 0):
+                sizes[ref] = size
+    return sizes
+
+
 def compact_messages(
     messages: list[dict[str, Any]],
     config: CompactionConfig,
@@ -79,6 +95,7 @@ def compact_messages(
     force: bool = False,
     history: ConversationContext | None = None,
     request_size: tuple[int, list[int]] | None = None,
+    authoritative_outputs: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], CompactionStats]:
     """Compact messages if limits are exceeded.
 
@@ -158,17 +175,25 @@ def compact_messages(
         config = replace(config, max_summary_chars=cap)
     pressure = []
     summary_char_sizes = {index: chars[index] for index in summary_positions}
+    char_split = token_split = None
     if over_chars:
         protected = {i: len(_stable_json(m)) for i, m in pinned_inputs.items()}
         protected.update(summary_char_sizes)
-        pressure.append(_pressure_split(chars, before_chars, config.max_chars,
-            protected, cap + 32, last_batch, False))
+        char_split = _pressure_split(chars, before_chars, config.max_chars,
+            protected, cap + 32, last_batch, False)
+        pressure.append(char_split)
     if over_tokens:
         input_tokens, message_tokens = request_size
         protected = {i: estimate_message_tokens(m) for i, m in pinned_inputs.items()}
         protected.update({index: estimate_message_tokens(messages[index]) for index in summary_positions})
-        pressure.append(_pressure_split(message_tokens, input_tokens, config.max_input_tokens,
-            protected, cap // 2, last_batch, False))
+        token_split = _pressure_split(message_tokens, input_tokens, config.max_input_tokens,
+            protected, cap // 2, last_batch, False)
+        pressure.append(token_split)
+    # Existing summary blocks are pinned to keep the cached prefix stable. Under
+    # size pressure, when the remaining evictable messages cannot free room,
+    # rebuild the blocks as one bounded summary instead of stalling over limit.
+    pressure_merge = bool(existing_blocks and summary_positions) and (
+        (over_chars and char_split == 0) or (over_tokens and token_split == 0))
     count_protected = {index: 1 for index in summary_positions}
     count_protected.update(dict.fromkeys(pinned_inputs, 1))
     count_split = (_pressure_split([1] * before_messages, before_messages, config.max_messages,
@@ -197,7 +222,7 @@ def compact_messages(
                 count_split = keep_split
     size_split = max(pressure, default=0)
     boundary = max(count_split, size_split)
-    if not force and not boundary:
+    if not force and not boundary and not pressure_merge:
         return list(messages), stats
 
     must_shrink = over_chars and not (force or over_tokens or over_messages)
@@ -216,7 +241,8 @@ def compact_messages(
                                 last_batch, minimum)
     if not split_at:
         return list(messages), stats
-    return _summarize(messages, split_at, config, history, stats, sum(chars[split_at:]), must_shrink)
+    return _summarize(messages, split_at, config, history, stats, sum(chars[split_at:]), must_shrink,
+                      authoritative_outputs, pressure_merge=pressure_merge)
 
 
 def _retire_traces(messages, chars, history, boundary, limit, stats):
@@ -274,7 +300,8 @@ def _recent_boundary(messages, config, force, pressure_split, last_batch, minimu
     return split_at
 
 
-def _summarize(messages, split_at, config, history, stats, recent_chars, must_shrink):
+def _summarize(messages, split_at, config, history, stats, recent_chars, must_shrink,
+               authoritative_outputs=None, *, pressure_merge=False):
     """Fold the selected prefix and move instruction and pending feedback positions together."""
     older = messages[:split_at]
     active_inputs = history.active_inputs
@@ -335,7 +362,8 @@ def _summarize(messages, split_at, config, history, stats, recent_chars, must_sh
                 continue
             message = {"role": "observation", "content": suffix}
         count += 1
-        entry = _message_to_summary_line(count, message, config.max_item_chars, owner)
+        entry = _message_to_summary_line(count, message, config.max_item_chars, owner,
+                                         authoritative_outputs)
         entries.append(entry)
         new_entries.append(entry)
         # Independent entries let even a small summary keep the newest whole links.
@@ -356,8 +384,9 @@ def _summarize(messages, split_at, config, history, stats, recent_chars, must_sh
     # ~max_summary_blocks compactions instead of resetting the cache on every
     # compaction (the earlier block-append design preserved the prefix but let
     # blocks grow without bound).
-    merge_blocks = (config.max_summary_blocks > 0
-                    and len(existing_blocks) >= config.max_summary_blocks)
+    merge_blocks = ((config.max_summary_blocks > 0
+                     and len(existing_blocks) >= config.max_summary_blocks)
+                    or (pressure_merge and len(existing_blocks) > 0))
     new_summary = ""
     new_block = None
     if merge_blocks:
@@ -636,7 +665,8 @@ def _build_summary(entries: list[str], config: CompactionConfig, *, count: int,
     return "\n".join(parts), list(entries)
 
 
-def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int, owner="") -> str:
+def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int, owner="",
+                             authoritative_outputs=None) -> str:
     role = message.get("role", "unknown")
     parts = [f"{index}. " + (f"{owner} " if owner else "") + f"role={role}"]
     if refs := message.get('_thinkflow_actions'):
@@ -664,7 +694,7 @@ def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int
     if content not in (None, ""):
         parts.append(f"content={_content_excerpt(content, max_chars)}")
         if role != "assistant":
-            tags, outputs = _ledger_metadata(content)
+            tags, outputs = _ledger_metadata(content, authoritative_outputs)
             if tags:
                 parts.append("ledger=" + " ".join(tags))
             for ref, size in outputs:
@@ -824,34 +854,30 @@ def _extract_stdout_body(markdown_fragment: str) -> str | None:
     return rest[:end]
 
 
-def _ledger_metadata(content: Any) -> tuple[list[str], list[tuple[str, int]]]:
-    """Extract ledger tag headers and full-output receipt references from an observation."""
+def _ledger_metadata(content: Any, authoritative_outputs: dict[str, int] | None = None) -> tuple[list[str], list[tuple[str, int]]]:
+    """Extract ledger tag headers and archived full-output references from an observation."""
     raw = _raw_content_text(content)
     tags: list[str] = []
     outputs: list[tuple[str, int]] = []
     seen_refs: set[str] = set()
+    authority = authoritative_outputs or {}
     parsed = _parse_ledger_tags(raw)
-    for position, (_start, end, tool, attrs, tag) in enumerate(parsed):
+    for _start, _end, tool, attrs, tag in parsed:
         if tag not in tags:
             tags.append(tag)
         evidence = attrs.get("evidence_ref", "")
         if tool not in _STDOUT_TOOLS or not re.fullmatch(r"receipt:[1-9][0-9]*", evidence):
             continue
-        next_end = parsed[position + 1][1] if position + 1 < len(parsed) else len(raw)
-        fragment = raw[end:next_end]
-        declared = None
-        for match in _ORIGINAL_STDOUT_RE.finditer(fragment):
-            if f"receipt:{match.group(1)}" == evidence:
-                declared = int(match.group(2))
-                break
-        body = _extract_stdout_body(fragment)
-        if body == "" or (body is None and declared is None):
-            continue
+        # The observation only locates a receipt; only the context record that
+        # actually archived the output proves the full-output reference exists.
         ref = f"{evidence}:stdout"
+        size = authority.get(ref)
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            continue
         if ref in seen_refs:
             continue
         seen_refs.add(ref)
-        outputs.append((ref, declared if declared is not None else len(body or "")))
+        outputs.append((ref, size))
     return tags, outputs
 
 

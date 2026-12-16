@@ -407,6 +407,19 @@ class RequestBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
         self.assertFalse(self.root.exists())
 
+    async def test_current_request_size_total_matches_projected_message_costs(self):
+        hidden = '隐' * 4000
+        self.agent.messages = [
+            {'role': 'assistant', 'content': [
+                {'type': 'thinking', 'thinking': hidden, 'signature': 'signed'},
+                {'type': 'text', 'text': 'visible answer'}]},
+            {'role': 'user', 'content': 'next question'},
+        ]
+        total, costs = self.agent._current_request_size()
+        self.assertEqual(total, sum(costs))
+        self.assertLess(total, 500)
+        self.assertLess(costs[0], 200)
+
     async def test_budget_uses_final_request_and_keeps_current_input_without_an_extra_call(self):
         self.agent.messages = [{'role': 'assistant', 'content': 'older detail ' * 4000},
                                {'role': 'user', 'content': 'previous phase complete'}]

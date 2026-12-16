@@ -294,6 +294,21 @@ class ThinkingKindTests(unittest.TestCase):
         self.assertEqual(thinking_setting(config), 0)
         self.assertEqual(thinking_label(config), '关闭')
 
+    def test_anthropic_disabled_ignores_residual_thinking_budget(self):
+        from src.provider import stream_body
+        config = ProviderConfig(format='anthropic', base_url='https://example.test', model='claude',
+                                max_tokens=8192, thinking_mode='disabled', thinking_budget=4096)
+        self.assertEqual(anthropic_thinking_options(config), {})
+        self.assertEqual(thinking_setting(config), 0)
+        self.assertEqual(thinking_label(config), '关闭')
+        body = stream_body(config, 'anthropic', [{'role': 'user', 'content': 'hi'}], 'system', None)
+        self.assertNotIn('thinking', body)
+        config.thinking_mode = 'enabled'
+        self.assertEqual(anthropic_thinking_options(config),
+                         {'thinking': {'type': 'enabled', 'budget_tokens': 4096}})
+        self.assertEqual(thinking_setting(config), 4096)
+        self.assertEqual(thinking_label(config), '4,096 tokens')
+
     def test_adaptive_validation_rejects_wrong_format_and_invalid_efforts(self):
         with self.assertRaises(ValueError):
             ProviderConfig(format='openai', base_url='https://example.test', model='gpt', thinking_mode='adaptive')
