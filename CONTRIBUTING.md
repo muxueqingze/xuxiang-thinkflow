@@ -2,14 +2,23 @@
 
 [English](CONTRIBUTING.en.md)
 
-欢迎代码、文档、模型适配、交互改进与可复现的任务样本。ThinkFlow希望用更少的无效往返完成同样或更好的工程工作：可预测操作连续执行，独立信息调用合批，模型获得当前任务所需的最小充分信息。
+ThinkFlow 的 `main` 维护一套精简、可扩展的通用框架。可预测的操作连续执行，独立查询合批反馈，模型只接收当前任务所需的信息。
 
-## 找到合适的入口
+## 贡献范围
+
+**额外功能请独立维护，不要向 `main` 提 PR。** 专用工具、单个服务的集成、个人交互偏好和项目工作流都属于扩展，即使默认关闭也一样。
+
+- **扩展功能**　先看[现有配置](docs/configuration.md#直接修改配置)。工具和技能可以打包成[本地插件](docs/plugins.md)。[SDK 宿主](docs/configuration.md#嵌入核心)可用 `ToolRegistry.register` 注册工具。定制客户端请在自己的项目或 fork 中维护。
+- **改进框架**　欢迎直接提 PR 修复现有行为、消除重复实现、改进通用执行效率，或补充文档、回归测试和可复现的任务样本。
+- **缺少扩展接口**　先在[框架改进 Issue](https://github.com/muxueqingze/xuxiang-thinkflow/issues/new?template=feature_request.yml)说明去掉具体业务后仍存在的接口限制。若确需改动核心，PR 只包含最小通用接口、说明和测试，具体功能留在扩展里。
+
+例如，检查语言包缺失键的 [`locale_diff`](docs/plugins.md#一个能用的插件) 是独立插件。如果插件执行失败却收到成功回执，可以单独提 PR 修复框架的回执逻辑。
+
+## 其他反馈
 
 | 你想做什么 | 入口与需要的信息 |
 |---|---|
 | 报告问题 | [问题反馈](https://github.com/muxueqingze/xuxiang-thinkflow/issues/new?template=bug_report.yml)：版本、运行环境、实际与预期结果，能复现的步骤 |
-| 提出改进或贡献方向 | [改进建议](https://github.com/muxueqingze/xuxiang-thinkflow/issues/new?template=feature_request.yml)：具体使用场景、当前限制和希望达到的效果；实现方案选填 |
 | 询问安装、配置或用法 | 先看[使用说明](README.md)与[配置指南](docs/configuration.md)，仍有疑问可发[使用提问](https://github.com/muxueqingze/xuxiang-thinkflow/issues/new?template=question.yml) |
 | 报告可利用漏洞或密钥泄露 | 使用[私密漏洞报告](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new)，范围见[安全策略](SECURITY.md) |
 
@@ -21,7 +30,7 @@
 
 | 贡献方向 | 实现与说明入口 |
 |---|---|
-| 工具调用、模型适配、执行效率 | [AgentLoop](src/agent_loop.py)、[工具注册表](src/tool_registry.py)、[协议](PROTOCOL.md) |
+| 工具调用、现有模型协议兼容性、执行效率 | [AgentLoop](src/agent_loop.py)、[工具注册表](src/tool_registry.py)、[协议](PROTOCOL.md) |
 | 上下文、压缩、会话与恢复 | [ConversationContext](src/conversation.py)、[SessionStore](src/session.py)、[配置与SDK](docs/configuration.md) |
 | CLI与桌面交互 | [CLI指南](docs/cli-interaction.md)、[桌面开发](desktop/README.md)；共享视觉入口是[styles.css](desktop/renderer/styles.css) |
 | 任务质量与效率对照 | [现有评测入口](bench/efficiency_20261011/README.md)；先核对产物，再比较完整任务的请求与用量 |
@@ -57,12 +66,12 @@ python run.py --help
 
 ## 提交与审查
 
-维护者直接在`main`开发、发布。外部贡献在自己的fork中准备改动，向本仓库`main`提交PR；无需申请写入权限。
+维护者直接在 `main` 开发和发布。符合[贡献范围](#贡献范围)的改动可从自己的 fork 向 `main` 提 PR，无需申请写入权限。
 
-1. 小修可以直接提PR。涉及工具协议、默认行为、SDK接口或会话格式的大改动，建议先用Issue说明场景和方案，尽早对齐范围。
-2. 一个PR解决一个明确问题。复用现有执行、回执和持久化接口；专用行为优先通过已有配置、工具注册和SDK扩展。
-3. 用自己的Git身份提交。标题说明具体行为变化；按[PR模板](.github/pull_request_template.md)说明改了什么、为什么有效、实际怎样验证。
-4. 维护者结合CI与代码、实际产物审查。需要补充时继续更新原PR；合并后维护者统一处理版本、发布说明和分发。
+1. 一个 PR 解决一个框架问题。复用现有执行、回执和持久化链，避免重复封装、专用开关和并行实现。
+2. 涉及工具协议、默认行为、SDK 或会话格式的大改动，建议先在 Issue 里讨论影响。
+3. 用自己的 Git 身份提交。按 [PR 模板](.github/pull_request_template.md)说明行为变化、原因和实测结果。
+4. 维护者结合 CI、代码和产物审查。补充改动请更新原 PR。版本、发布说明和分发由维护者统一处理。
 
 提交人应能解释实现及其影响，验证写实际结果。默认指引仍可被用户替换，框架协议和执行事实由原有代码链维护。
 

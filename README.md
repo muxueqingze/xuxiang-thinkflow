@@ -16,9 +16,9 @@ Language: [中文](README.md) | [English](README.en.md)
 
 **安装 0.13.0** [Windows 桌面安装版](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/ThinkFlow-0.13.0-Windows-x64-Setup.exe) · [便携 ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/ThinkFlow-0.13.0-Windows-x64.zip) · CLI `npm install -g xuxiang-agent`。桌面自带运行时，npm 只安装 CLI。[SHA-256 校验值](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/SHA256SUMS.txt)
 
-日常开发与发布使用 `main`。[待发布改动](docs/unreleased.md) · [参与贡献](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/CONTRIBUTING.md) · [仓库管理](docs/repository-management.md) · [私密漏洞报告](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new)
+`main` 维护精简的通用框架。额外功能请通过[插件](docs/plugins.md)或 [SDK](docs/configuration.md#嵌入核心) 独立实现，不要向主线提 PR。CLI、桌面端和 SDK 可按需启用同一插件包，默认不加载插件。
 
-从 0.11.0 起，CLI、SDK 和 Desktop 可显式启用同一个本地插件包。默认零插件。[编写并启用第一个插件](docs/plugins.md)
+[贡献范围](https://github.com/muxueqingze/xuxiang-thinkflow/blob/main/CONTRIBUTING.md#贡献范围) · [待发布改动](docs/unreleased.md) · [仓库管理](docs/repository-management.md) · [私密漏洞报告](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new)
 
 续想 ThinkFlow 是一个实验性流式工具调用 agent harness。它验证一个核心判断：并不是所有工具调用都应该成为模型回合边界。
 

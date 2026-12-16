@@ -2,14 +2,23 @@
 
 [简体中文](CONTRIBUTING.md)
 
-Code, documentation, provider integrations, interaction improvements and reproducible task examples are welcome. ThinkFlow aims to complete engineering work with fewer unnecessary model round trips: execute predictable operations continuously, batch independent information requests and provide the information needed for the current task.
+ThinkFlow keeps `main` small and open to extensions. Predictable operations run continuously, independent queries share a feedback round, and the model receives only the information it needs for the current task.
 
-## Choose an entry point
+## Contribution scope
+
+**Maintain extra features independently. Please do not open PRs for them against `main`.** This includes specialized tools, integrations for individual services, personal UI preferences and project workflows, even when disabled by default.
+
+- **Build an extension.** Check the [existing settings](docs/configuration.md#直接修改配置) first. Distribute tools and skills as [local plugins](docs/plugins.md), or register tools with `ToolRegistry.register` in an [SDK host](docs/configuration.md#嵌入核心). Maintain custom clients in your own project or fork.
+- **Improve the framework.** Send focused PRs to fix bugs, remove duplicate code or speed up shared execution. Documentation, regression tests and reproducible task examples are also welcome.
+- **Identify a missing extension point.** Open a [framework issue](https://github.com/muxueqingze/xuxiang-thinkflow/issues/new?template=feature_request.yml) describing the limitation independently of your application. If the core needs a change, limit the PR to the smallest reusable interface, its documentation and tests. Keep the feature in the extension.
+
+For example, `locale_diff` checks language files for missing keys and belongs in a [plugin](docs/plugins.md#一个能用的插件). If a failed plugin command gets a success receipt, a fix to the shared receipt logic belongs in a separate PR.
+
+## Other feedback
 
 | What you need | Where to go |
 |---|---|
 | Report a bug | [Bug report](https://github.com/muxueqingze/xuxiang-thinkflow/issues/new?template=bug_report.yml): version, environment, actual and expected behavior, and reproduction steps |
-| Suggest an improvement | [Feature or contribution proposal](https://github.com/muxueqingze/xuxiang-thinkflow/issues/new?template=feature_request.yml): a concrete use case, the current limitation and the desired outcome; an implementation plan is optional |
 | Ask about installation, configuration or usage | Read the [README](README.en.md) and [configuration guide](docs/configuration.md), or open a [usage question](https://github.com/muxueqingze/xuxiang-thinkflow/issues/new?template=question.yml) |
 | Report a vulnerability or exposed credential | Use [private vulnerability reporting](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new); see [SECURITY.md](SECURITY.md) |
 
@@ -21,7 +30,7 @@ Use the [code map](docs/代码地图.md) and [project instructions](AGENTS.md) t
 
 | Area | Entry points |
 |---|---|
-| Tools, providers and execution efficiency | [AgentLoop](src/agent_loop.py), [ToolRegistry](src/tool_registry.py), [protocol](PROTOCOL.md) |
+| Tool calls, existing provider protocols and execution performance | [AgentLoop](src/agent_loop.py), [ToolRegistry](src/tool_registry.py), [protocol](PROTOCOL.md) |
 | Context, compaction and session recovery | [ConversationContext](src/conversation.py), [SessionStore](src/session.py), [configuration and SDK](docs/configuration.md) |
 | CLI and desktop interaction | [CLI guide](docs/cli-interaction.md), [desktop development](desktop/README.md); shared visual implementation: [styles.css](desktop/renderer/styles.css) |
 | Task quality and efficiency comparisons | [Existing benchmark entry](bench/efficiency_20261011/README.md); validate artifacts before comparing whole-task requests and usage |
@@ -57,12 +66,12 @@ Use a dedicated directory under project `temp/` for experiments. Stop its proces
 
 ## Submit and review
 
-The maintainer develops and releases directly from `main`. External contributors prepare changes in their own forks and open PRs targeting this repository's `main`; no repository write access is needed.
+The maintainer develops and releases directly from `main`. For changes within the [contribution scope](#contribution-scope), open a PR from your fork against `main`. You do not need write access.
 
-1. Small fixes may go straight to a PR. For substantial changes to the tool protocol, defaults, SDK interfaces or session format, discuss the use case and approach in an issue first to align scope early.
-2. Keep each PR focused on one problem. Reuse the execution, receipt and persistence interfaces. Prefer existing configuration, tool registration and SDK extension points for specialized behavior.
-3. Commit under your own Git identity. Describe the behavioral change in the title, then use the [PR template](.github/pull_request_template.md) to explain the change, why it works and how you verified it.
-4. The maintainer reviews CI, the implementation and actual artifacts. Continue follow-up changes in the same PR. The maintainer handles versions, release notes and distribution after merging.
+1. Address one framework problem per PR. Reuse the execution, receipt and persistence paths. Avoid redundant wrappers, dedicated switches and parallel implementations.
+2. For substantial changes to the tool protocol, defaults, SDK or session format, we recommend discussing the impact in an issue first.
+3. Commit under your own Git identity. Use the [PR template](.github/pull_request_template.md) to describe the change, why it works and how you verified it.
+4. The maintainer reviews CI, code and actual results. Update the same PR during review. The maintainer handles versions, release notes and distribution.
 
 The submitter should understand the implementation and its effects, and report actual validation. Engineering guidance stays replaceable by users; the existing framework continues to own the protocol and execution facts.
 

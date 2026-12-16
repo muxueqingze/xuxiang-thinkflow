@@ -1,7 +1,14 @@
+<!--
+额外功能请通过插件或 SDK 独立实现，不要向 main 提 PR。即使默认关闭也一样。
+Keep extra features in plugins or SDK hosts. Please do not open PRs for them against main, even if disabled by default.
+https://github.com/muxueqingze/xuxiang-thinkflow/blob/main/CONTRIBUTING.md#贡献范围
+https://github.com/muxueqingze/xuxiang-thinkflow/blob/main/CONTRIBUTING.en.md#contribution-scope
+-->
+
 ## 改了什么 / What changed
 
-说明具体问题、改动后的行为和为什么有效；关联Issue（如有）。
-Describe the problem, resulting behavior and why the change works. Link an issue if relevant.
+说明解决了哪个通用问题、为什么需要改动框架，以及改动前后的行为差异。可关联已有 Issue。
+Describe the shared problem, why it needs a framework change and the behavior before and after. Link an issue if relevant.
 
 ## 怎么验证 / Validation
 

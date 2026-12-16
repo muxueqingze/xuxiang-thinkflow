@@ -1,6 +1,6 @@
 # 仓库管理
 
-日常开发、首页展示与发布来源统一使用 `main`。维护者直接提交主分支；其他开发分支由用户另行指定。外部贡献通过 fork 和 PR，由维护者决定合并。
+日常开发、首页展示与发布来源统一使用 `main`。维护者直接提交主分支，其他开发分支由用户另行指定。外部 PR 聚焦通用框架问题，额外功能由扩展独立维护。
 
 ## 已启用的保护
 
@@ -18,12 +18,12 @@
 
 - 安装与使用：[README](../README.md)。npm `latest` 是默认安装通道；推广当前版本时同步默认通道与安装说明。
 - 源码与发行版本：`main`负责当前源码；已发布版本通过tag与GitHub Releases保留。
-- 贡献：[CONTRIBUTING](../CONTRIBUTING.md)；版本和私密报告范围：[SECURITY](../SECURITY.md)。
+- [中文贡献指南](https://github.com/muxueqingze/xuxiang-thinkflow/blob/main/CONTRIBUTING.md#贡献范围) · [English contribution guide](https://github.com/muxueqingze/xuxiang-thinkflow/blob/main/CONTRIBUTING.en.md#contribution-scope) · [安全策略与私密报告](../SECURITY.md)
 - 提交作者使用实际维护者的Git身份。身份修正应用于后续提交，历史作者与发布标签保持原记录。
 
 ## 反馈如何进入工作
 
-Issue表单分别给缺陷、改进建议和使用提问添加`bug`、`enhancement`、`question`标签。其他现有分类继续保留，维护者按讨论内容调整；空白Issue也可提交。
+Issue 表单分别给缺陷、框架改进和使用提问添加 `bug`、`enhancement`、`question` 标签。维护者按讨论内容调整分类，也接受空白 Issue。
 
 | 标签 | 含义与下一步 |
 |---|---|
@@ -34,7 +34,7 @@ Issue表单分别给缺陷、改进建议和使用提问添加`bug`、`enhanceme
 
 PR由CODEOWNERS路由给维护者，结合相关CI、代码和实际行为审查。需要修改时在原PR继续；重复问题链接到已有讨论，解决后关联对应提交或版本再关闭。版本号、发布说明和分发由维护者统一处理，避免贡献者重复升版。
 
-贡献来源、开发入口与按范围验证在[中文指南](../CONTRIBUTING.md)和[English guide](../CONTRIBUTING.en.md)维护。新增贡献沿用MIT并保留来源和署名；目前无需额外CLA或DCO流程。保持人工决定受理与合并，不启用新贡献者自动关闭、批量封禁或固定时间自动关闭Issue。
+新增贡献沿用 MIT 并保留来源和署名，无需额外签署 CLA 或 DCO。受理与合并由维护者决定。不批量封禁贡献者，不自动关闭新贡献者的提交，也不定时关闭 Issue。
 
 ## 参照与取舍
 

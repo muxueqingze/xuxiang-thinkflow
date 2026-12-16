@@ -1,12 +1,12 @@
-name: 改进建议 / Feature or contribution proposal
-description: 提出使用场景、改进目标或贡献方向 / Propose an improvement
+name: 框架改进 / Framework improvement
+description: 讨论通用限制或缺少的扩展接口 / Discuss a framework limitation or a missing extension point
 labels: [enhancement]
 body:
   - type: textarea
     id: scenario
     attributes:
       label: 使用场景与当前问题 / Use case and current limitation
-      description: 你在完成什么任务，现在哪里不顺手？What are you trying to do, and what gets in the way?
+      description: 你在完成什么任务？现有配置、插件或 SDK 在哪一步受限？ What are you trying to do, and where do the existing settings, plugins or SDK fall short?
     validations:
       required: true
   - type: textarea
@@ -19,7 +19,7 @@ body:
   - type: textarea
     id: approach
     attributes:
-      label: 实现思路或参与意愿（选填） / Approach or contribution, optional
-      description: 如有方案、参考或愿意帮助实现，可写在这里。Share an approach, reference or interest in contributing.
+      label: 实现思路（选填） / Approach, optional
+      description: 哪些现有机制可以复用？请把专用功能留在扩展里。 Which existing mechanisms could be reused? Keep specialized features in extensions.
     validations:
       required: false

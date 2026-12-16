@@ -64,7 +64,9 @@ The 2026-11-11 review follow-up unifies exact read projection across text and bo
 
 ## Installation
 
-`main` is the active development and release branch. See [unreleased changes](docs/unreleased.md), [contributing](https://github.com/muxueqingze/xuxiang-thinkflow/blob/v0.11.0/CONTRIBUTING.en.md), [repository management](docs/repository-management.md), or [report a vulnerability privately](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new).
+`main` keeps the shared framework small. Build extra features independently with [plugins](docs/plugins.md) or the [SDK](docs/configuration.md#嵌入核心). Please do not submit them as PRs to `main`.
+
+[Contribution scope](https://github.com/muxueqingze/xuxiang-thinkflow/blob/main/CONTRIBUTING.en.md#contribution-scope) · [Unreleased changes](docs/unreleased.md) · [Repository management](docs/repository-management.md) · [Report a vulnerability privately](https://github.com/muxueqingze/xuxiang-thinkflow/security/advisories/new)
 
 On Windows, download the [installer](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/ThinkFlow-0.13.0-Windows-x64-Setup.exe), install for your user and open ThinkFlow from the Start menu. It includes Electron/Python and needs no administrator access, Node.js or Python installation. The [portable ZIP](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/ThinkFlow-0.13.0-Windows-x64.zip) runs after extracting the complete folder. [SHA-256 checksums](https://github.com/muxueqingze/xuxiang-thinkflow/releases/download/v0.13.0/SHA256SUMS.txt)
 
