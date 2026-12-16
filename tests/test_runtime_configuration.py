@@ -239,6 +239,39 @@ class RuntimeConfigurationTests(unittest.TestCase):
         path.write_text(json.dumps({**legacy, 'thinking_budget': 0}), encoding='utf-8')
         self.assertEqual(read_config(path)['thinking_mode'], 'disabled')
 
+    def test_legacy_thinking_migration_covers_split_layers_and_omitted_mode(self):
+        split = Configuration(self.root, [
+            ('global', {'provider': 'anthropic', 'thinking_mode': 'disabled', 'max_tokens': 8192}),
+            ('project', {'thinking_budget': 4096}),
+        ])
+        config, _ = split.resolve(use_env=False)
+        self.assertEqual((config['thinking_mode'], config['thinking_budget'], config['max_tokens']),
+                         ('enabled', 4096, 8192))
+        overridden, _ = split.resolve({'thinking_mode': 'disabled'}, use_env=False)
+        self.assertEqual((overridden['thinking_mode'], overridden['thinking_budget']), ('disabled', 4096))
+        overridden_enabled, _ = split.resolve({'thinking_mode': 'enabled'}, use_env=False)
+        self.assertEqual((overridden_enabled['thinking_mode'], overridden_enabled['thinking_budget']),
+                         ('enabled', 4096))
+        explicit_enabled = Configuration(self.root, [
+            ('global', {'provider': 'anthropic', 'thinking_mode': 'enabled'}),
+            ('project', {'thinking_budget': 4096}),
+        ])
+        enabled, _ = explicit_enabled.resolve(use_env=False)
+        self.assertEqual(enabled['thinking_mode'], 'enabled')
+        omitted = Configuration(self.root, [('global', {'provider': 'anthropic', 'thinking_budget': 4096})])
+        config, _ = omitted.resolve(use_env=False)
+        self.assertEqual((config['thinking_mode'], config['thinking_budget']), ('enabled', 4096))
+        provider = build_agent_config(dict(config, model='claude', base_url='https://fixture.invalid'), '', self.root).provider
+        self.assertEqual((provider.thinking_mode, provider.thinking_budget), ('enabled', 4096))
+        overridden, _ = omitted.resolve({'thinking_mode': 'disabled'}, use_env=False)
+        self.assertEqual((overridden['thinking_mode'], overridden['thinking_budget']), ('disabled', 4096))
+        openai = Configuration(self.root, [
+            ('global', {'provider': 'openai', 'thinking_mode': 'disabled'}),
+            ('project', {'thinking_budget': 4096}),
+        ])
+        config, _ = openai.resolve(use_env=False)
+        self.assertEqual((config['thinking_mode'], config['thinking_budget']), ('disabled', 4096))
+
     def test_cli_thinking_budget_syncs_mode_and_explicit_set_mode_wins(self):
         raw = {'provider': 'anthropic', 'base_url': 'https://fixture.invalid', 'model': 'claude',
                'max_tokens': 24000, 'api_key': 'key-fixture'}

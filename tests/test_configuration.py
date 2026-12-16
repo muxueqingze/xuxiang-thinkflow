@@ -368,6 +368,28 @@ class ThinkingKindTests(unittest.TestCase):
                 validate_runtime_settings({'provider': 'anthropic', 'thinking_mode': 'adaptive',
                                            'reasoning_effort': effort})
 
+    def test_adaptive_validation_uses_the_effective_provider(self):
+        from src.configuration import validate_runtime_settings
+        from src.runtime import build_agent_config
+        raw = {'active_provider': 'p', 'providers': {'p': {
+            'provider': 'openai', 'model': 'm', 'base_url': 'https://example.test'}}}
+        with tempfile.TemporaryDirectory() as root:
+            layers = Configuration(Path(root), [('global', raw)])
+            resolved, _ = layers.resolve({'provider': 'anthropic', 'thinking_mode': 'adaptive',
+                                          'model': 'm', 'base_url': 'https://example.test'}, use_env=False)
+            validate_runtime_settings(resolved)
+            agent_config = build_agent_config(resolved, '', root)
+            self.assertEqual((agent_config.provider.format, agent_config.provider.thinking_mode),
+                             ('anthropic', 'adaptive'))
+        with self.assertRaisesRegex(ValueError, 'requires provider anthropic'):
+            validate_runtime_settings({**raw, 'thinking_mode': 'adaptive'})
+        anthropic_profile = {'active_provider': 'p', 'providers': {'p': {
+            'provider': 'anthropic', 'model': 'm', 'base_url': 'https://example.test'}},
+            'thinking_mode': 'adaptive'}
+        validate_runtime_settings(anthropic_profile)
+        with self.assertRaisesRegex(ValueError, 'requires provider anthropic'):
+            validate_runtime_settings({'provider': 'openai', 'thinking_mode': 'adaptive'})
+
     def test_desktop_validation_accepts_only_anthropic_adaptive(self):
         from src.desktop_service import DEFAULT_CONFIG, DesktopService
         base = {**DEFAULT_CONFIG, 'provider': 'anthropic', 'base_url': 'https://example.test',

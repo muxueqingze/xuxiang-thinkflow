@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from .model_registry import merge_provider_layer, provider_defaults
+from .model_registry import merge_active_provider, merge_provider_layer, provider_defaults
 from .runtime_context import thinkflow_home
 
 
@@ -75,13 +75,7 @@ def validate_runtime_settings(config: dict) -> None:
     if 'thinking_mode' in config and config['thinking_mode'] not in ('disabled', 'enabled', 'adaptive'):
         raise ValueError('thinking_mode must be disabled, enabled or adaptive')
     if config.get('thinking_mode') == 'adaptive':
-        provider_format = config.get('provider')
-        providers = config.get('providers')
-        active = str(config.get('active_provider') or '')
-        if isinstance(providers, dict):
-            profile = providers.get(active)
-            if isinstance(profile, dict) and profile.get('provider'):
-                provider_format = profile['provider']
+        provider_format = merge_active_provider(config).get('provider')
         if provider_format is None:
             # Runtime defaults to openai when provider is omitted.
             provider_format = 'openai'
@@ -123,6 +117,19 @@ def migrate_legacy_thinking_settings(config: dict) -> dict:
         result['providers'] = {name: migrate(profile, hint)
                                for name, profile in result['providers'].items()}
     return result
+
+
+def _migrate_resolved_thinking_settings(config: dict) -> dict:
+    """Migrate the final effective Anthropic config after every layer is merged."""
+    if not isinstance(config, dict):
+        return config
+    provider = merge_active_provider(config).get('provider')
+    mode = config.get('thinking_mode')
+    budget = config.get('thinking_budget', 0)
+    if (provider == 'anthropic' and type(budget) is int and budget > 0
+            and mode in (None, 'disabled')):
+        return {**config, 'thinking_mode': 'enabled'}
+    return config
 
 
 def read_config(path: str | Path) -> dict:
@@ -284,6 +291,8 @@ class Configuration:
                 merged['_provider_defaults']['api_key'] = overrides['api_key']
             for key, _ in leaf_paths(overrides):
                 sources[key] = 'command line'
+        if not (overrides and 'thinking_mode' in overrides):
+            merged = _migrate_resolved_thinking_settings(merged)
         # /model uses the stored profiles. Apply the same layer precedence as a
         # fresh invocation selecting that profile, including explicit null/false.
         for key in ('prompt_cache_key', 'anthropic_prompt_cache', 'native_tools', 'disabled_native_tools'):

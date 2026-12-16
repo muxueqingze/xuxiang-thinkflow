@@ -71,16 +71,17 @@ def normalize_no_proxy(value: str, variable: str = "NO_PROXY") -> str:
 
 def _collect_no_proxy(environment=None) -> list[tuple[str, str]]:
     environment = os.environ if environment is None else environment
-    entries: list[tuple[str, str]] = []
+    validated: dict[str, list[tuple[str, str]]] = {}
     for variable in NO_PROXY_KEYS:
         if variable not in environment:
             continue
         value = normalize_no_proxy(environment[variable], variable)
-        for raw in value.split(","):
-            entry = raw.strip()
-            if entry:
-                entries.append((variable, entry))
-    return entries
+        validated[variable] = [(variable, entry) for entry in
+                               (raw.strip() for raw in value.split(",")) if entry]
+    # Both variables are validated above; urllib uses the lowercase variable when
+    # it exists (even when empty) and falls back to the uppercase one otherwise.
+    effective = "no_proxy" if "no_proxy" in environment else "NO_PROXY"
+    return validated.get(effective, [])
 
 
 def normalize_no_proxy_environment(env=None) -> bool:
