@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from .model_registry import merge_provider_layer, provider_defaults
+from .model_registry import merge_active_provider, merge_provider_layer, provider_defaults
 from .runtime_context import thinkflow_home
 
 
@@ -71,6 +71,25 @@ def validate_runtime_settings(config: dict) -> None:
         value = (config.get('compaction') or {}).get(key, 0)
         if type(value) is not int or value < 0:
             raise ValueError(f'compaction.{key} must be a non-negative integer')
+    if 'thinking_mode' in config and config['thinking_mode'] not in ('disabled', 'enabled', 'adaptive'):
+        raise ValueError('thinking_mode must be disabled, enabled or adaptive')
+    effective = merge_active_provider(config)
+    effective_mode = effective.get('thinking_mode')
+    if effective_mode is not None and effective_mode not in ('disabled', 'enabled', 'adaptive'):
+        raise ValueError('thinking_mode must be disabled, enabled or adaptive')
+    for settings, mode in ((config, config.get('thinking_mode')), (effective, effective_mode)):
+        if mode != 'adaptive':
+            continue
+        provider_format = effective.get('provider')
+        if provider_format is None:
+            # Runtime defaults to openai when provider is omitted.
+            provider_format = 'openai'
+        if provider_format != 'anthropic':
+            raise ValueError('thinking_mode=adaptive requires provider anthropic')
+        if 'reasoning_effort' in settings:
+            effort = settings['reasoning_effort']
+            if not isinstance(effort, str) or effort.strip().lower() not in ('low', 'medium', 'high', 'max'):
+                raise ValueError('adaptive reasoning_effort must be low, medium, high or max')
 
 
 def merge_settings(base: dict, override: dict) -> dict:
@@ -83,13 +102,30 @@ def merge_settings(base: dict, override: dict) -> dict:
     return result
 
 
-def read_config(path: str | Path) -> dict:
+def migrate_legacy_thinking_settings(config: dict) -> dict:
+    """Interpret an old budget only after resolving this connection's protocol."""
+    budget = config.get('thinking_budget')
+    if (config.get('provider') == 'anthropic' and type(budget) is int and budget > 0
+            and config.get('thinking_mode') in (None, 'disabled')):
+        return {**config, 'thinking_mode': 'enabled'}
+    return config
+
+
+def read_config(path: str | Path, *, migrate: bool = True) -> dict:
     path = Path(path).expanduser()
     with path.open(encoding='utf-8-sig') as stream:
         data = json.load(stream)
     if not isinstance(data, dict):
         raise ValueError(f'{path}: configuration must be a JSON object')
-    return data
+    if not migrate:
+        return data
+    if isinstance(data.get('providers'), dict):
+        for name, profile in data['providers'].items():
+            if isinstance(profile, dict):
+                data['providers'][name] = migrate_legacy_thinking_settings(profile)
+    if merge_active_provider(data).get('provider') != 'anthropic':
+        return data
+    return migrate_legacy_thinking_settings(data)
 
 
 def looks_like_thinkflow_config(data) -> bool:
@@ -240,6 +276,11 @@ class Configuration:
                 merged['_provider_defaults']['api_key'] = overrides['api_key']
             for key, _ in leaf_paths(overrides):
                 sources[key] = 'command line'
+        invocation = merge_provider_layer(overrides or {}, selected)
+        if invocation.get('thinking_mode') == 'disabled':
+            merged['thinking_budget'] = 0
+        else:
+            merged = migrate_legacy_thinking_settings(merged)
         # /model uses the stored profiles. Apply the same layer precedence as a
         # fresh invocation selecting that profile, including explicit null/false.
         for key in ('prompt_cache_key', 'anthropic_prompt_cache', 'native_tools', 'disabled_native_tools'):
@@ -264,22 +305,22 @@ def load_configuration(cwd: str | Path = '.', *, config_path: str | Path | None 
     result = Configuration(cwd)
     if config_path is not None:
         path = Path(config_path).expanduser().resolve()
-        result.layers.append((str(path), read_config(path)))
+        result.layers.append((str(path), read_config(path, migrate=False)))
         return result
     global_path = Path(home) / 'config.json' if home is not None else thinkflow_home() / 'config.json'
     if global_path.exists():
-        result.layers.append((str(global_path.resolve()), read_config(global_path)))
+        result.layers.append((str(global_path.resolve()), read_config(global_path, migrate=False)))
     legacy = cwd / 'config.json'
     if legacy.exists() and legacy.resolve() != global_path.resolve():
         # Root config.json may belong to the user's application. Keep its existing
         # opt-in detection; the dedicated .thinkflow file is always strict.
         try:
-            data = read_config(legacy)
+            data = read_config(legacy, migrate=False)
         except (json.JSONDecodeError, ValueError):
             data = {}
         if looks_like_thinkflow_config(data):
             result.layers.append((str(legacy), data))
     project = cwd / '.thinkflow' / 'config.json'
     if project.exists() and project.resolve() != global_path.resolve():
-        result.layers.append((str(project), read_config(project)))
+        result.layers.append((str(project), read_config(project, migrate=False)))
     return result

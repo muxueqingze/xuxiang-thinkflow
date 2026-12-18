@@ -4,7 +4,7 @@ from dataclasses import asdict
 import os
 from .agent_loop import AgentConfig, AgentLoop, RUN_LIMIT_FIELDS
 from .compaction import CompactionConfig
-from .configuration import validate_runtime_settings
+from .configuration import migrate_legacy_thinking_settings, validate_runtime_settings
 from .interfaces import InterfaceConfig
 from .model_registry import PROFILE_FIELDS, as_mapping, choose_model, config_list, merge_active_provider
 from .prompts import BUILTIN_SYSTEM_PROMPT
@@ -78,6 +78,7 @@ def _runtime_provider_config(config: dict) -> dict:
 
 def _provider_options(config: dict, available: list[str], default_preference=None) -> dict:
     """Shared settings for the live connection and switchable profiles."""
+    config = migrate_legacy_thinking_settings(config)
     discovery = as_mapping(config.get("model_discovery"))
     model = str(config.get("model") or "")
     if available and model.lower() == "auto":
@@ -131,6 +132,7 @@ def _provider_profiles(config: dict) -> list[ProviderProfileConfig]:
                     profile[key] = config[key]
             available = models or available
         else:
+            profile.setdefault("provider", defaults.get("provider"))
             if not profile.get("api_key"):
                 profile["api_key"] = defaults.get("api_key")
             for key in ("native_tools", "disabled_native_tools"):
@@ -143,7 +145,7 @@ def _provider_profiles(config: dict) -> list[ProviderProfileConfig]:
 
 
 def build_agent_config(config: dict, system_prompt: str | None = None, cwd: str = None) -> AgentConfig:
-    config = _runtime_provider_config(config)
+    config = migrate_legacy_thinking_settings(_runtime_provider_config(config))
     validate_runtime_settings(config)
     effective_cwd = os.path.abspath(os.path.expanduser(cwd or config.get("cwd", ".")))
     if system_prompt is None:

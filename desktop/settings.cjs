@@ -36,8 +36,10 @@ function normalizeConfig(input, runtime = null) {
   config.use_builtin_system_prompt = input.use_builtin_system_prompt ?? true;
   config.system_prompt = input.system_prompt ?? '';
   if (typeof config.use_builtin_system_prompt !== 'boolean' || typeof config.system_prompt !== 'string') throw new Error('工程指引设置格式不正确');
-  if (!['disabled', 'enabled'].includes(config.thinking_mode) || !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(config.reasoning_effort)) throw new Error('思考设置无效');
+  if (!['disabled', 'enabled', 'adaptive'].includes(config.thinking_mode) || !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(config.reasoning_effort)) throw new Error('思考设置无效');
+  if (config.thinking_mode === 'adaptive' && (config.provider !== 'anthropic' || !['low', 'medium', 'high', 'max'].includes(config.reasoning_effort))) throw new Error('adaptive 思考设置无效');
   if (!Number.isInteger(config.thinking_budget) || config.thinking_budget < 0) throw new Error('思考预算须为非负整数');
+  if (config.provider === 'anthropic' && config.thinking_mode === 'disabled' && config.thinking_budget > 0) config.thinking_mode = 'enabled';
   if (config.base_url) {
     let url;
     try { url = new URL(config.base_url); } catch { throw new Error('端点地址必须是完整 URL'); }
@@ -61,7 +63,7 @@ function normalizeConfig(input, runtime = null) {
     config[key] = value;
   }
   if (config.model.length > 512 || config.base_url.length > 4096 || config.api_path.length > 1024) throw new Error('设置字段过长');
-  if (config.provider === 'anthropic' && config.thinking_budget && (config.thinking_budget < 1024 || config.thinking_budget >= config.max_tokens)) throw new Error('Anthropic 思考预算须至少为 1024，并小于输出 token 上限');
+  if (config.provider === 'anthropic' && config.thinking_mode !== 'adaptive' && config.thinking_budget && (config.thinking_budget < 1024 || config.thinking_budget >= config.max_tokens)) throw new Error('Anthropic 思考预算须至少为 1024，并小于输出 token 上限');
   return { ...config, ...(runtime ?? runtimeConfig(input)) };
 }
 class SettingsStore {

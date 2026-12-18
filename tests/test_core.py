@@ -1127,6 +1127,7 @@ def test_provider_request_defaults_are_protocol_neutral():
             body = anthropic_agent.build_request_body("")
             assert anthropic_agent.get_request_path() == "/v1/messages"
             assert "thinking" not in body
+            anthropic_agent.config.provider.thinking_mode = "enabled"
             anthropic_agent.config.provider.thinking_budget = 1024
             body = anthropic_agent.build_request_body("")
             assert body["thinking"]["budget_tokens"] == 1024

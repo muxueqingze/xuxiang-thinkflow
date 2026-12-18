@@ -51,16 +51,18 @@ function renderComposerControls() {
   $('thinking-button').disabled = busy || running() || !connected || !state.config.model;
   const thought = state.thinking;
   const labels = {default:'默认',off:'关闭',none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'};
-  const label = typeof thought.setting === 'number' ? (thought.setting ? `${compactNumber(thought.setting)}` : '关闭') : labels[thought.setting];
+  const label = typeof thought.setting === 'number' ? (thought.setting ? `${compactNumber(thought.setting)}` : '关闭') : thought.kind === 'anthropic' ? `adaptive ${labels[thought.setting] || thought.setting}` : labels[thought.setting];
   $('thinking-label').textContent = label; $('thinking-button').title = `思考 · ${thought.label}`;
 }
 function renderThinkingPicker() {
   const thought = state.thinking, popup = $('thinking-popover'); popup.replaceChildren();
   const names = {default:'跟随模型',off:'关闭思考',none:'不推理',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'};
+  const currentChoice = thought.kind === 'anthropic' && typeof thought.setting === 'string' ? `adaptive:${thought.setting}` : thought.setting;
   for (const value of thought.choices) {
-    const button = element('button','choice-row'); button.dataset.thinkingChoice = String(value); button.setAttribute('aria-pressed',String(value === thought.setting));
-    button.append(element('span','',typeof value === 'number' ? value ? `${number(value)} token` : '关闭思考' : names[value]),element('span','choice-check','✓'));
-    button.addEventListener('click',()=>saveQuickConfig(thought.kind === 'anthropic' ? {thinking_budget:value} : ['default','off'].includes(value) ? {thinking_mode:'disabled'} : {thinking_mode:'enabled',reasoning_effort:value})); popup.append(button);
+    const adaptive = typeof value === 'string' && value.startsWith('adaptive:');
+    const button = element('button','choice-row'); button.dataset.thinkingChoice = String(value); button.setAttribute('aria-pressed',String(value === currentChoice));
+    button.append(element('span','',typeof value === 'number' ? value ? `${number(value)} token` : '关闭思考' : adaptive ? `自适应·${names[value.slice(9)] || value.slice(9)}` : names[value]),element('span','choice-check','✓'));
+    button.addEventListener('click',()=>saveQuickConfig(thought.kind === 'anthropic' ? (adaptive ? {thinking_mode:'adaptive',reasoning_effort:value.slice(9)} : {thinking_mode:value ? 'enabled' : 'disabled',thinking_budget:value}) : ['default','off'].includes(value) ? {thinking_mode:'disabled'} : {thinking_mode:'enabled',reasoning_effort:value})); popup.append(button);
   }
   if (thought.kind === 'anthropic') {
     const custom = element('button','popover-link','自定义预算…'); custom.addEventListener('click',()=>{closeComposerPopover();openSettings();$('settings-form').elements.namedItem('thinking_budget').focus();}); popup.append(custom);

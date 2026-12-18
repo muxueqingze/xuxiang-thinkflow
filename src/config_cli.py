@@ -38,9 +38,15 @@ def main(argv=None) -> int:
         if args.action in ('set', 'unset'):
             if not args.key or (args.action == 'set' and args.value is None):
                 parser.error('set需要字段和值；unset需要字段')
-            data = read_config(target) if target.exists() else {}
+            data = read_config(target, migrate=False) if target.exists() else {}
             if args.action == 'set':
-                set_setting(data, args.key, parse_setting_value(args.value))
+                value = parse_setting_value(args.value)
+                set_setting(data, args.key, value)
+                if args.key.split('.')[-1] == 'thinking_mode' and value == 'disabled':
+                    parent = data
+                    for part in args.key.split('.')[:-1]:
+                        parent = parent[part]
+                    parent['thinking_budget'] = 0
             else:
                 unset_setting(data, args.key)
             validate_runtime_settings(data)
@@ -51,7 +57,7 @@ def main(argv=None) -> int:
                   + '；下次启动生效。')
             return 0
         if args.config or args.project or args.global_scope:
-            stack = Configuration(cwd, [(str(target), read_config(target))] if target.exists() else [])
+            stack = Configuration(cwd, [(str(target), read_config(target, migrate=False))] if target.exists() else [])
             values, sources = stack.resolve(use_env=False)
         else:
             stack = load_configuration(cwd)

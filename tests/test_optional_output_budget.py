@@ -77,10 +77,32 @@ class OptionalOutputBudgetTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertEqual(body["max_tokens"], expected)
 
+    async def test_anthropic_sdk_budget(self):
+        for entry in ("provider", "agent"):
+            for mode in ({}, {"thinking_mode": "disabled"}):
+                with self.subTest(entry=entry, mode=mode):
+                    config = self.config(format="anthropic", max_tokens=8192, thinking_budget=1024, **mode)
+                    if entry == "provider":
+                        owner = await self.capture(AnthropicProvider(config))
+                        response = await owner.stream_create([{"role": "user", "content": "test"}], "system")
+                        await response.aclose()
+                        body = self.requests[-1]
+                    else:
+                        owner = AgentLoop(AgentConfig(provider=config, cwd=self.temp.name))
+                        body = await self.send_agent(await self.capture(owner))
+                    self.assertEqual(body["max_tokens"], 8192)
+                    if mode:
+                        self.assertNotIn("thinking", body)
+                        self.assertEqual(config.thinking_budget, 0)
+                    else:
+                        self.assertEqual(body["thinking"], {"type": "enabled", "budget_tokens": 1024})
+                        self.assertEqual(config.thinking_mode, "enabled")
+
     async def test_anthropic_wire_preserves_explicit_budget(self):
         for entry in ("provider", "agent", "cli"):
             with self.subTest(entry=entry):
-                config = self.config(format="anthropic", max_tokens=8192, thinking_budget=1024)
+                config = self.config(format="anthropic", max_tokens=8192, thinking_budget=1024,
+                                     thinking_mode="enabled")
                 if entry == "provider":
                     owner = await self.capture(AnthropicProvider(config))
                     response = await owner.stream_create([{"role": "user", "content": "test"}], "system")
@@ -89,7 +111,8 @@ class OptionalOutputBudgetTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     owner = (AgentLoop(AgentConfig(provider=config, cwd=self.temp.name)) if entry == "agent"
                              else create_agent({"base_url": config.base_url, "provider": "anthropic",
-                                                "max_tokens": 8192, "thinking_budget": 1024}, "system", cwd=self.temp.name))
+                                                "max_tokens": 8192, "thinking_budget": 1024,
+                                                "thinking_mode": "enabled"}, "system", cwd=self.temp.name))
                     body = await self.send_agent(await self.capture(owner))
                 self.assertEqual(body["max_tokens"], 8192)
                 self.assertEqual(body["thinking"]["budget_tokens"], 1024)

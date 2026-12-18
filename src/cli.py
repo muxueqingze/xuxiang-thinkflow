@@ -24,11 +24,13 @@ from .feedback import project_receipt_echo
 from .interactive_controller import InteractiveController, add_input_bindings, clip_line, save_unbound_session, slash_parts
 from .model_registry import (
     discover_openai_models,
+    merge_provider_layer,
     provider_catalog,
     resolve_auto_model,
 )
-from .provider import (THINKING_PRESETS, ProviderConfig, ProviderProfileConfig, thinking_choices,
-                       thinking_kind, thinking_label, thinking_setting, validate_thinking_budget)
+from .provider import (THINKING_PRESETS, ProviderConfig, ProviderProfileConfig, normalize_thinking_effort,
+                       thinking_choices, thinking_kind, thinking_label, thinking_setting,
+                       validate_thinking_budget)
 from .prompts import BUILTIN_SYSTEM_PROMPT
 from .security import BASH_POLICIES, SecurityPolicy, normalize_security_profile, select_security_profile
 from .session import InvalidSessionError, SessionStore, StaleSessionError, transcript_text
@@ -70,7 +72,7 @@ SLASH_COMMAND_SPECS = (
     SlashCommandSpec("/model", "选择模型：/model [provider/model|model]", "model", selectable=True),
     SlashCommandSpec("/models", "列出 provider 模型；/models refresh 重新拉取 active provider", "model"),
     SlashCommandSpec("/models refresh", "重新获取当前 provider 的模型列表", "model"),
-    SlashCommandSpec("/thinking", "查看或选择当前模型的思考档位：/thinking [档位|预算]", "model", selectable=True),
+    SlashCommandSpec("/thinking", "查看或选择当前模型的思考档位：/thinking [档位|预算|adaptive:高强度]", "model", selectable=True),
     SlashCommandSpec("/btw", "在当前批次结束后补充当前任务，空闲时直接发送", "runtime"),
     SlashCommandSpec("/steer", "补充当前任务（同 /btw）", "runtime"),
     SlashCommandSpec("/cancel", "打断当前正在运行的模型请求", "runtime"),
@@ -164,10 +166,20 @@ def build_thinking_selection_items(provider: ProviderConfig) -> list[SelectionIt
     levels = thinking_choices(provider)
     if thinking_kind(provider) == "anthropic":
         labels = {value: (name + "  ", desc) for name, value, desc in THINKING_PRESETS}
+        adaptive = provider.thinking_mode == "adaptive"
+        current_choice = f"adaptive:{current}" if adaptive else current
         items = []
         for value in levels:
-            prefix, desc = labels.get(value, ("", "已配置预算"))
-            items.append(SelectionItem(value, f"{prefix}{value:,} tokens", "current" if current == value else "", desc))
+            if isinstance(value, str) and value.startswith("adaptive:"):
+                effort = value.split(":", 1)[1]
+                items.append(SelectionItem(
+                    value, f"adaptive:{effort}", "current" if value == current_choice else "",
+                    f"Anthropic adaptive 思考 · {effort}"))
+            else:
+                prefix, desc = labels.get(value, ("", "已配置预算"))
+                items.append(SelectionItem(
+                    value, f"{prefix}{value:,} tokens",
+                    "current" if value == current_choice else "", desc))
         return items
     return [SelectionItem(level, level, "current" if current == level else "", {
         "off": "关闭思考",
@@ -294,16 +306,28 @@ def set_thinking(agent: AgentLoop, value: str | int):
     provider = agent.config.provider
     kind = thinking_kind(provider)
     if kind == "anthropic":
-        budget = value if isinstance(value, int) else thinking_preset_value(value)
-        if budget is None:
-            renderer.render_error("用法：/thinking off|light|medium|deep|max|预算数字")
-            return
-        try:
-            validate_thinking_budget(provider, budget)
-        except ValueError as exc:
-            renderer.render_error(str(exc))
-            return
-        provider.thinking_budget = budget
+        text = str(value).strip().lower() if not isinstance(value, int) else ""
+        if text.startswith("adaptive"):
+            effort = text[len("adaptive"):].lstrip(": ").strip() or provider.reasoning_effort
+            try:
+                effort = normalize_thinking_effort(effort)
+            except ValueError as exc:
+                renderer.render_error(str(exc))
+                return
+            provider.thinking_mode = "adaptive"
+            provider.reasoning_effort = effort
+        else:
+            budget = value if isinstance(value, int) else thinking_preset_value(text)
+            if budget is None:
+                renderer.render_error("用法：/thinking off|light|medium|deep|max|预算数字|adaptive:low|medium|high|max")
+                return
+            try:
+                validate_thinking_budget(provider, budget)
+            except ValueError as exc:
+                renderer.render_error(str(exc))
+                return
+            provider.thinking_budget = budget
+            provider.thinking_mode = "enabled" if budget else "disabled"
     else:
         mode_off, *efforts = thinking_choices(provider)
         level = str(value).strip().lower()
@@ -420,7 +444,7 @@ def _dispatch_slash(command: str, arg: str, agent: AgentLoop, store: SessionStor
                 mark = "*" if item.meta == "current" else " "
                 renderer.console.print(f"  {mark} {item.label}  [dim]{item.detail}[/dim]")
             if thinking_kind(provider) == "anthropic":
-                renderer.render_info("使用 /thinking 预算数字 设置自定 token 预算")
+                renderer.render_info("使用 /thinking 预算数字 设置自定 token 预算，或 /thinking adaptive:high 选择自适应思考强度")
 
     elif command == "/tools":
         renderer.console.print("\n[bold]Tools[/bold]")
@@ -1074,6 +1098,8 @@ async def interactive_loop_v2(agent: AgentLoop, store: SessionStore = None, auto
     async def choose_thinking() -> bool:
         provider = agent.config.provider
         current = thinking_setting(provider)
+        if thinking_kind(provider) == "anthropic" and provider.thinking_mode == "adaptive":
+            current = f"adaptive:{current}"
         items = build_thinking_selection_items(provider)
         selected = await choose_inline(
             "选择思考强度",
@@ -1143,6 +1169,8 @@ def init_home_layout():
 def _resolve_cli_settings(args):
     """Resolve the selected profile first. Explicit --set values have final precedence."""
     overrides = {"api_key": args.api_key} if args.api_key else {}
+    if args.provider:
+        overrides["provider"] = args.provider
     if args.provider_profile is not None:
         overrides["active_provider"] = args.provider_profile
     for assignment in args.setting_overrides:
@@ -1163,7 +1191,7 @@ def _resolve_cli_settings(args):
     # Only supplied switches replace a value. In particular, zero and False
     # are meaningful budgets and choices.
     flags = {}
-    for name in ("base_url", "api_path", "model", "provider", "use_builtin_system_prompt", "verbose"):
+    for name in ("base_url", "api_path", "model", "use_builtin_system_prompt", "verbose"):
         if value := getattr(args, name):
             flags[name] = value
     for name in ("thinking_budget", "max_tokens", "max_read_chars", "max_retries", "max_auto_continues",
@@ -1200,7 +1228,13 @@ def _resolve_cli_settings(args):
     if args.context_file:
         files = string_list((config.get("context") or {}).get("files"))
         set_setting(flags, "context.files", files + args.context_file)
-    config = merge_settings(merge_settings(config, flags), overrides)
+    invocation = merge_provider_layer(overrides, config.get("active_provider"))
+    config = merge_settings(merge_settings(config, flags), invocation)
+    if invocation.get("thinking_mode") == "disabled":
+        config["thinking_budget"] = 0
+    elif (args.thinking_budget is not None and config.get("provider") == "anthropic"
+          and "thinking_mode" not in invocation):
+        config["thinking_mode"] = "enabled" if config["thinking_budget"] > 0 else "disabled"
     validate_runtime_settings(config)
     return config
 

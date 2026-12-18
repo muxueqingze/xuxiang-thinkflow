@@ -396,6 +396,9 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
                 ("/thinking 8192", {"thinking": {"type": "enabled", "budget_tokens": 4096}}, "4,096 tokens"),
                 ("/thinking 2048", {"thinking": {"type": "enabled", "budget_tokens": 2048}}, "2,048 tokens"),
                 ("/thinking off", {}, "关闭"),
+                ("/thinking adaptive low", {"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}, "adaptive · low"),
+                ("/thinking adaptive:max", {"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}, "adaptive · max"),
+                ("/thinking 2048", {"thinking": {"type": "enabled", "budget_tokens": 2048}}, "2,048 tokens"),
             ]),
         ]
         with tempfile.TemporaryDirectory() as root, patch.object(
@@ -413,7 +416,7 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
                         await agent.run("fixture")
                         self.assertEqual(agent.stopped_reason, "completed", (command, agent.last_error))
                         self.assertEqual(agent.last_answer, "ok")
-                        options = {key: requests[-1][key] for key in ("thinking", "reasoning_effort") if key in requests[-1]}
+                        options = {key: requests[-1][key] for key in ("thinking", "reasoning_effort", "output_config") if key in requests[-1]}
                         self.assertEqual(options, expected, command)
                         self.assertIn(f"思考 {label}", controller.status_line(120, "workspace-write"))
                     self.assertEqual(len(requests), len(steps))

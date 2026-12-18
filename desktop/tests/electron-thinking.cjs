@@ -26,13 +26,15 @@ const server = http.createServer(async (request, response) => {
   let raw = '';
   for await (const chunk of request) raw += chunk;
   const body = JSON.parse(raw);
-  const options = Object.fromEntries(['thinking', 'reasoning_effort', 'max_tokens']
+  const options = Object.fromEntries(['thinking', 'output_config', 'reasoning_effort', 'max_tokens']
     .filter(key => Object.hasOwn(body, key)).map(key => [key, body[key]]));
   requests.push({ path: request.url, model: body.model, options });
   response.writeHead(200, { 'content-type': 'text/event-stream' });
   if (request.url === '/v1/messages') {
     const events = [
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'fixture complete' } },
+      { type: 'content_block_stop', index: 0 },
       { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
       { type: 'message_stop' },
     ];
@@ -75,10 +77,10 @@ async function showThinkingChoices(expected) {
   assert.deepEqual(choices, expected.map(String));
 }
 
-async function selectThinking(value, kind, label) {
+async function selectThinking(value, kind, label, setting = value) {
   await control('thinking-popover').locator(`[data-thinking-choice="${value}"]`).click();
   await control('thinking-popover').waitFor({ state: 'hidden' });
-  await verifyThinking(kind, value, label);
+  await verifyThinking(kind, setting, label);
 }
 
 async function turn(prompt, expected) {
@@ -168,14 +170,14 @@ async function verify() {
   await field('max_tokens').fill('8192');
   await saveSettings();
   await verifyThinking('anthropic', 0, '关闭');
-  await showThinkingChoices([0, 1024, 4096]);
+  await showThinkingChoices([0, 1024, 4096, 'adaptive:low', 'adaptive:medium', 'adaptive:high', 'adaptive:max']);
   await selectThinking(4096, 'anthropic', '4.1k');
   assert.equal(await control('thinking-button').getAttribute('title'), '思考 · 4,096 tokens');
   assert.equal(requests.length, 4);
   await turn('Anthropic preset', { path: '/v1/messages', model: 'fixture-claude',
     options: { max_tokens: 8192, thinking: { type: 'enabled', budget_tokens: 4096 } } });
 
-  await showThinkingChoices([0, 1024, 4096]);
+  await showThinkingChoices([0, 1024, 4096, 'adaptive:low', 'adaptive:medium', 'adaptive:high', 'adaptive:max']);
   await control('thinking-popover').getByRole('button', { name: '自定义预算…' }).click();
   await field('thinking_budget').fill('8192');
   await control('save-settings').click();
@@ -185,20 +187,47 @@ async function verify() {
   assert.equal((await state()).config.thinking_budget, 4096);
   assert.equal(requests.length, 5);
   await control('cancel-settings').click();
-  await showThinkingChoices([0, 1024, 4096]);
+  await showThinkingChoices([0, 1024, 4096, 'adaptive:low', 'adaptive:medium', 'adaptive:high', 'adaptive:max']);
   await control('thinking-popover').getByRole('button', { name: '自定义预算…' }).click();
   assert.equal(await field('thinking_budget').inputValue(), '4096');
   await field('thinking_budget').fill('3072');
   await saveSettings();
   await verifyThinking('anthropic', 3072, '3.1k');
-  await showThinkingChoices([0, 1024, 4096, 3072]);
+  await showThinkingChoices([0, 1024, 4096, 3072, 'adaptive:low', 'adaptive:medium', 'adaptive:high', 'adaptive:max']);
   await page.keyboard.press('Escape');
   await control('thinking-popover').waitFor({ state: 'hidden' });
   assert.equal(requests.length, 5);
   await turn('Anthropic custom', { path: '/v1/messages', model: 'fixture-claude',
     options: { max_tokens: 8192, thinking: { type: 'enabled', budget_tokens: 3072 } } });
 
+  await showThinkingChoices([0, 1024, 4096, 3072, 'adaptive:low', 'adaptive:medium', 'adaptive:high', 'adaptive:max']);
+  assert.equal(await page.locator('[data-thinking-choice="adaptive:medium"]').count(), 1);
+  await selectThinking('adaptive:medium', 'anthropic', 'adaptive 中', 'medium');
+  const adaptiveState = await state();
+  assert.equal(adaptiveState.thinking.setting, 'medium');
+  assert.equal(adaptiveState.config.thinking_mode, 'adaptive');
+  assert.equal(adaptiveState.config.reasoning_effort, 'medium');
+  await showThinkingChoices([0, 1024, 4096, 3072, 'adaptive:low', 'adaptive:medium', 'adaptive:high', 'adaptive:max']);
+  assert.equal(await page.locator('[data-thinking-choice="adaptive:medium"]').getAttribute('aria-pressed'), 'true');
+  await page.keyboard.press('Escape');
+  await control('thinking-popover').waitFor({ state: 'hidden' });
   assert.equal(requests.length, 6);
+  await turn('Anthropic adaptive', { path: '/v1/messages', model: 'fixture-claude',
+    options: { max_tokens: 8192, thinking: { type: 'adaptive' }, output_config: { effort: 'medium' } } });
+
+  assert.equal(requests.length, 7);
+  await showThinkingChoices([0, 1024, 4096, 3072, 'adaptive:low', 'adaptive:medium', 'adaptive:high', 'adaptive:max']);
+  await selectThinking(0, 'anthropic', '关闭');
+  await showThinkingChoices([0, 1024, 4096, 'adaptive:low', 'adaptive:medium', 'adaptive:high', 'adaptive:max']);
+  await selectThinking(4096, 'anthropic', '4.1k');
+  await control('settings-side').click();
+  await field('provider').selectOption('openai');
+  await field('model').fill('fixture-compatible');
+  await saveSettings();
+  await turn('OpenAI after manual budget', { path: '/v1/chat/completions', model: 'fixture-compatible',
+    options: { max_tokens: 8192 } });
+  await verifyThinking('openai', 'default', '默认');
+  assert.equal(requests.length, 8);
   assert.equal(catalogRequests, 0);
   assert.deepEqual(errors, []);
   return { passed: true, modelRequests: requests.length, catalogRequests, requests,
