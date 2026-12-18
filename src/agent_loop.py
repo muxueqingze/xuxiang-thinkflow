@@ -39,6 +39,7 @@ from .streaming import REJECTED_STOPS, TRUNCATED_STOPS, CheckOrder, EventType, p
 from .native_calls import InvalidNativeBatch, NativeCalls
 from .deepseek_dsml import DeepSeekToolFallback, has_unexecuted_markup, is_reasoning_calls_batch
 from .provider import ProviderConfig, is_deepseek, request_headers, request_path, stream_body
+from .http_env import safe_async_client
 from .prompts import build_protocol_prompt
 from .task_plan import PLAN_SCHEMA, validate_plan
 from .security import SecurityPolicy
@@ -671,11 +672,14 @@ class AgentLoop:
     @cached_property
     def client(self) -> httpx.AsyncClient:
         """Opening a workspace or restoring a session needs no HTTP connection."""
-        return self._client_factory(
+        options = dict(
             base_url=self.config.provider.base_url,
             headers=self._build_headers(),
             timeout=httpx.Timeout(600.0, connect=30.0),
         )
+        if self._client_factory is httpx.AsyncClient:
+            return safe_async_client(**options)
+        return self._client_factory(**options)
 
     def refresh_provider_client(self):
         self.set_output_secrets([self.config.provider.api_key,

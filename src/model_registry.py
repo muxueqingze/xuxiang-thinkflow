@@ -8,6 +8,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .http_env import safe_client
+
 
 MODEL_PREFERENCE = [
     "deepseek-flash",
@@ -82,7 +84,7 @@ def discover_openai_models(
 ) -> ModelCatalog:
     path = openai_models_path(base_url, models_path)
     try:
-        with httpx.Client(
+        with safe_client(
             base_url=base_url,
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=httpx.Timeout(timeout_seconds, connect=15.0),
