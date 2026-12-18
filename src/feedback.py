@@ -1,5 +1,6 @@
 """Attach harness observations to tool results without inventing a user turn."""
 from __future__ import annotations
+import hashlib
 import json
 import re
 
@@ -160,29 +161,84 @@ def project_file_actions(messages, records, redact, *, include_reasoning=False):
     return result
 
 
-def project_read_results(messages: list[dict], complete_reads: dict[str, int], *,
+def _present_read_ids(messages: list[dict]) -> set[str]:
+    present: set[str] = set()
+
+    def success_receipt_start(text: str) -> bool:
+        header = text.partition('\n')[0]
+        return header.startswith('[THINKFLOW RECEIPT ') and 'status="success"' in header
+
+    def collect(message: dict):
+        for span in message.get('_thinkflow_reads', ()):
+            present.add(span.get('id'))
+        content = message.get('content')
+        if isinstance(content, str):
+            identifier = message.get('tool_call_id') if message.get('role') == 'tool' else None
+            if identifier and success_receipt_start(content):
+                present.add(identifier)
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                for span in block.get('_thinkflow_reads', ()):
+                    present.add(span.get('id'))
+                if (block.get('type') == 'tool_result' and not block.get('is_error')
+                        and block.get('tool_use_id') and isinstance(block.get('content'), str)
+                        and success_receipt_start(block['content'])):
+                    present.add(block['tool_use_id'])
+
+    for message in messages:
+        collect(message)
+    return present
+
+
+def project_read_results(messages: list[dict],
+                         complete_reads: dict[str, int | tuple[int, str]], *,
                          include_reasoning: bool = False, counts: dict | None = None) -> list[dict]:
     """Reference exact duplicates in the request; keep persisted observations full.
 
     Sources come only from this retained message list. Rebuilding after compaction
-    materializes a full result whenever its earlier source is no longer present.
+    materializes a full result whenever its earlier source is no longer present,
+    and explicitly annotates that materialization instead of silently rewriting it.
     """
     sources: dict[str, str] = {}
     previous_assistant = None
     command_text: list[str] = []
+    present_reads = _present_read_ids(messages)
+    normalized_reads: dict[str, tuple[int, str | None]] = {}
+    for identifier, value in complete_reads.items():
+        if isinstance(value, tuple):
+            length, digest = value
+        else:
+            length, digest = value, None
+        normalized_reads[identifier] = (length, digest)
+    complete_reads = normalized_reads
+    missing_reads = sorted(identifier for identifier in complete_reads if identifier not in present_reads)
+    missing_by_length: dict[int, list[str]] = {}
+    missing_by_hash: dict[str, list[str]] = {}
+    for identifier in missing_reads:
+        length, digest = complete_reads[identifier]
+        if digest is None:
+            missing_by_length.setdefault(length, []).append(identifier)
+        else:
+            missing_by_hash.setdefault(digest, []).append(identifier)
+    note_emitted = False
 
     def project_text(content, item, identifier=None):
+        nonlocal note_emitted
         spans = list(item.get('_thinkflow_reads', ()))
         if item.get('_thinkflow_writes'):
             spans.extend(item['_thinkflow_writes'])
-            spans.sort(key=lambda s: s['start'])
         if identifier in complete_reads and receipt_header(content).get('status') == 'success':
             start = content.find('\n') + 1
             if start:
                 spans.insert(0, {'id': identifier, 'start': start,
-                                 'end': start + complete_reads[identifier]})
+                                 'end': start + complete_reads[identifier][0]})
+        if '[THINKFLOW NOTE]' in content:
+            note_emitted = True
         if not spans:
             return content
+        spans.sort(key=lambda s: s['start'])
         chunks = []
         cursor = 0
         for span in spans:
@@ -208,7 +264,7 @@ def project_read_results(messages: list[dict], complete_reads: dict[str, int], *
                 source = 'the preceding assistant message in full'
             reference = (f'[Read succeeded. Exact same complete content as {source}; '
                          'use that retained content.]')
-            if (span['id'] in complete_reads and len(payload) == complete_reads[span['id']]
+            if (span['id'] in complete_reads and len(payload) == complete_reads[span['id']][0]
                     and source and len(reference) < len(payload)):
                 chunks.append(reference)
                 if counts is not None:
@@ -217,6 +273,19 @@ def project_read_results(messages: list[dict], complete_reads: dict[str, int], *
                 chunks.append(payload)
                 if span['id'] in complete_reads:
                     sources.setdefault(payload, f'read result {span["id"]}')
+                matching_missing = []
+                if payload:
+                    digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()
+                    matching_missing = missing_by_hash.get(digest, [])
+                    if not matching_missing:
+                        matching_missing = missing_by_length.get(len(payload), [])
+                if (matching_missing and payload and source is None and not note_emitted):
+                    chunks.append(
+                        "\n[THINKFLOW NOTE] Earlier read result source(s) "
+                        + ", ".join(matching_missing)
+                        + " were compacted away; the full content is retained here."
+                    )
+                    note_emitted = True
         chunks.append(content[cursor:])
         return ''.join(chunks)
 

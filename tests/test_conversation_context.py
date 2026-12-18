@@ -30,6 +30,19 @@ def progress(messages, count=12):
 
 
 class CompactionHistoryTests(unittest.TestCase):
+    def test_summary_blocks_backfill_and_round_trip(self):
+        legacy = {'summary': '旧摘要', 'summary_entries': ['1. role=user | content=旧内容'],
+                  'compacted_messages': 1}
+        history = ConversationContext.from_dict(legacy)
+        self.assertEqual(history.summary_blocks, ['旧摘要'])
+        self.assertEqual(history.to_dict()['summary_blocks'], ['旧摘要'])
+        history.summary_blocks.append('追加摘要')
+        snapshot = history.to_dict()
+        self.assertEqual(snapshot['summary_blocks'], ['旧摘要', '追加摘要'])
+        restored = ConversationContext.from_dict(json.loads(json.dumps(snapshot)))
+        self.assertEqual(restored.summary, '旧摘要')
+        self.assertEqual(restored.to_dict(), snapshot)
+
     def test_current_request_is_verbatim_once_across_repeated_compaction(self):
         request = 'Start\n' + 'A' * 6000 + '\nKEEP_MIDDLE_CONTRACT\n' + 'Z' * 6000
         messages = [{'role': 'user', 'content': request}]
@@ -66,8 +79,10 @@ class CompactionHistoryTests(unittest.TestCase):
         self.assertEqual([item['text'] for item in history.requests], [original, revision])
         self.assertEqual(sum(m.get('content') == revision for m in messages), 1)
         self.assertNotIn(original, [m.get('content') for m in messages])
+        summary_text = "\n".join(m['content'] for m in messages
+                                  if m.get('role') == 'user' and COMPACTION_HEADER in m['content'])
         self.assertIn('request:1', messages[0]['content'])
-        self.assertIn('request:2', messages[0]['content'])
+        self.assertIn('request:2', summary_text)
         self.assertIn('ORIGINAL_MIDDLE_RULE', history.recall('request:1', 6990, 80))
         self.assertIn(revision, history.recall('request:2'))
 

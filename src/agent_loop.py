@@ -42,7 +42,8 @@ from .provider import ProviderConfig, is_deepseek, request_headers, request_path
 from .prompts import build_protocol_prompt
 from .task_plan import PLAN_SCHEMA, validate_plan
 from .security import SecurityPolicy
-from .compaction import CompactionConfig, CompactionStats, compact_messages, estimate_message_chars, restore_summary
+from .compaction import (CompactionConfig, CompactionStats, authoritative_output_sizes,
+                         compact_messages, estimate_message_chars, restore_summary)
 from .context_budget import estimate_message_tokens, estimate_request_tokens
 from .text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter
 from .interfaces import ExternalInterfaces, InterfaceConfig
@@ -809,8 +810,11 @@ class AgentLoop:
         return self.config.security.redact_text(self.executor.redact_output(text))
 
     def _projected_history(self, messages, reasoning_source, *, report: bool = True) -> list[dict]:
-        complete_reads = {record.id: record.output_chars for record in self.context.records
-                          if record.tool == 'read' and record.status == 'success' and not record.truncated}
+        complete_reads = {
+            record.id: (record.output_chars,
+                        hashlib.sha1(record.stdout.encode("utf-8")).hexdigest())
+            for record in self.context.records
+            if record.tool == 'read' and record.status == 'success' and not record.truncated}
         history = self._attachment_view(messages)
         # Strip foreign reasoning before deciding whether it can stand in for
         # a file body. Only content actually sent can justify deduplication.
@@ -982,7 +986,7 @@ class AgentLoop:
                 self.view.render_error(self.last_error)
             if self.last_answer is not None and self.stopped_reason == 'completed' and not self.last_error:
                 self.conversation.finish_attachments()
-            self.compact(force=False)
+            self.compact(force=False, request_size=self._current_request_size())
         except asyncio.CancelledError:
             cancelled = True
             self.stopped_reason = "cancelled"
@@ -1279,6 +1283,19 @@ class AgentLoop:
         """Run deterministic compaction and keep stats for status output."""
         return self._compact_history(self.config.compaction, force=force, request_size=request_size)
 
+    def _current_request_size(self) -> tuple[int, list[int]]:
+        """Estimate current messages for boundary compaction calls."""
+        reasoning_source = self._reasoning_source()
+        request_format = self.config.provider.format
+        anthropic_source = reasoning_source if request_format == 'anthropic' else None
+        history = self._messages_with_runtime_status()
+        projected = self._projected_history(history, reasoning_source, report=False)
+        costs = [sum(estimate_message_tokens(item) for item in project_messages(
+                     self._attach_saved_runtime(message), request_format,
+                     anthropic_source=anthropic_source))
+                 for message in projected[:len(self.messages)]]
+        return sum(costs), costs
+
     def _refocus_assignment(self):
         # A compacted task can accumulate a tail of rejected progress claims.
         # Pin the original requests and the fresh index instead of replaying that tail.
@@ -1293,6 +1310,7 @@ class AgentLoop:
             force=force,
             history=self.conversation,
             request_size=request_size,
+            authoritative_outputs=authoritative_output_sizes(self.context.records),
         )
         if stats.changed:
             self.messages = compacted
@@ -1349,7 +1367,7 @@ class AgentLoop:
             await self._delivery.prepare(
                 self.executor, self.workspace_guides, self.events.emit,
                 read=not self.tool_registry.is_override("read") and self.tool_registry.is_available("read"))
-        compact_stats = self.compact(force=False)
+        compact_stats = self.compact(force=False, request_size=self._current_request_size())
         # Deduplicate against the history that will actually reach the provider.
         # Pending receipt payloads survive compact_history until this injection.
         self._append_pending_injection()

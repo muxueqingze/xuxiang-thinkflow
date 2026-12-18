@@ -46,8 +46,9 @@ class LongHistoryTests(unittest.TestCase):
             history.record_request(len(messages), q,q)
             messages.extend([dict(role="user",content=q),dict(role="assistant",content="Done")])
             messages, _ = compact_messages(messages,cfg,force=True,history=history)
+        summaries = "\n".join(history.summary_blocks or [history.summary])
         for n in (1,2,3):
-            self.assertIn(f"request:{n} role=assistant | content=Done",history.summary)
+            self.assertIn(f"request:{n} role=assistant | content=Done",summaries)
 
     def test_literal_search_retains_offsets_order_and_only_user_text(self):
         history = ConversationContext()
@@ -135,11 +136,12 @@ class LongHistoryTests(unittest.TestCase):
             messages, _ = compact_messages(messages, config, history=history, force=True)
             self.assertLessEqual(len(history.summary),1200)
             history = ConversationContext.from_dict(json.loads(json.dumps(history.to_dict())))
-        self.assertIn("Opening brief", history.summary)
-        self.assertIn("request:1:input", history.summary)
-        self.assertIn("Work on task 198.", history.summary)
-        self.assertNotIn("Work on task 199.", history.summary)
-        self.assertNotIn("PAST_ATTACHMENT_ONLY", history.summary)
+        summaries = "\n".join(history.summary_blocks or [history.summary])
+        self.assertIn("Opening brief", summaries)
+        self.assertIn("request:1:input", summaries)
+        self.assertIn("Work on task 198.", summaries)
+        self.assertNotIn("Work on task 199.", summaries)
+        self.assertNotIn("PAST_ATTACHMENT_ONLY", summaries)
         self.assertIn("PAST_ATTACHMENT_ONLY", history.recall("request:1:input"))
         self.assertIn("request:73 ",history.recall("requests",query="task 72."))
 

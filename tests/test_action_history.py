@@ -534,19 +534,22 @@ class ActionHistoryTests(DecisionFixture):
                                        "_thinkflow_actions": [f'receipt:{n} read "part-{n}"']})
             agent.messages.append({"role": "user", "content": "Next."})
             self.assertTrue(agent.compact(force=True).changed)
-            self.assertLessEqual(len(agent.conversation.summary), 800)
-            self.assertIn(f'receipt:{start + 19} read "part-{start + 19}"', agent.conversation.summary)
+            blocks = agent.conversation.summary_blocks or [agent.conversation.summary]
+            self.assertTrue(all(len(block) <= 800 for block in blocks))
+            self.assertIn(f'receipt:{start + 19} read "part-{start + 19}"', blocks[-1])
 
         request("Publish.")
         targets = ['receipt:1 write "out"', 'receipt:2 publish "result"']
         agent.messages.append({"role": "assistant", "content": "", "_thinkflow_actions": targets})
         reads(3)
         reads(23)
+        summaries = "\n".join(agent.conversation.summary_blocks or [agent.conversation.summary])
         for row in targets:
-            self.assertEqual(agent.conversation.summary.count("request:1 " + row), 1)
+            self.assertEqual(summaries.count("request:1 " + row), 1)
         request("Inspect a different project.")
         reads(43)
-        self.assertNotIn('receipt:2 publish', agent.conversation.summary)
+        latest = (agent.conversation.summary_blocks or [agent.conversation.summary])[-1]
+        self.assertNotIn('receipt:2 publish', latest)
 
     async def test_mixed_batches_and_repeated_edits_keep_other_write_targets(self):
         agent = await self.setup_agent()
@@ -559,16 +562,19 @@ class ActionHistoryTests(DecisionFixture):
                           {"role": "assistant", "content": "", "_thinkflow_actions": links},
                           {"role": "user", "content": "Continue."}]
         agent.compact(force=True)
-        self.assertIn(links[0], agent.conversation.summary)
-        self.assertIn(links[-1], agent.conversation.summary)
+        summaries = "\n".join(agent.conversation.summary_blocks or [agent.conversation.summary])
+        self.assertIn(links[0], summaries)
+        self.assertIn(links[-1], summaries)
         for i in range(12, 25):
             agent.messages.append({"role": "assistant", "content": "",
                                    "_thinkflow_actions": [f'receipt:{i} edit "progress"']})
         agent.messages.append({"role": "user", "content": "Inspect."})
         agent.compact(force=True)
-        self.assertIn(links[0], agent.conversation.summary)
-        self.assertIn('receipt:24 edit "progress"', agent.conversation.summary)
-        self.assertLessEqual(len(agent.conversation.summary), 620)
+        summaries = "\n".join(agent.conversation.summary_blocks or [agent.conversation.summary])
+        self.assertIn(links[0], summaries)
+        self.assertIn('receipt:24 edit "progress"', summaries)
+        for block in agent.conversation.summary_blocks or [agent.conversation.summary]:
+            self.assertLessEqual(len(block), 620)
 
     async def test_write_links_never_displace_the_last_fitting_observation(self):
         agent = await self.setup_agent()
