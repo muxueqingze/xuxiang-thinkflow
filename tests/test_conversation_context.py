@@ -132,6 +132,30 @@ class ConversationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.directory.cleanup()
         self.assertFalse(self.root.exists())
 
+    def test_restore_legacy_summary_blocks_interleaved_with_requests(self):
+        snapshot = self.agent.to_snapshot()
+        snapshot['messages'] = [{'role': 'user', 'content': text}
+                                for text in ('main', 'old-1', 'between', 'old-2', 'tail', 'old-3', 'feedback')]
+        history = ConversationContext(summary='old-1', summary_blocks=['old-1', 'old-2', 'old-3'],
+                                      summary_entries=['request:1 | frozen', '1. role=user | content=real entry'],
+                                      compacted_messages=1)
+        for position in (0, 2, 4):
+            text = snapshot['messages'][position]['content']
+            history.record_request(position, text, text)
+        for pending, expected in ((2, 2), (4, 3), (6, 4)):
+            with self.subTest(pending=pending):
+                history.pending_feedback_from = pending
+                snapshot['conversation'] = history.to_dict()
+                self.agent.load_snapshot(snapshot)
+                restored = self.agent.conversation
+                self.assertEqual([m['content'] for m in self.agent.messages],
+                                 ['main', restored.summary, 'between', 'tail', 'feedback'])
+                self.assertEqual(restored.summary_blocks, [restored.summary])
+                self.assertIn('real entry', restored.summary)
+                self.assertNotIn('frozen', restored.summary)
+                self.assertEqual(restored.request_positions, {0: 'request:1', 2: 'request:2', 3: 'request:3'})
+                self.assertEqual(restored.pending_feedback_from, expected)
+
     async def transport(self, agent, receive):
         await agent.client.aclose()
         agent.client = httpx.AsyncClient(base_url='https://fixture.invalid',

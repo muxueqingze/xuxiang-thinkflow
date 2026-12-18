@@ -42,7 +42,7 @@ from .provider import ProviderConfig, is_deepseek, request_headers, request_path
 from .prompts import build_protocol_prompt
 from .task_plan import PLAN_SCHEMA, validate_plan
 from .security import SecurityPolicy
-from .compaction import (CompactionConfig, CompactionStats, authoritative_output_sizes,
+from .compaction import (CompactionConfig, CompactionStats, ReceiptAuthority,
                          compact_messages, estimate_message_chars, restore_summary)
 from .context_budget import estimate_message_tokens, estimate_request_tokens
 from .text_filter import MarkdownFenceCommandGate, SafeTextStreamFilter
@@ -811,8 +811,7 @@ class AgentLoop:
 
     def _projected_history(self, messages, reasoning_source, *, report: bool = True) -> list[dict]:
         complete_reads = {
-            record.id: (record.output_chars,
-                        hashlib.sha1(record.stdout.encode("utf-8")).hexdigest())
+            record.id: (record.output_chars, record.stdout_sha1)
             for record in self.context.records
             if record.tool == 'read' and record.status == 'success' and not record.truncated}
         history = self._attachment_view(messages)
@@ -1310,7 +1309,7 @@ class AgentLoop:
             force=force,
             history=self.conversation,
             request_size=request_size,
-            authoritative_outputs=authoritative_output_sizes(self.context.records),
+            authoritative_outputs=ReceiptAuthority(self.context),
         )
         if stats.changed:
             self.messages = compacted

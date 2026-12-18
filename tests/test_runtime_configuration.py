@@ -27,6 +27,15 @@ class RuntimeConfigurationTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
+    def test_summary_limits_require_non_negative_integers(self):
+        for key in ('max_summary_blocks', 'max_summary_entries'):
+            for value in (-1, False, 1.5, '3', None):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, f'compaction[.]{key}'):
+                    build_agent_config({'compaction': {key: value}}, '', self.root)
+            for value in (0, 2):
+                config = build_agent_config({'compaction': {key: value}}, '', self.root)
+                self.assertEqual(getattr(config.compaction, key), value)
+
     def test_flat_model_selection_and_refresh_do_not_change_session_identity(self):
         agent = create_agent({'base_url':'https://flat.invalid', 'model':'a', 'api_key':'demo', 'models':['a','b']}, '', self.root)
         self.addCleanup(lambda: asyncio.run(agent.close()))

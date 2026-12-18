@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_left
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .context import ContextManager
 from .context_budget import clip_excerpt, estimate_message_tokens
 from .conversation import ConversationContext
 from .feedback import project_receipt_echo
 from .message_projection import ANTHROPIC_THINKING_BLOCKS, strip_feedback_spans
 from .parser import TOOLS as EXECUTOR_TOOLS
+from .recall import primary_output
 
 
 COMPACTION_HEADER = "[THINKFLOW COMPACTED CONTEXT]"
@@ -88,6 +91,43 @@ def authoritative_output_sizes(records) -> dict[str, int]:
     return sizes
 
 
+class ReceiptAuthority:
+    """Verify receipt and channel references independently of output lengths."""
+
+    def __init__(self, context: ContextManager):
+        self.context = context
+        self.refs = {record.evidence_ref for record in context.records}
+        for record in context.records:
+            self.refs.update(record.output_refs.values())
+        self.output_sizes = authoritative_output_sizes(context.records)
+
+    def __contains__(self, ref: str) -> bool:
+        if ref in self.refs or ref in self.context.output_index:
+            return True
+        # Legacy receipts without request attribution can still have output aliases.
+        if primary_output(self.context.output_index, ref + ':'):
+            return True
+        match = re.fullmatch(r'receipt:([1-9][0-9]*)', ref)
+        if not match or len(match[1]) > len(str(self.context.next_receipt_ref)):
+            return False
+        # Open historical pages only for referenced receipts outside the live window.
+        if self.context.receipt_index.find(int(match[1]), self.context.outputs):
+            self.refs.add(ref)
+            return True
+        return False
+
+    def output_size(self, ref: str) -> int | None:
+        if ref in self.output_sizes:
+            return self.output_sizes[ref]
+        alias = self.context.output_index.get(ref)
+        if alias:
+            return self.context.outputs.entries[alias]['chars']
+        return None
+
+
+_Authority = ReceiptAuthority | dict[str, int]
+
+
 def compact_messages(
     messages: list[dict[str, Any]],
     config: CompactionConfig,
@@ -95,7 +135,7 @@ def compact_messages(
     force: bool = False,
     history: ConversationContext | None = None,
     request_size: tuple[int, list[int]] | None = None,
-    authoritative_outputs: dict[str, int] | None = None,
+    authoritative_outputs: _Authority | None = None,
 ) -> tuple[list[dict[str, Any]], CompactionStats]:
     """Compact messages if limits are exceeded.
 
@@ -245,6 +285,14 @@ def compact_messages(
                       authoritative_outputs, pressure_merge=pressure_merge)
 
 
+def _remap_positions(history, kept):
+    """Map messages and the pending boundary through an ordered list of retained indices."""
+    positions = history.request_positions
+    history.request_positions = {n: positions[i] for n, i in enumerate(kept) if i in positions}
+    if history.pending_feedback_from is not None:
+        history.pending_feedback_from = bisect_left(kept, history.pending_feedback_from)
+
+
 def _retire_traces(messages, chars, history, boundary, limit, stats):
     """Reclaim older, unpaired reasoning before evicting any visible evidence."""
     pending = history.pending_feedback_from
@@ -274,10 +322,7 @@ def _retire_traces(messages, chars, history, boundary, limit, stats):
     if remaining > limit:
         return
     kept = [i for i, item in enumerate(result) if item is not None]
-    positions = history.request_positions
-    history.request_positions = {n: positions[i] for n, i in enumerate(kept) if i in positions}
-    if pending is not None:
-        history.pending_feedback_from = pending - (len(messages) - len(kept))
+    _remap_positions(history, kept)
     return [result[i] for i in kept], replace(
         stats, changed=True, after_chars=remaining, after_messages=len(kept),
         compacted_messages=stats.compacted_messages + retired)
@@ -503,30 +548,29 @@ def restore_summary(messages, history, config):
     if len(entries) == len(history.summary_entries):
         return
     visible = set(history.request_positions.values())
+    summary, _kept = _build_summary(
+        entries, config, count=history.compacted_messages, history=history,
+        visible=visible)
+    history.summary = summary
+    history.summary_blocks = [summary]
     if len(blocks) == 1:
-        summary, _kept = _build_summary(
-            entries, config, count=history.compacted_messages, history=history,
-            visible=visible)
-        history.summary = summary
-        history.summary_blocks = [summary]
         for index, message in enumerate(messages):
             if message.get("content") == blocks[0]:
                 messages[index] = {**message, "content": summary}
                 break
     else:
         # Legacy frozen excerpts predate summary blocks; rebuild from the bounded entries.
-        summary, _kept = _build_summary(
-            entries, config, count=history.compacted_messages, history=history,
-            visible=visible)
-        history.summary = summary
-        history.summary_blocks = [summary]
-        remaining = []
-        for message in messages:
+        inserted = False
+        kept = []
+        for index, message in enumerate(messages):
             if message.get("content") in blocks:
-                remaining.append({**message, "content": summary} if not remaining else None)
-            else:
-                remaining.append(message)
-        messages[:] = [message for message in remaining if message is not None]
+                if inserted:
+                    continue
+                messages[index] = {**message, "content": summary}
+                inserted = True
+            kept.append(index)
+        messages[:] = [messages[i] for i in kept]
+        _remap_positions(history, kept)
 
 
 def _request_lines(history, visible, budget, max_item_chars):
@@ -606,7 +650,7 @@ def _budgeted_rows(entries: list[str], budget: int, *, owner="", item_chars=0) -
 def _build_summary(entries: list[str], config: CompactionConfig, *, count: int,
                    history: ConversationContext, has_expanded_requests: bool = False,
                    visible: set[str] | None = None,
-                   authoritative_outputs: dict[str, int] | None = None) -> tuple[str, list[str]]:
+                   authoritative_outputs: _Authority | None = None) -> tuple[str, list[str]]:
     recall_hint = "Use recall(ref) for request:N:input and receipt:*:stdout output references."
     lines = [COMPACTION_HEADER, f"Compacted messages: {count}"]
     if history.requests:
@@ -707,8 +751,8 @@ def _message_to_summary_line(index: int, message: dict[str, Any], max_chars: int
 
 
 def _compact_summary_entries(entries: list[str], limit: int, max_item_chars: int,
-                             authoritative_outputs: dict[str, int] | None = None) -> list[str]:
-    """Fold the oldest 200 entries and index only archived receipts."""
+                             authoritative_outputs: _Authority | None = None) -> list[str]:
+    """Fold the oldest 200 entries and index only verified references."""
     entries = list(entries)
     authority = authoritative_outputs or {}
     entry_pattern = re.compile(r"^(\d+)(?:-(\d+))?\.\s+(?:request:[0-9]+(?::[a-z_]+)?\s+)?role=")
@@ -726,16 +770,19 @@ def _compact_summary_entries(entries: list[str], limit: int, max_item_chars: int
     return entries
 
 
-def _authoritative_receipt_ref(candidate: str, authority: dict[str, int]) -> bool:
+def _authoritative_receipt_ref(candidate: str, authority: _Authority) -> bool:
+    if isinstance(authority, ReceiptAuthority):
+        return candidate in authority
+    # Standalone callers can supply only archived output aliases.
     return candidate in authority or any(key.startswith(candidate + ":") for key in authority)
 
 
-def _entry_receipt_refs(entry: str, authority: dict[str, int]) -> list[str]:
+def _entry_receipt_refs(entry: str, authority: _Authority) -> list[str]:
     candidates = re.findall(r"receipt:[1-9][0-9]*(?::[A-Za-z0-9_]+)?", entry)
     return [ref for ref in dict.fromkeys(candidates) if _authoritative_receipt_ref(ref, authority)]
 
 
-def _entry_omission_ref(entry: str, authoritative_outputs: dict[str, int] | None = None) -> str:
+def _entry_omission_ref(entry: str, authoritative_outputs: _Authority | None = None) -> str:
     number = re.search(r"(?:^|\|\s*)(\d+(?:-\d+)?)\.\s+(?:[^|]*?\s)?role=", entry)
     number_text = number.group(1) if number else ""
     refs = _entry_receipt_refs(entry, authoritative_outputs or {})
@@ -749,7 +796,7 @@ def _entry_omission_ref(entry: str, authoritative_outputs: dict[str, int] | None
 
 
 def _omission_index_lines(entries: list[str], omitted: list[int], budget: int,
-                          authoritative_outputs: dict[str, int] | None = None) -> list[str]:
+                          authoritative_outputs: _Authority | None = None) -> list[str]:
     if not omitted or budget <= 0:
         return []
     prefix = "Omitted older compacted entries (index; references remain recallable): "
@@ -859,7 +906,7 @@ def _extract_stdout_body(markdown_fragment: str) -> str | None:
     return rest[:end]
 
 
-def _ledger_metadata(content: Any, authoritative_outputs: dict[str, int] | None = None) -> tuple[list[str], list[tuple[str, int]]]:
+def _ledger_metadata(content: Any, authoritative_outputs: _Authority | None = None) -> tuple[list[str], list[tuple[str, int]]]:
     """Extract ledger tag headers and archived full-output references from an observation."""
     raw = _raw_content_text(content)
     tags: list[str] = []
@@ -880,7 +927,7 @@ def _ledger_metadata(content: Any, authoritative_outputs: dict[str, int] | None 
         # The observation only locates a receipt; only the context record that
         # actually archived the output proves the full-output reference exists.
         ref = f"{evidence}:stdout"
-        size = authority.get(ref)
+        size = authority.output_size(ref) if isinstance(authority, ReceiptAuthority) else authority.get(ref)
         if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
             continue
         if ref in seen_refs:

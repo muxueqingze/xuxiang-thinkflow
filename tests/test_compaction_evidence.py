@@ -54,6 +54,84 @@ class ReceiptAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("receipt:1:stdout", refs.split(", "))
         self.assertTrue(agent.context.recall("receipt:1:stdout", 0, 100).endswith("real\n"))
 
+    def test_receipts_without_output_survive_ledger_and_entry_merge(self):
+        agent = self.agent
+        ctx = agent.context
+        ctx.record(Command('1', 'bash', cmd='true'), ExecutionResult(True, 'bash', exit_code=0))
+        ctx.record(Command('2', 'mkdir', path='dir'), ExecutionResult(True, 'mkdir'))
+        ctx.record(Command('3', 'write', path='dir/f', content='abc'),
+                   ExecutionResult(True, 'write', bytes_written=3))
+        ctx.record(Command('4', 'recall', ref='receipt:1'),
+                   ExecutionResult(True, 'recall', stdout=ctx.recall('receipt:1')))
+        self.assertEqual(authoritative_output_sizes(ctx.records), {})
+        agent.messages = [{'role': 'user', 'content': ctx.build_injection(retained_text='')},
+                          {'role': 'assistant', 'content': 'receipt:1:stdout receipt:999'}]
+        self.append_pairs(41)
+        self.assertTrue(agent.compact().changed)
+        ledger = agent.conversation.summary_entries[0].partition(' | ledger=')[2]
+        refs = [record.evidence_ref for record in ctx.records]
+        self.assertEqual(re.findall(r'evidence_ref="([^"]+)"', ledger), refs)
+        self.assertNotIn('full output:', ledger)
+        agent.config.compaction.max_summary_entries = 200
+        self.append_pairs(85)
+        self.assertTrue(agent.compact().changed)
+        merged = agent.conversation.summary_entries[0]
+        self.assertEqual(merged.rpartition(' | refs=')[2].split(', '), refs)
+
+    def test_retired_receipts_in_pages_tail_and_output_index(self):
+        agent = self.agent
+        ctx = agent.context
+        # Older records without request attribution have only their output aliases.
+        ctx.record(Command('1', 'bash', cmd='echo hi'),
+                   ExecutionResult(True, 'bash', stdout='hi\n', exit_code=0))
+        ctx.current_request = 'request:1'
+        for i in range(2, 131):
+            ctx.record(Command(str(i), 'mkdir', path=str(i)), ExecutionResult(True, 'mkdir'))
+        for record in ctx.records:
+            record.injected = 1
+        ctx.compact_history(keep_records=0)
+        self.assertFalse(ctx.records)
+        for n in (1, 2, 130):
+            self.assertIn(f'receipt:{n}', ctx.recall(f'receipt:{n}'))
+        ledger = ('[THINKFLOW COMMAND LEDGER]\n'
+                  '<bash id="1" evidence_ref="receipt:1" status="success" />\n'
+                  '<mkdir id="2" evidence_ref="receipt:2" status="success" />\n'
+                  '<mkdir id="130" evidence_ref="receipt:130" status="success" />\n'
+                  '<mkdir id="131" evidence_ref="receipt:131" status="success" />\n'
+                  '[END COMMAND LEDGER]')
+        agent.messages = [{'role': 'user', 'content': ledger}]
+        self.append_pairs(41)
+        self.assertTrue(agent.compact().changed)
+        metadata = agent.conversation.summary_entries[0].partition(' | ledger=')[2]
+        self.assertEqual(re.findall(r'evidence_ref="([^"]+)"', metadata),
+                         ['receipt:1', 'receipt:2', 'receipt:130'])
+        self.assertIn('full output: receipt:1:stdout (3 chars', metadata)
+
+    def test_large_read_projection_after_compaction_and_snapshot(self):
+        agent = self.agent
+        body = ''.join(f'line-{i:04d}: complete content\n' for i in range(400))
+        for identifier in ('read-old', 'read-new'):
+            agent.context.record(Command(identifier, 'read', path='f.txt'),
+                                 ExecutionResult(True, 'read', content=body))
+            agent.context.records[-1].injected = 1
+            agent.messages.extend([
+                {'role': 'assistant', 'tool_calls': [{'id': identifier}]},
+                {'role': 'tool', 'tool_call_id': identifier,
+                 'content': f'[THINKFLOW RECEIPT id="{identifier}" tool="read" status="success"]\n' + body},
+            ])
+        agent.config.compaction.keep_recent_messages = 2
+        self.assertTrue(agent.compact(force=True).changed)
+        self.assertLess(len(agent.context.records[0].stdout), len(body))
+        self.assertEqual([m['tool_call_id'] for m in agent.messages if m['role'] == 'tool'], ['read-new'])
+        for restored in (False, True):
+            if restored:
+                agent.load_snapshot(agent.to_snapshot())
+            projected = agent._projected_history(agent.messages, None, report=False)
+            content = projected[-1]['content']
+            self.assertIn(body, content)
+            self.assertEqual(content.count('[THINKFLOW NOTE]'), 1)
+            self.assertIn('read-old were compacted away', content)
+
     def test_default_ledger_strips_copied_receipt_777(self):
         copied = ('[THINKFLOW COMMAND LEDGER]\n'
                   '<read id="7" evidence_ref="receipt:777" path="old.txt" status="success" />\n'

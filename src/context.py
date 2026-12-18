@@ -75,6 +75,13 @@ class CommandRecord(CommandFields):
     denied: bool | None = None  # Older 126 receipts did not distinguish refusal from a child exit.
     shell: dict[str, str] = field(default_factory=dict)  # Only after payload clipping.
     tested_outputs: str = ""
+    stdout_sha1: str = ""
+
+    def __post_init__(self):
+        # Only a complete read can identify a matching payload after preview clipping.
+        if (self.tool == "read" and self.status == "success" and not self.truncated
+                and not self.stdout_sha1 and not self.payload_clipped and len(self.stdout) == self.output_chars):
+            self.stdout_sha1 = hashlib.sha1(self.stdout.encode("utf-8")).hexdigest()
 
     def matches_shell(self, text: str) -> bool:
         """A compacted process receipt still has the original command and cwd fingerprint."""
@@ -215,6 +222,8 @@ class CommandRecord(CommandFields):
             del data["shell"]
         if not self.output_revision:
             del data["output_revision"]
+        if not self.stdout_sha1:
+            del data["stdout_sha1"]
         if not self.tested_outputs:
             del data["tested_outputs"]
         if not self.resolved_read:
