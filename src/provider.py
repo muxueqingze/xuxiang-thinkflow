@@ -5,7 +5,7 @@ P0 支持 Anthropic 和 OpenAI 兼容格式。
 """
 
 from copy import copy
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Optional, cast
 from urllib.parse import urlsplit
 
@@ -51,7 +51,13 @@ def output_budget_options(config, provider_format: Optional[str] = None) -> dict
     return {"max_tokens": budget}
 
 
-def _validate_provider_settings(config) -> None:
+def _normalize_provider_settings(config) -> None:
+    config.max_tokens = normalize_max_tokens(config.max_tokens)
+    if config.thinking_mode is _UNSET_THINKING_MODE:
+        # Legacy SDK callers selected manual Anthropic thinking by budget alone.
+        config.thinking_mode = "enabled" if config.format == "anthropic" and config.thinking_budget > 0 else "disabled"
+    if config.thinking_mode == "disabled":
+        config.thinking_budget = 0
     validate_thinking_settings(config)
     if config.prompt_cache_key is not None and not isinstance(config.prompt_cache_key, str):
         raise ValueError('prompt_cache_key must be a string or null')
@@ -77,7 +83,7 @@ class ProviderProfileConfig:
     api_key: str = ""
     model: str = ""
     thinking_budget: int = 0
-    thinking_mode: str = "disabled"
+    thinking_mode: str = _UNSET_THINKING_MODE
     reasoning_effort: str = "high"
     max_tokens: Optional[int] = None
     stream_options_include_usage: bool = False
@@ -92,8 +98,7 @@ class ProviderProfileConfig:
     anthropic_prompt_cache: bool = False
 
     def __post_init__(self):
-        self.max_tokens = normalize_max_tokens(self.max_tokens)
-        _validate_provider_settings(self)
+        _normalize_provider_settings(self)
 
 
 # Command-line selection keeps the active object and its full profile list.
@@ -126,14 +131,7 @@ class ProviderConfig:
     anthropic_prompt_cache: bool = False
 
     def __post_init__(self):
-        self.max_tokens = normalize_max_tokens(self.max_tokens)
-        if self.thinking_mode is _UNSET_THINKING_MODE:
-            # Legacy SDK callers selected manual Anthropic thinking by budget alone.
-            self.thinking_mode = "enabled" if self.format == "anthropic" and self.thinking_budget > 0 else "disabled"
-        elif self.thinking_mode == "disabled":
-            self.thinking_budget = 0
-        _validate_provider_settings(self)
-
+        _normalize_provider_settings(self)
 
     def as_profile(self, name: str) -> ProviderProfileConfig:
         return ProviderProfileConfig(name=name, models=list(self.available_models),
@@ -144,7 +142,8 @@ class ProviderConfig:
         self.available_models, self.model_source = list(models), source
 
     def select_profile(self, profile: ProviderProfileConfig, model: str) -> None:
-        _validate_provider_settings(profile)
+        # Revalidate mutable profile settings before changing the live connection.
+        profile = replace(profile)
         self.profile_name = profile.name
         self.available_models = list(profile.models)
         for key in _PROFILE_OPTIONS:

@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.configuration import (Configuration, load_configuration, merge_settings,
                                read_config, redact_config, write_config)
-from src.provider import (AnthropicProvider, ProviderConfig, anthropic_thinking_options,
+from src.provider import (AnthropicProvider, ProviderConfig, ProviderProfileConfig, anthropic_thinking_options,
                           openai_thinking_options, thinking_kind, thinking_label, thinking_setting)
 
 
@@ -306,6 +306,34 @@ class ThinkingKindTests(unittest.TestCase):
         self.assertEqual(config.thinking_budget, 0)
         config.thinking_mode = 'enabled'
         self.assertEqual(anthropic_thinking_options(config), {})
+
+    def test_sdk_thinking_mode_omission_is_distinct_from_disabled_and_none(self):
+        for cls in (ProviderConfig, ProviderProfileConfig):
+            for protocol, mode, expected in (
+                ('anthropic', {}, ('enabled', 1024)),
+                ('anthropic', {'thinking_mode': 'disabled'}, ('disabled', 0)),
+                ('openai', {}, ('disabled', 0)),
+            ):
+                with self.subTest(cls=cls, protocol=protocol, mode=mode):
+                    config = cls(format=protocol, max_tokens=8192, thinking_budget=1024, **mode)
+                    self.assertEqual((config.thinking_mode, config.thinking_budget), expected)
+            with self.assertRaisesRegex(ValueError, 'thinking_mode'):
+                cls(format='anthropic', thinking_mode=None, thinking_budget=1024)
+        from src.runtime import build_agent_config
+        with self.assertRaisesRegex(ValueError, 'thinking_mode'):
+            build_agent_config({'provider': 'anthropic', 'thinking_mode': None, 'thinking_budget': 1024}, '')
+
+    def test_profile_switch_and_snapshot_clear_stale_disabled_budget(self):
+        provider = ProviderConfig()
+        profile = ProviderProfileConfig(name='p', format='anthropic', max_tokens=8192, thinking_budget=1024)
+        provider.select_profile(profile, 'm')
+        self.assertEqual((provider.thinking_mode, provider.thinking_budget), ('enabled', 1024))
+        profile.thinking_mode = 'disabled'
+        provider.select_profile(profile, 'n')
+        self.assertEqual((provider.thinking_mode, provider.thinking_budget), ('disabled', 0))
+        self.assertEqual(anthropic_thinking_options(provider), {})
+        provider.thinking_budget = 4096
+        self.assertEqual(provider.as_profile('snapshot').thinking_budget, 0)
 
     def test_adaptive_validation_rejects_wrong_format_and_invalid_efforts(self):
         with self.assertRaises(ValueError):

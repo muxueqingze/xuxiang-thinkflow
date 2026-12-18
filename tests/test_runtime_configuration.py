@@ -261,10 +261,53 @@ class RuntimeConfigurationTests(unittest.TestCase):
                           'c': {'provider': 'anthropic', 'thinking_budget': 4096}}}),
             ('project', {'providers': {'c': {'provider': 'openai'}}})])
         config, _ = layers.resolve(use_env=False)
+        for view in (layers.raw(), config):
+            self.assertEqual({name: p.get('thinking_mode') for name, p in view['providers'].items()},
+                             {'a': 'enabled', 'b': 'disabled', 'c': 'disabled'})
         profiles = build_agent_config(config, '', self.root).provider.provider_profiles
         self.assertEqual([(p.name, p.format, p.thinking_mode) for p in profiles],
                          [('a', 'anthropic', 'enabled'), ('b', 'openai', 'disabled'), ('c', 'openai', 'disabled')])
         self.assert_openai_default(layers.resolve({'active_provider': 'c'}, use_env=False)[0])
+
+    def test_profile_migration_inherits_final_default_without_changing_layers(self):
+        from src.configuration import load_configuration, read_config, write_config
+        path = self.root / 'config.json'
+        data = {'provider': 'anthropic', 'active_provider': 'p', 'providers': {
+            'p': {'thinking_budget': 4096},
+            'q': {'thinking_mode': 'disabled', 'thinking_budget': 4096},
+            'r': {'provider': 'anthropic', 'thinking_budget': 4096}}}
+        write_config(path, data)
+        layers = load_configuration(self.root, config_path=path)
+        for view in (read_config(path), layers.raw(), layers.resolve(use_env=False)[0]):
+            for profile in view['providers'].values():
+                self.assertEqual((profile.get('thinking_mode'), profile['thinking_budget']), ('enabled', 4096))
+            self.assertNotIn('provider', view['providers']['p'])
+        self.assertEqual(layers.layers[0][1], data)
+        self.assertEqual(read_config(path, migrate=False), data)
+
+        layers.layers.append(('project', {'provider': 'openai'}))
+        for view in (layers.raw(), layers.resolve(use_env=False)[0]):
+            self.assertEqual({name: p.get('thinking_mode') for name, p in view['providers'].items()},
+                             {'p': 'disabled', 'q': 'disabled', 'r': 'enabled'})
+            self.assert_openai_default(view)
+
+    def test_raw_uses_active_protocol_without_flattening_profiles(self):
+        data = {'provider': 'openai', 'thinking_mode': 'disabled', 'thinking_budget': 4096,
+                'active_provider': 'a', 'providers': {'a': {'provider': 'anthropic'}}}
+        layers = Configuration(self.root, [('user', data)])
+        raw = layers.raw()
+        self.assertEqual((raw['provider'], raw['thinking_mode']), ('openai', 'enabled'))
+        self.assertEqual(data['thinking_mode'], 'disabled')
+        layers.layers.append(('project', {'providers': {'a': {'provider': 'openai'}}}))
+        self.assertEqual(layers.raw()['thinking_mode'], 'disabled')
+
+    def test_raw_does_not_mask_explicit_profile_effort_with_a_flat_default(self):
+        data = {'provider': 'openai', 'thinking_budget': 4096, 'active_provider': 'a',
+                'providers': {'a': {'thinking_mode': 'enabled', 'reasoning_effort': 'low'}}}
+        raw = Configuration(self.root, [('user', data)]).raw()
+        self.assertNotIn('thinking_mode', raw)
+        provider = build_agent_config(raw, '', self.root).provider
+        self.assertEqual((provider.thinking_mode, provider.reasoning_effort), ('enabled', 'low'))
 
     def test_legacy_disabled_anthropic_budget_migrates_when_loading_config(self):
         from src.configuration import load_configuration, read_config
@@ -279,6 +322,8 @@ class RuntimeConfigurationTests(unittest.TestCase):
         overridden, _ = layers.resolve({'thinking_mode': 'disabled'}, use_env=False)
         self.assertEqual((overridden['thinking_mode'], overridden['thinking_budget']), ('disabled', 0))
         direct = Configuration(self.root, [('user', legacy)])
+        self.assertEqual(direct.raw()['thinking_mode'], 'enabled')
+        self.assertEqual(legacy['thinking_mode'], 'disabled')
         migrated, _ = direct.resolve(use_env=False)
         self.assertEqual(migrated['thinking_mode'], 'enabled')
         path.write_text(json.dumps({**legacy, 'thinking_budget': 0}), encoding='utf-8')
@@ -290,6 +335,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
             ('project', {'thinking_budget': 4096}),
         ])
         config, _ = split.resolve(use_env=False)
+        self.assertEqual(split.raw()['thinking_mode'], 'enabled')
         self.assertEqual((config['thinking_mode'], config['thinking_budget'], config['max_tokens']),
                          ('enabled', 4096, 8192))
         overridden, _ = split.resolve({'thinking_mode': 'disabled'}, use_env=False)
@@ -344,6 +390,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         })])
         disabled, _ = layers.resolve({'providers': {'p': {'thinking_mode': 'disabled'}}}, use_env=False)
         self.assertEqual((disabled['thinking_mode'], disabled['thinking_budget']), ('disabled', 0))
+        self.assertEqual(disabled['providers']['p']['thinking_budget'], 0)
         enabled, _ = layers.resolve({'providers': {'p': {'thinking_mode': 'enabled'}}}, use_env=False)
         self.assertEqual((enabled['thinking_mode'], enabled['thinking_budget']), ('enabled', 4096))
 

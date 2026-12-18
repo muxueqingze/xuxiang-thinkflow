@@ -333,6 +333,7 @@ def set_thinking(agent: AgentLoop, value: str | int):
         level = str(value).strip().lower()
         if level == mode_off:
             provider.thinking_mode = "disabled"
+            provider.thinking_budget = 0
         elif level in efforts:
             provider.thinking_mode = "enabled"
             provider.reasoning_effort = level

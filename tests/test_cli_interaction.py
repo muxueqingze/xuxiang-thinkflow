@@ -412,7 +412,12 @@ class CliInteractionTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     controller = InteractiveController(agent, None, False, lambda: None)
                     for command, expected, label in steps:
+                        closing = command in ('/thinking off', '/thinking default')
+                        if closing:
+                            provider.thinking_budget = 4096
                         handle_slash_command(command, agent)
+                        if closing:
+                            self.assertEqual((provider.thinking_mode, provider.thinking_budget), ('disabled', 0))
                         await agent.run("fixture")
                         self.assertEqual(agent.stopped_reason, "completed", (command, agent.last_error))
                         self.assertEqual(agent.last_answer, "ok")

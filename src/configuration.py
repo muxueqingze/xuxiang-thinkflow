@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from .model_registry import merge_active_provider, merge_provider_layer, provider_defaults
+from .model_registry import as_mapping, merge_active_provider, merge_provider_layer, provider_defaults
 from .runtime_context import thinkflow_home
 
 
@@ -102,13 +102,38 @@ def merge_settings(base: dict, override: dict) -> dict:
     return result
 
 
-def migrate_legacy_thinking_settings(config: dict) -> dict:
+def migrate_legacy_thinking_settings(config: dict, *, protocol: str | None = None) -> dict:
     """Interpret an old budget only after resolving this connection's protocol."""
     budget = config.get('thinking_budget')
-    if (config.get('provider') == 'anthropic' and type(budget) is int and budget > 0
-            and config.get('thinking_mode') in (None, 'disabled')):
-        return {**config, 'thinking_mode': 'enabled'}
+    if type(budget) is int and budget > 0 and config.get('thinking_mode', 'disabled') == 'disabled':
+        if (protocol or config.get('provider')) == 'anthropic':
+            return {**config, 'thinking_mode': 'enabled'}
+        if 'thinking_mode' not in config:
+            return {**config, 'thinking_mode': 'disabled'}
     return config
+
+
+def _migrate_profiles(config: dict, default_provider: str | None, overrides: dict | None = None) -> None:
+    """Update only the independent profile dictionaries in a freshly merged view."""
+    profiles = as_mapping(config.get('providers'))
+    explicit = as_mapping((overrides or {}).get('providers'))
+    for name, profile in profiles.items():
+        if not isinstance(profile, dict):
+            continue
+        if as_mapping(explicit.get(name)).get('thinking_mode') == 'disabled':
+            profile['thinking_budget'] = 0
+        else:
+            protocol = profile.get('provider', default_provider)
+            profiles[name] = migrate_legacy_thinking_settings(profile, protocol=protocol)
+
+
+def _migrate_config(config: dict) -> dict:
+    effective = merge_active_provider(config)
+    _migrate_profiles(config, config.get('provider'))
+    # A synthesized flat mode would override an explicit profile mode in the SDK.
+    if effective.get('provider') != 'anthropic' or effective.get('thinking_mode') in ('enabled', 'adaptive'):
+        return config
+    return migrate_legacy_thinking_settings(config, protocol=effective['provider'])
 
 
 def read_config(path: str | Path, *, migrate: bool = True) -> dict:
@@ -117,15 +142,7 @@ def read_config(path: str | Path, *, migrate: bool = True) -> dict:
         data = json.load(stream)
     if not isinstance(data, dict):
         raise ValueError(f'{path}: configuration must be a JSON object')
-    if not migrate:
-        return data
-    if isinstance(data.get('providers'), dict):
-        for name, profile in data['providers'].items():
-            if isinstance(profile, dict):
-                data['providers'][name] = migrate_legacy_thinking_settings(profile)
-    if merge_active_provider(data).get('provider') != 'anthropic':
-        return data
-    return migrate_legacy_thinking_settings(data)
+    return _migrate_config(data) if migrate else data
 
 
 def looks_like_thinkflow_config(data) -> bool:
@@ -232,15 +249,18 @@ class Configuration:
     cwd: Path
     layers: list[tuple[str, dict]] = field(default_factory=list)
 
-    def raw(self) -> dict:
+    def _merge_layers(self) -> dict:
         merged = {}
         for _, layer in self.layers:
             merged = merge_settings(merged, layer)
         return merged
 
+    def raw(self) -> dict:
+        return _migrate_config(self._merge_layers())
+
     def resolve(self, overrides: dict | None = None, *, use_env: bool = True) -> tuple[dict, dict[str, str]]:
         """Resolve the chosen provider at each layer, then apply invocation overrides."""
-        raw = merge_settings(self.raw(), overrides or {})
+        raw = merge_settings(self._merge_layers(), overrides or {})
         selected = (overrides or {}).get('active_provider', raw.get('active_provider'))
         selected_from_env = False
         if not selected and use_env and 'active_provider' not in (overrides or {}):
@@ -281,6 +301,7 @@ class Configuration:
             merged['thinking_budget'] = 0
         else:
             merged = migrate_legacy_thinking_settings(merged)
+        _migrate_profiles(merged, merged.get('_provider_defaults', merged).get('provider'), overrides)
         # /model uses the stored profiles. Apply the same layer precedence as a
         # fresh invocation selecting that profile, including explicit null/false.
         for key in ('prompt_cache_key', 'anthropic_prompt_cache', 'native_tools', 'disabled_native_tools'):

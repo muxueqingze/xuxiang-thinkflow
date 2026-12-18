@@ -44,6 +44,10 @@ thinkflow --system-prompt my-guidance.md
 
 命名端点优先使用自己的 API key。需要多个端点共用同一把 key 时，可以显式放在顶层。想清除继承的工具名单时，在对应 profile 把 `native_tools` 或 `disabled_native_tools` 设为 `[]`。
 
+旧配置按合并后的协议解释思考预算。每个 profile 优先使用自己的 `provider`，省略时继承顶层协议。对于 Anthropic，旧配置中正数 `thinking_budget` 配合省略的 `thinking_mode` 或旧值 `disabled` 表示手动思考。手动编辑文件关闭思考时，请同时将预算设为 0。
+
+SDK 直接构造 `ProviderConfig` 或 `ProviderProfileConfig` 时，省略 `thinking_mode` 仅在 Anthropic 且预算为正数时启用手动思考。显式传入 `"disabled"` 会清零预算，传入 `None` 会抛出 `ValueError`。
+
 ## 桌面设置
 
 常用连接、模型、思考、权限及工程指引继续使用表单。「更多运行配置」编辑一个JSON对象，可配置：
