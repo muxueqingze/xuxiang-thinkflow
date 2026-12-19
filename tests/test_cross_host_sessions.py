@@ -31,7 +31,7 @@ class ClientHandoffTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, stream=Wire([self.replies.pop(0)]))
 
         original = httpx.AsyncClient
-        self.enterContext(patch.object(httpx, "AsyncClient", new=lambda **opts:
+        self.enterContext(patch("src.http_env.AsyncClient", new=lambda **opts:
             original(**opts, transport=httpx.MockTransport(respond), trust_env=False)))
         self.config = {"provider": "openai", "model": "fixture", "base_url": "https://local.invalid"}
 

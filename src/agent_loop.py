@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
+from . import http_env
 from .parser import FILE_WRITES, SEARCH_TOOLS, StreamingParser, Command, TOOLS, decode_json
 from .executor import Executor, ExecutionResult, ExecutionCancelled, await_settled
 from .context import ContextManager, _command_hash
@@ -244,7 +245,7 @@ class AgentLoop:
         self.text_command_gate = MarkdownFenceCommandGate(**tags)
         # 执行层去重；滚动窗口防长会话无限增长（戳记单调递增，只需防近期重复）
         self._command_fingerprints: OrderedDict[str, str | None] = OrderedDict()
-        self._client_factory = client_factory or httpx.AsyncClient
+        self._client_factory = client_factory or http_env.AsyncClient
         self.messages: list[dict] = []
         self._start_session("thinkflow")
 

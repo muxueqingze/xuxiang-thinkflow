@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from . import http_env
 from .configuration import string_list
 from .security import selected_environment
 from .tool_registry import (
@@ -301,7 +302,7 @@ class ExternalInterfaces:
     async def _get_text(self, url: str, *, max_chars: int, web: WebInterfaceConfig) -> tuple[str, bool]:
         from . import __version__
 
-        async with httpx.AsyncClient(
+        async with http_env.AsyncClient(
             follow_redirects=False,
             timeout=httpx.Timeout(web.timeout_seconds, connect=10.0),
             headers={"user-agent": f"ThinkFlow/{__version__}"},
@@ -341,7 +342,7 @@ class ExternalInterfaces:
             if token:
                 headers["authorization"] = f"Bearer {token}"
         try:
-            async with httpx.AsyncClient(timeout=image.timeout_seconds) as client:
+            async with http_env.AsyncClient(timeout=image.timeout_seconds) as client:
                 response = await client.post(image.webhook_url, json=payload, headers=headers)
             if response.status_code >= 400:
                 return ToolResult.failure(f"image_generate webhook HTTP {response.status_code}: {response.text[:500]}")

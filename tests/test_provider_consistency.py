@@ -84,7 +84,7 @@ class ProviderConsistencyTests(unittest.IsolatedAsyncioTestCase):
             for prefix, override, expected in [('/proxy', '', '/proxy/v1' + suffix),
                                                ('/proxy/v1/', '', '/proxy/v1' + suffix),
                                                ('/v1', '/custom?route=a', '/v1/custom?route=a')]:
-                with self.subTest(protocol=protocol, prefix=prefix), patch.object(httpx, 'AsyncClient', offline):
+                with self.subTest(protocol=protocol, prefix=prefix), patch("src.http_env.AsyncClient", offline):
                     paths.clear()
                     base = 'https://fixture.invalid' + prefix
                     config = ProviderConfig(format=protocol, base_url=base, api_path=override,

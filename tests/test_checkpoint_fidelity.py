@@ -41,7 +41,7 @@ class CheckpointFidelityTests(unittest.IsolatedAsyncioTestCase):
 
         # Retain the production client's URL and session headers, replacing only transport.
         client = httpx.AsyncClient
-        self.enterContext(patch.object(httpx, 'AsyncClient', new=lambda **kwargs:
+        self.enterContext(patch("src.http_env.AsyncClient", new=lambda **kwargs:
             client(**kwargs, transport=httpx.MockTransport(respond), trust_env=False)))
 
     def sdk(self):

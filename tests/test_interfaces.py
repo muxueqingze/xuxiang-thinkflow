@@ -19,7 +19,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
 
     async def fetch(self, response):
         client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response))
-        with patch("src.interfaces.httpx.AsyncClient", return_value=client):
+        with patch("src.http_env.AsyncClient", return_value=client):
             return await self.interfaces.fetch_url({"url": "https://example.test/page", "max_chars": 1000})
 
     async def test_source_limit_stops_reading_and_reports_partial_page(self):
@@ -50,7 +50,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
     async def test_web_search_parses_streamed_response(self):
         response = httpx.Response(200, text='<a href="https://example.test/docs">Docs</a>')
         client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response))
-        with patch("src.interfaces.httpx.AsyncClient", return_value=client):
+        with patch("src.http_env.AsyncClient", return_value=client):
             result = await self.interfaces.web_search({"query": "Docs"})
         self.assertIn("1. Docs\n   https://example.test/docs", result)
 

@@ -26,7 +26,7 @@ class PromptCacheOptionsTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200)
 
         client = partial(httpx.AsyncClient, transport=httpx.MockTransport(capture))
-        self.enterContext(patch.object(httpx, 'AsyncClient', client))
+        self.enterContext(patch("src.http_env.AsyncClient", client))
 
     def agent(self, config):
         agent = create_agent({**self.base, **config}, 'stable instructions', self.root, event_sink=lambda _: None)

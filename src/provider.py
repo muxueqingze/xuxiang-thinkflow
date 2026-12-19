@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import http_env
+
 
 DEEPSEEK_EFFORTS = ("low", "high", "max")
 OPENAI_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -210,7 +212,7 @@ class _StreamProvider:
 
     def __init__(self, config: ProviderConfig):
         self.config = config
-        self.client = httpx.AsyncClient(
+        self.client = http_env.AsyncClient(
             base_url=config.base_url, headers=request_headers(self.protocol, config.api_key),
             timeout=httpx.Timeout(300.0, connect=30.0),
         )
