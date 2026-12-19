@@ -27,6 +27,18 @@ class RuntimeConfigurationTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
+    def test_project_protocol_does_not_reinterpret_anthropic_budget_as_openai_effort(self):
+        user = {'provider': 'anthropic', 'model': 'plain', 'max_tokens': 8192,
+                'thinking_mode': 'disabled', 'thinking_budget': 4096}
+        layers = Configuration(self.root, [('user', user), ('project', {'provider': 'openai'})])
+        for config in (layers.raw(), layers.resolve(use_env=False)[0]):
+            agent = create_agent(config, '', self.root)
+            self.addCleanup(lambda a=agent: asyncio.run(a.close()))
+            self.assertEqual(agent.config.provider.format, 'openai')
+            body = agent.build_request_body('')
+            self.assertNotIn('reasoning_effort', body)
+            self.assertNotIn('thinking', body)
+
     def test_flat_model_selection_and_refresh_do_not_change_session_identity(self):
         agent = create_agent({'base_url':'https://flat.invalid', 'model':'a', 'api_key':'demo', 'models':['a','b']}, '', self.root)
         self.addCleanup(lambda: asyncio.run(agent.close()))
